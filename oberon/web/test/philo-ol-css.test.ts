@@ -40,6 +40,15 @@ function fallbackOf(value: string): string | null {
   return m ? m[2].trim() : null
 }
 
+/** The declarations of the first component rule whose selector `match` accepts. */
+function declarations(rules: [string, string][], match: (selector: string) => boolean): Map<string, string> {
+  const rule = rules.find(([selector]) => match(selector))
+  if (rule === undefined) throw new Error('no such rule')
+  return new Map([...rule[1].matchAll(/([a-z-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1], m[2].trim().replace(/\s+/g, ' ')]))
+}
+
+const isButtonGroup = (selector: string) => selector.split(',').map((s) => s.trim()).includes('a.button-link') && selector.includes('button.primary')
+
 describe('philo-ol.css', () => {
   for (const [scheme, selector] of Object.entries(SELECTORS)) {
     it(`falls back to Philo's own ${scheme} values`, () => {
@@ -86,6 +95,46 @@ describe('philo-ol.css', () => {
   it('underlines the current tab in the link colour, never the green accent (DESIGN.md §3.2)', () => {
     const rule = componentRules().find(([selector]) => selector === ".topnav a[aria-current='page']")
     expect(rule?.[1]).toMatch(/border-bottom-color:\s*var\(--ol-color-link,/)
+  })
+
+  /** The rules inside `@media (max-width: 760px)`, Philo's phone layout. */
+  function phoneRules(): [string, string][] {
+    const source = stripComments(MAPPING)
+    const start = source.indexOf('@media (max-width: 760px)')
+    expect(start).toBeGreaterThan(0)
+    return [...source.slice(source.indexOf('{', start) + 1).matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => [m[1].trim(), m[2]])
+  }
+
+  it("puts the root back at the browser's 16 px, the size the shared rems and the chrome's 40 px tools assume", () => {
+    expect(PHILO).toMatch(/:root \{[^}]*font-size: 15px;/)
+    const components = stripComments(MAPPING.slice(MAPPING.indexOf('---- 2. components')))
+    expect(components).toMatch(/:root \{\s*font-size: 100%;\s*\}/)
+    expect(components).toMatch(/body \{\s*font-size: var\(--ol-text-md, 0\.9375rem\);\s*\}/)
+  })
+
+  it('gives the funnel switcher the geometry and type of New lead beside it in the app bar', () => {
+    const rules = componentRules()
+    const button = declarations(rules, isButtonGroup)
+    const switcher = declarations(rules, (selector) => selector === '.switcher-trigger')
+    for (const property of ['box-sizing', 'min-height', 'padding', 'border-radius', 'font-size', 'font-weight', 'line-height']) {
+      expect(switcher.get(property), property).toBeDefined()
+      expect(switcher.get(property), property).toBe(button.get(property))
+    }
+    expect(button.get('min-height')).toBe('2.5rem')
+  })
+
+  it('keeps New lead a 40 px square on a phone, with a selector that outranks a.button-link', () => {
+    const newLead = declarations(phoneRules(), (selector) => selector === 'a.new-lead')
+    expect(newLead.get('min-width')).toBe(declarations(componentRules(), isButtonGroup).get('min-height'))
+    expect(newLead.get('padding')).toBe('0')
+  })
+
+  it('makes a button that ends a row of fields as tall as the fields', () => {
+    const rules = componentRules()
+    const field = declarations(rules, (selector) => selector.startsWith('input:not('))
+    const rowEnd = declarations(rules, (selector) => selector.includes('.inline-form > button'))
+    expect(field.get('min-height')).toBe('2.75rem')
+    expect(rowEnd.get('min-height')).toBe(field.get('min-height'))
   })
 
   it('maps Philo’s accent, which colours text too, to the link colour, and fills from the action colour', () => {

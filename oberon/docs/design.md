@@ -25,10 +25,10 @@ cannot: this repository is public and common is private ([`oberon/AGENTS.md`](..
 |---|---|
 | §2.1 colours, light and dark | Every Philo token maps to an `--ol-*` token (`philo-ol.css` part 1; [`chrome.md`](chrome.md) §4.2). Philo's `--accent` is the link colour; fills use the action colour. |
 | §2.2 theme | The `ol-theme` cookie under `themeDomain`, applied before the first paint by `philo-theme.js`, written by the chrome's menu ([`chrome.md`](chrome.md) §4). |
-| §2.3 type | Plus Jakarta Sans; H1 28 px, a settings section's H2 22 px, a card's H2 18 px, H3 15 px, all 700 in the heading colour; hints 13 px; table headers and menu headings 12 px, 700, upper case, 0.08 em. |
+| §2.3 type | Plus Jakarta Sans; the root at the browser's 16 px and body text 15 px, as in the other apps (Philo's own stylesheet makes the root 15 px, which would draw every shared rem, and the chrome's 40 px tools, at 15/16); H1 28 px, a settings section's H2 22 px, a card's H2 18 px, H3 15 px, all 700 in the heading colour; hints 13 px; table headers and menu headings 12 px, 700, upper case, 0.08 em. |
 | §2.4 spacing and shape | Page 76 rem wide, 32 px above, 24 px at the sides (16 px on a phone); radii and shadows from the tokens; cards with the resting shadow. |
 | §3.2 app bar (pattern B) | 56 px, the 3 px green rule along its top, the current tab underlined in the link colour, the chrome at the right. |
-| §4 buttons | 40 px, 600, bordered surface; submit and primary (and *New lead*) filled in the action colour. A destructive action starts as quiet red text (*Delete lead…*, *Delete funnel*, each behind a confirmation) and only the step that confirms it (*Delete for good*) is filled red. |
+| §4 buttons | 40 px, 600, bordered surface; submit and primary (and *New lead*) filled in the action colour. In the app bar the funnel switcher, *New lead* (a 40 px square on a phone) and the chrome's tools are all 40 px, with one padding, radius and type. A button that ends a row of fields (*Add funnel*, *Invite*, *Send test email*, *Save detail*) is as tall as the fields. A destructive action starts as quiet red text (*Delete lead…*, *Delete funnel*, each behind a confirmation) and only the step that confirms it (*Delete for good*) is filled red. |
 | §4 fields | 44 px, the 3 px focus ring and the focus colour on the border instead of a second outline. |
 | §4 pills, tables | 12 px 600 pills; header cells on surface-2; cells top-aligned. |
 | §7.1 notices | "That worked" in the good tone (good ink on the accent tint). |

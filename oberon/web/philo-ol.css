@@ -93,6 +93,18 @@
 
 /* ---- 2. components ----------------------------------------------------------------------------------------------- */
 
+/*
+ * The root (§2.3): the shared scales, and the chrome's own 40 px top-bar tools, are rems of the browser's 16 px, and body
+ * text is 15 px. Philo's stylesheet makes the root itself 15 px, which would draw every one of them at 15/16.
+ */
+:root {
+  font-size: 100%;
+}
+
+body {
+  font-size: var(--ol-text-md, 0.9375rem);
+}
+
 /* Type (§2.3): headings in the heading colour at 700; H1 is the page title, H2 a card heading, a section's H2 bigger. */
 h1,
 h2,
@@ -217,6 +229,40 @@ a.button-link:hover {
 
 button[type='submit'].secondary {
   font-weight: 600;
+}
+
+/* A link that goes somewhere (Funnel settings on the board) is the default button: the same 600 as the others. */
+a.button-link.button-quiet {
+  font-weight: 600;
+}
+
+/*
+ * The funnel switcher sits beside New lead in the app bar, so it takes the same geometry: a default button (§4) whose
+ * label is the caption and the funnel's name.
+ */
+.switcher-trigger {
+  box-sizing: border-box;
+  gap: var(--ol-space-2, 0.4rem);
+  min-height: 2.5rem;
+  padding: 0 var(--ol-space-4, 0.8rem);
+  border-color: var(--ol-color-border-strong, var(--border-strong));
+  border-radius: var(--ol-radius, var(--radius));
+  background: var(--ol-color-surface, var(--surface));
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.switcher-caption {
+  font-size: var(--ol-text-xs, 0.75rem);
+  font-weight: 500;
+}
+
+/* A button that ends a row of fields (Add funnel, Invite, Send test email, Save detail) is as tall as they are. */
+.inline-form > button,
+.field-row-end > button,
+.detail-form > button {
+  min-height: 2.75rem;
 }
 
 button.danger {
@@ -406,7 +452,10 @@ ol-account-menu > a[slot='item'] {
     box-shadow: inset 0 -2px 0 var(--ol-color-link, var(--accent));
   }
 
-  .new-lead {
-    padding: 0 var(--ol-space-3, 0.5rem);
+  /* Icon only on a phone: a 40 px square, the height of the switcher beside it. */
+  a.new-lead {
+    justify-content: center;
+    min-width: 2.5rem;
+    padding: 0;
   }
 }
