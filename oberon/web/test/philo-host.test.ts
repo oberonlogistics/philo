@@ -14,6 +14,8 @@ type Theme = 'light' | 'dark' | 'system'
 type TokenRequest = { resource: string; scope: string; prompt?: string }
 type ChromeOptions = {
   issuer: string
+  themeDomain: string
+  me: { name: string; email: string }
   notifyUrl?: string
   getToken: (request: { audience: string }) => Promise<string | null>
   onSignOut: () => void
@@ -153,6 +155,7 @@ beforeEach(() => {
   document.head.replaceChildren()
   document.body.replaceChildren()
   delete document.documentElement.dataset.theme
+  localStorage.clear()
   stubMatchMedia(false)
   calls = []
   onConnect = (el) => {
@@ -246,6 +249,98 @@ describe('philo-host.js', () => {
     expect(typeof options.onSignOut).toBe('function')
   })
 
+  describe('me and themeDomain', () => {
+    it("passes the person Philo signed in as `me`, so the chrome draws the menu without OL Auth's /me", async () => {
+      const { ctx } = makeCtx()
+      const { stub } = await mountWithChrome(ctx)
+      expect(lastOptions(stub).me).toEqual({ name: 'Pat Example', email: 'pat@example.com' })
+    })
+
+    it("gives `me` an empty name when Philo's record has none, so the chrome shows its own placeholder", async () => {
+      const { ctx } = makeCtx({ user: { email: 'pat@example.com' } })
+      const { stub } = await mountWithChrome(ctx)
+      expect(lastOptions(stub).me).toEqual({ name: '', email: 'pat@example.com' })
+    })
+
+    it('passes ctx.config.themeDomain, trimmed and lower-cased', async () => {
+      const { ctx } = makeCtx({ config: { themeDomain: ' .Example.TEST. ' } })
+      const { stub } = await mountWithChrome(ctx)
+      expect(lastOptions(stub).themeDomain).toBe('example.test')
+    })
+
+    it.each([undefined, 42, '', 'example.test; Secure', 'exa mple.test', 'example.test/'])(
+      'passes an empty themeDomain for %j',
+      async (themeDomain) => {
+        const { ctx } = makeCtx({ config: { themeDomain } })
+        const { stub } = await mountWithChrome(ctx)
+        expect(lastOptions(stub).themeDomain).toBe('')
+      },
+    )
+
+    it('passes the new `me` to refresh when it reuses a loaded chrome', async () => {
+      const first = makeCtx()
+      const { stub } = await mountWithChrome(first.ctx)
+      first.controller.abort()
+      const second = makeCtx({ user: { email: 'sam@example.com', name: 'Sam Example' } })
+      await window.PhiloHost!.mount(second.ctx)
+      expect(stub.refresh).toHaveBeenCalledWith({ me: { name: 'Sam Example', email: 'sam@example.com' } })
+      expect(lastOptions(stub).me).toEqual({ name: 'Sam Example', email: 'sam@example.com' })
+    })
+  })
+
+  describe('what the boot script reads on the next load', () => {
+    it('remembers the stylesheets and the theme domain in localStorage', async () => {
+      const { ctx } = makeCtx({ config: { themeDomain: 'example.test' } })
+      await mountWithChrome(ctx)
+      expect(JSON.parse(localStorage.getItem('philo.ol-host')!)).toEqual({
+        styles: [`${ISSUER}/chrome/v1/tokens.css`, `${ISSUER}/chrome/v1/fonts.css`, '/oberon/philo-ol.css'],
+        themeDomain: 'example.test',
+      })
+    })
+
+    it('keeps the stylesheets philo-theme.js added and adds no second copy; they stay after the mount ends', async () => {
+      for (const href of [`${ISSUER}/chrome/v1/tokens.css`, `${ISSUER}/chrome/v1/fonts.css`, '/oberon/philo-ol.css']) {
+        const link = document.createElement('link')
+        link.rel = 'stylesheet'
+        link.href = href
+        link.dataset.philoOl = ''
+        document.head.append(link)
+      }
+      const { ctx, controller } = makeCtx()
+      await mountWithChrome(ctx)
+      expect(document.head.querySelectorAll('link[rel="stylesheet"]').length).toBe(3)
+      controller.abort()
+      expect(document.head.querySelectorAll('link[rel="stylesheet"][data-philo-ol]').length).toBe(3)
+    })
+
+    it('adds what philo-theme.js did not (an older remembered issuer)', async () => {
+      const old = document.createElement('link')
+      old.rel = 'stylesheet'
+      old.href = 'https://old-auth.example.test/chrome/v1/tokens.css'
+      old.dataset.philoOl = ''
+      document.head.append(old)
+      const { ctx } = makeCtx()
+      await mountWithChrome(ctx)
+      const hrefs = [...document.head.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]:not([data-philo-ol])')]
+      expect(hrefs.map((l) => l.getAttribute('href'))).toEqual([
+        `${ISSUER}/chrome/v1/tokens.css`,
+        `${ISSUER}/chrome/v1/fonts.css`,
+        '/oberon/philo-ol.css',
+      ])
+    })
+
+    it('records each theme it hands to Philo as synced', async () => {
+      const { ctx } = makeCtx()
+      await mountWithChrome(ctx)
+      document.documentElement.dataset.theme = 'dark'
+      await flush()
+      expect(localStorage.getItem('philo.ol-theme-synced')).toBe('dark')
+      delete document.documentElement.dataset.theme
+      await flush()
+      expect(localStorage.getItem('philo.ol-theme-synced')).toBe('system')
+    })
+  })
+
   describe('getToken', () => {
     it('asks for the OL Auth API and the notify resource with their scopes and no prompt', async () => {
       const { ctx } = makeCtx()
@@ -255,7 +350,8 @@ describe('philo-host.js', () => {
       await expect(getToken({ audience: 'auth' })).resolves.toBe('token')
       await expect(getToken({ audience: 'notify' })).resolves.toBe('token')
       expect(ctx.getToken.mock.calls).toEqual([
-        [{ resource: `${ISSUER}/api`, scope: 'auth:apps auth:account' }],
+        // Only the switcher's scope: the account menu is drawn from `me`, never from OL Auth's /me.
+        [{ resource: `${ISSUER}/api`, scope: 'auth:apps' }],
         [{ resource: NOTIFY, scope: 'notify:read' }],
       ])
       for (const [request] of ctx.getToken.mock.calls) expect('prompt' in request).toBe(false)
@@ -594,7 +690,7 @@ describe('philo-host.js', () => {
       expect(ctx.setTheme).not.toHaveBeenCalled()
     })
 
-    it('does not fall back for an error after the menu has drawn (a failed theme save)', async () => {
+    it('does not fall back for an error after the menu has drawn (a theme the browser would not store)', async () => {
       const { ctx } = makeCtx()
       await mountWithChrome(ctx)
       const menu = ctx.slot.querySelector('ol-account-menu')!

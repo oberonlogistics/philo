@@ -7,6 +7,11 @@
  * switcher and the account menu, and replaces Philo's own account menu. Spec: oberon/docs/chrome.md §3.2 and §4.
  * philo-ol.css is loaded from beside this script with this script's query, so one ?v=<tag> versions both files.
  *
+ * Chrome contract: common v2.4.0 (oberon/common.json). The account menu draws `me` from Philo's own record of the
+ * person, so the only OL Auth token it asks for is `auth:apps` (the app switcher). The theme is the shared `ol-theme`
+ * cookie under ctx.config.themeDomain; philo-theme.js applies it before the first paint, from the settings this
+ * script leaves in localStorage["philo.ol-host"], and the sync below keeps Philo's own store equal to it.
+ *
  * Failure rules. Before mount resolves, any failure rejects, so Philo keeps its own menu: the script does not load,
  * defines no OLChrome, the account menu does not upgrade within READY_MS, or it throws or reports an error while it
  * connects. Philo's own deadline (5 s from injecting this script, ADR-0013) also aborts ctx.signal, which rejects the
@@ -27,8 +32,13 @@
   // The same breakpoint as Philo's own narrow layout (apps/web/src/index.css, `@media (max-width: 760px)`).
   const COMPACT_QUERY = '(max-width: 760px)'
   const THEMES = ['light', 'dark', 'system']
-  const AUTH_SCOPE = 'auth:apps auth:account'
+  const AUTH_SCOPE = 'auth:apps'
   const NOTIFY_SCOPE = 'notify:read'
+  // Read by philo-theme.js on the next load: what to preload and where the theme cookie lives.
+  const HOST_KEY = 'philo.ol-host'
+  // The theme this script last handed to Philo's store; philo-theme.js reads a different `philo.theme` as a newer
+  // choice made with Philo's own picker.
+  const SYNCED_KEY = 'philo.ol-theme-synced'
   /**
    * How long the account menu may take to upgrade when the chrome defines it after its script has loaded. Philo gives
    * the whole mount 5 s from injecting this script (HOST_TIMEOUT_MS in apps/web/src/host.ts), and the downloads come
@@ -63,6 +73,21 @@
       return url.protocol === 'https:' || url.protocol === 'http:' ? value : undefined
     } catch {
       return undefined
+    }
+  }
+
+  /** A cookie parent domain from ctx.config (`oberonlogistics.com`), or '' for none: host-only on a local host. */
+  function themeDomainOf(value) {
+    if (typeof value !== 'string') return ''
+    const domain = value.trim().toLowerCase().replace(/^\.+|\.+$/g, '')
+    return /^[a-z0-9.-]+$/.test(domain) ? domain : ''
+  }
+
+  function remember(key, value) {
+    try {
+      window.localStorage.setItem(key, value)
+    } catch {
+      // Storage refused: the next load paints with Philo's own theme until the chrome runs.
     }
   }
 
@@ -138,6 +163,12 @@
     const config = ctx.config && typeof ctx.config === 'object' ? ctx.config : {}
     const notifyUrl = configUrl(config.notifyUrl) && trimSlash(config.notifyUrl)
     const notifyResource = configUrl(config.notifyResource)
+    const themeDomain = themeDomainOf(config.themeDomain)
+    const user = ctx.user && typeof ctx.user === 'object' ? ctx.user : {}
+    const me = {
+      name: typeof user.name === 'string' ? user.name : '',
+      email: typeof user.email === 'string' ? user.email : '',
+    }
 
     // Everything to undo when the signal aborts or the mount fails.
     const undo = []
@@ -152,8 +183,15 @@
     }
     signal.addEventListener('abort', cleanup, { once: true })
 
-    // 1. Stylesheets, in this order so the mapping sees the tokens; then the chrome.
-    for (const href of [`${base}tokens.css`, `${base}fonts.css`, MAPPING_CSS]) {
+    // 1. Stylesheets, in this order so the mapping sees the tokens; then the chrome. One philo-theme.js already added
+    //    on this load is kept, and stays when this mount ends.
+    const styles = [`${base}tokens.css`, `${base}fonts.css`, MAPPING_CSS]
+    remember(HOST_KEY, JSON.stringify({ styles, themeDomain }))
+    const preloaded = new Set(
+      [...document.head.querySelectorAll('link[rel="stylesheet"][data-philo-ol]')].map((link) => link.href),
+    )
+    for (const href of styles) {
+      if (preloaded.has(new URL(href, document.baseURI).href)) continue
       const link = el('link', { rel: 'stylesheet', href })
       document.head.append(link)
       undo.push(() => link.remove())
@@ -224,15 +262,15 @@
       if (audience === 'notify' && notifyResource) return ask({ resource: notifyResource, scope: NOTIFY_SCOPE })
       return null
     }
-    const options = { issuer, getToken, onSignOut: () => ctx.signOut() }
+    const options = { issuer, themeDomain, me, getToken, onSignOut: () => ctx.signOut() }
     if (notifyUrl) options.notifyUrl = notifyUrl
     chrome.configure(options)
     // A chrome already on the page (an earlier sign-in) holds the last person's account and apps.
-    if (!freshLoad && typeof chrome.refresh === 'function') chrome.refresh()
+    if (!freshLoad && typeof chrome.refresh === 'function') chrome.refresh({ me })
 
     // Watch for the chrome's failures before inserting: a menu that throws while it renders does so during insert.
     // ol-theme-change fires only from the theme control, so it means the person has used a drawn menu (and with it
-    // Sign out). It does not prove every later error is harmless; today the only one after it is a failed theme save.
+    // Sign out). It does not prove every later error is harmless; a theme the browser would not store is one.
     let used = false
     const onThemeChange = () => {
       used = true
@@ -289,14 +327,16 @@
       undo.push(() => media.removeEventListener('change', apply))
     }
 
-    // 4. Theme: the chrome applies the account's theme to data-theme; pass every change to Philo's store. The last
-    //    value seen is the loop guard, because setTheme writes the same attribute back.
+    // 4. Theme: the chrome applies the shared theme (the ol-theme cookie, a choice in its menu, another tab) to
+    //    data-theme; pass every change to Philo's store and record it as synced. The last value seen is the loop
+    //    guard, because setTheme writes the same attribute back.
     let lastTheme = themeAtMount
     const syncTheme = () => {
       const theme = readTheme()
       if (theme === lastTheme || !THEMES.includes(theme)) return
       lastTheme = theme
       ctx.setTheme(theme)
+      remember(SYNCED_KEY, theme)
     }
     const themeObserver = new MutationObserver(syncTheme)
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
