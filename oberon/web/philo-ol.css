@@ -362,6 +362,11 @@ main {
   border-color: transparent;
 }
 
+/* Philo's items in the shared account menu: the chrome styles them like its own, but Philo's `a` colour would win. */
+ol-account-menu > a[slot='item'] {
+  color: var(--ol-color-text, var(--text));
+}
+
 /* Menus: Philo's own (the funnel switcher, a lane's tools, the account menu when the chrome is not there). */
 .menu-panel {
   border-radius: var(--ol-radius-lg, var(--radius-lg));
