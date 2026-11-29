@@ -1,13 +1,21 @@
 /*
- * philo-ol.css: Philo's design tokens, redefined as the shared Oberon Logistics tokens (oberon/docs/chrome.md §4).
+ * philo-ol.css: Philo in the shared Oberon Logistics design language (common DESIGN.md v2.4.0; oberon/docs/design.md
+ * records Philo's choices, oberon/docs/chrome.md §4 the mapping).
  *
- * The host script (philo-host.js) adds it after ${issuer}/chrome/v1/tokens.css, which defines the --ol-* values for
- * light and dark. Philo keeps its own stylesheet; this file only points Philo's variables at the shared ones, under
- * the same three selectors as apps/web/src/index.css, so it wins over each of Philo's blocks at equal specificity.
+ * philo-theme.js (before the first paint, once the host has mounted here) and philo-host.js add it after
+ * ${issuer}/chrome/v1/tokens.css, which defines the --ol-* values for light and dark, and after Philo's own
+ * stylesheet. Two parts:
  *
- * Every var() falls back to Philo's own value for that scheme, so if tokens.css fails to load the page looks exactly
- * as it does without this file.
+ * 1. Philo's design tokens, redefined as the shared ones under the same three selectors as apps/web/src/index.css, so
+ *    every Philo rule that reads a token follows. Each var() falls back to Philo's own value for that scheme.
+ * 2. Philo's components in the shared shapes (DESIGN.md §2–§4): type scale, 40 px buttons, 44 px fields, the 3 px focus
+ *    ring, the 3 px green rule on the app bar, cards, table headers, pills. Without tokens.css they keep Philo's
+ *    colours (every --ol-* token has a fallback) and take only the shared sizes.
+ *
+ * Nothing here is copied from oberonlogistics-common; the values are the guide's, read through its tokens.
  */
+
+/* ---- 1. tokens --------------------------------------------------------------------------------------------------- */
 
 :root {
   --font-ui: var(--ol-font-sans, system-ui, -apple-system, 'Segoe UI', sans-serif);
@@ -21,7 +29,7 @@
   --border-strong: var(--ol-color-border-strong, #b3bdc7);
   --text: var(--ol-color-text, #14191e);
   --muted: var(--ol-color-muted, #5b6672);
-  --accent: var(--ol-color-action, #1a5fa8);
+  --accent: var(--ol-color-link, #1a5fa8);
   --accent-soft: var(--ol-color-primary-soft, #e3edf8);
   --accent-contrast: var(--ol-color-on-primary, #ffffff);
   --error: var(--ol-color-danger, #a4231c);
@@ -50,7 +58,7 @@
   --border-strong: var(--ol-color-border-strong, #46525d);
   --text: var(--ol-color-text, #e6ebef);
   --muted: var(--ol-color-muted, #98a4b0);
-  --accent: var(--ol-color-action, #7db4ec);
+  --accent: var(--ol-color-link, #7db4ec);
   --accent-soft: var(--ol-color-primary-soft, #1d2f43);
   --accent-contrast: var(--ol-color-on-primary, #0d1216);
   --error: var(--ol-color-danger, #f2b8b5);
@@ -71,7 +79,7 @@
     --border-strong: var(--ol-color-border-strong, #46525d);
     --text: var(--ol-color-text, #e6ebef);
     --muted: var(--ol-color-muted, #98a4b0);
-    --accent: var(--ol-color-action, #7db4ec);
+    --accent: var(--ol-color-link, #7db4ec);
     --accent-soft: var(--ol-color-primary-soft, #1d2f43);
     --accent-contrast: var(--ol-color-on-primary, #0d1216);
     --error: var(--ol-color-danger, #f2b8b5);
@@ -83,8 +91,317 @@
   }
 }
 
-/* The current tab's underline: the shared green rule, which never sits behind text. Same selector as Philo's, so
-   it wins by coming later; without tokens.css it stays Philo's accent. */
+/* ---- 2. components ----------------------------------------------------------------------------------------------- */
+
+/* Type (§2.3): headings in the heading colour at 700; H1 is the page title, H2 a card heading, a section's H2 bigger. */
+h1,
+h2,
+h3 {
+  color: var(--ol-color-heading, var(--text));
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: var(--ol-heading-line-height, 1.2);
+}
+
+h1 {
+  font-size: var(--ol-text-2xl, 1.375rem);
+}
+
+h2 {
+  font-size: var(--ol-text-lg, 0.95rem);
+}
+
+h3 {
+  font-size: var(--ol-text-md, 0.9rem);
+}
+
+.section-head h2 {
+  font-size: var(--ol-text-xl, 1.1rem);
+}
+
+.hint,
+.breadcrumb {
+  font-size: var(--ol-text-sm, 0.82rem);
+}
+
+/* Focus (§1.6): one 3 px ring everywhere. */
+:focus-visible {
+  outline: 3px solid var(--ol-color-focus, var(--accent));
+  outline-offset: 2px;
+}
+
+/* Fields (§4): 44 px, the label above in the body colour, the ring instead of the border on focus. */
+.field-label {
+  font-size: var(--ol-text-sm, 0.8rem);
+  font-weight: 600;
+  color: var(--text);
+}
+
+input:not([type='checkbox'], [type='radio'], [type='file'], [type='range']),
+select {
+  box-sizing: border-box;
+  min-height: 2.75rem;
+  padding: 0 var(--ol-space-3, 0.55rem);
+}
+
+textarea {
+  padding: var(--ol-space-2, 0.4rem) var(--ol-space-3, 0.55rem);
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--ol-color-focus, var(--accent));
+}
+
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline-offset: -1px;
+}
+
+/* A card's quick add and a card's stage picker stay compact: they sit inside a 288 px lane. */
+.quick-add input {
+  min-height: 2rem;
+}
+
+.board-card-move {
+  min-height: 0;
+  padding: 0.1rem 0.25rem;
+}
+
+/*
+ * Buttons (§4). Only buttons that take Philo's plain look are reshaped: a classed one (menu items, icon buttons, the
+ * menu triggers, link buttons) keeps its own geometry. Default: bordered surface, 40 px, 600. Primary (every submit but
+ * `.secondary`, `.primary`, the New lead link): the action fill. Danger: a `type="button"` one starts a destructive
+ * action behind a confirmation and is quiet red text; the filled red is only the submit that confirms it.
+ */
+button:not([class]),
+button.primary,
+button.secondary,
+button.danger,
+a.button-link {
+  box-sizing: border-box;
+  min-height: 2.5rem;
+  padding: 0 var(--ol-space-4, 0.8rem);
+  border-radius: var(--ol-radius, var(--radius));
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.2;
+  transition:
+    background var(--ol-dur, 0s) var(--ol-ease, ease),
+    border-color var(--ol-dur, 0s) var(--ol-ease, ease),
+    color var(--ol-dur, 0s) var(--ol-ease, ease);
+}
+
+button:not([class]):hover:not(:disabled),
+button.secondary:hover:not(:disabled) {
+  background: var(--ol-color-surface-2, var(--surface-hover));
+}
+
+button[type='submit'],
+button.primary,
+a.button-link {
+  background: var(--ol-color-action, var(--accent));
+  border-color: var(--ol-color-action, var(--accent));
+  color: var(--ol-color-on-primary, var(--accent-contrast));
+}
+
+button[type='submit']:hover:not(:disabled),
+button.primary:hover:not(:disabled),
+a.button-link:hover {
+  background: var(--ol-color-action-hover, var(--accent));
+  border-color: var(--ol-color-action-hover, var(--accent));
+  filter: none;
+}
+
+button[type='submit'].secondary {
+  font-weight: 600;
+}
+
+button.danger {
+  background: var(--ol-color-danger-strong, var(--error));
+  border-color: var(--ol-color-danger-strong, var(--error));
+  color: var(--ol-color-on-primary, var(--accent-contrast));
+}
+
+button.danger:hover:not(:disabled) {
+  background: var(--ol-color-danger-strong-hover, var(--error));
+  border-color: var(--ol-color-danger-strong-hover, var(--error));
+  filter: none;
+}
+
+button.danger[type='button'] {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ol-color-danger, var(--error));
+}
+
+button.danger[type='button']:hover:not(:disabled) {
+  background: var(--ol-color-danger-soft, var(--error-bg));
+  border-color: transparent;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Buttons that sit in a tight place keep a smaller height: the theme picker's tiles and a lane's quick add (32 px). */
+.theme-picker button {
+  min-height: 0;
+  padding: 0.45rem 0.25rem;
+  font-size: var(--ol-text-xs, 0.78rem);
+  font-weight: 500;
+}
+
+.theme-picker button[aria-pressed='true'] {
+  font-weight: 600;
+}
+
+.quick-add .stage-form-actions button {
+  min-height: 2rem;
+  padding: 0 var(--ol-space-3, 0.6rem);
+}
+
+/* A signed-out card's one action spans the card (§8, .ol-btn-block). */
+.auth-card button {
+  min-height: 2.875rem;
+  font-size: var(--ol-text-md, 0.9375rem);
+}
+
+/* An icon button (§4): 32 px, quiet, the heading colour on hover. Philo's are 28 px beside a lane's title. */
+.icon-button {
+  border-radius: var(--ol-radius-sm, var(--radius));
+}
+
+.icon-button:hover:not(:disabled),
+.icon-button[aria-expanded='true'] {
+  color: var(--ol-color-heading, var(--text));
+}
+
+/*
+ * The app bar (§3.2, pattern B): 56 px, the 3 px green rule along its top, the app name, then the tabs. The current tab
+ * is underlined in the link colour; the rule is the one place green marks "here".
+ */
+.topbar {
+  box-shadow: inset 0 var(--ol-rule-width, 0) 0 var(--ol-color-accent, transparent);
+}
+
+.wordmark {
+  color: var(--ol-color-heading, var(--text));
+  font-size: var(--ol-text-lg, 1.05rem);
+  letter-spacing: -0.01em;
+}
+
+.topnav a {
+  font-weight: 500;
+}
+
 .topnav a[aria-current='page'] {
-  border-bottom-color: var(--ol-color-accent, var(--accent));
+  color: var(--ol-color-heading, var(--text));
+  font-weight: 600;
+  border-bottom-color: var(--ol-color-link, var(--accent));
+}
+
+/* The page (§3.3): at most 76 rem, 32 px above, 24 px at the sides (16 on a phone). */
+main {
+  padding: var(--ol-space-6, 1.5rem) var(--ol-space-5, 1.5rem) var(--ol-space-7, 3rem);
+}
+
+.screen,
+.install-banner {
+  max-width: 76rem;
+}
+
+.screen-head {
+  align-items: flex-start;
+}
+
+/* Cards (§3.3): radius-lg, a 1 px border, the resting shadow. */
+.panel,
+.grid-scroll,
+.auth-card {
+  box-shadow: var(--shadow-card);
+}
+
+/* Tables (§4): header cells in the eyebrow type on surface-2, cells top-aligned. */
+.grid th {
+  font-size: var(--ol-text-xs, 0.8rem);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.grid td {
+  vertical-align: top;
+}
+
+.grid td a {
+  font-weight: 600;
+}
+
+/* Pills (§4): 12 px, 600, never wrapping their label. */
+.tag,
+.board-column-count {
+  font-size: var(--ol-text-xs, 0.75rem);
+  font-weight: 600;
+}
+
+/* Selected (§2.1): the selected tint behind the current settings section. */
+.settings-nav a[aria-current='page'] {
+  color: var(--ol-color-heading, var(--text));
+  background: var(--ol-color-primary-soft, var(--surface));
+  box-shadow: inset 3px 0 0 var(--ol-color-link, var(--accent));
+}
+
+/* Notices (§7.1): soft background in their tone. "That worked" is the good tone. */
+.notice-ok {
+  color: var(--ol-color-good-ink, var(--text));
+  background: var(--ol-color-accent-soft, var(--surface-sunken));
+  border-color: transparent;
+}
+
+/* Menus: Philo's own (the funnel switcher, a lane's tools, the account menu when the chrome is not there). */
+.menu-panel {
+  border-radius: var(--ol-radius-lg, var(--radius-lg));
+}
+
+.menu-item {
+  border-radius: var(--ol-radius-sm, var(--radius));
+  font-size: var(--ol-text-sm, 0.95rem);
+  font-weight: 500;
+}
+
+.menu-item:hover:not(:disabled) {
+  background: var(--ol-color-surface-2, var(--surface-hover));
+}
+
+.menu-heading {
+  font-size: var(--ol-text-xs, 0.78rem);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .menu-panel {
+    animation-duration: var(--ol-dur, 120ms);
+    animation-timing-function: var(--ol-ease, ease-out);
+  }
+}
+
+@media (max-width: 760px) {
+  main {
+    padding: var(--ol-space-5, 1rem) var(--ol-space-4, 1rem) var(--ol-space-6, 2.5rem);
+  }
+
+  .settings-nav a[aria-current='page'] {
+    background: none;
+    box-shadow: inset 0 -2px 0 var(--ol-color-link, var(--accent));
+  }
+
+  .new-lead {
+    padding: 0 var(--ol-space-3, 0.5rem);
+  }
 }
