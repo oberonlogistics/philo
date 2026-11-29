@@ -7,12 +7,17 @@ and the code win. The Oberon wiring (§3) is in `oberon/web/` (`ol/chrome-wiring
 ([`CUTOVER.md`](../CUTOVER.md#release-2-chrome-and-several-users)). The landing order with the identity and
 notification work is in [`identity.md` §2.1](identity.md#21-landing-order-for-all-three-fork-specs).
 
+Revised 2026-11-29 for common v2.4.0 (`ol/common-v2.4`): the theme is the shared `ol-theme` cookie, applied before the
+first paint by `philo-theme.js` (§4.1); the account menu is drawn from Philo's own record of the person (`me`), so the
+OL Auth token asks for `auth:apps` only; and `philo-ol.css` carries Philo's components in the shared shapes
+([`design.md`](design.md)). §2 is unchanged.
+
 **Goal.** Every signed-in Philo page shows the shared Oberon Logistics chrome at the right of its top bar:
 `<ol-notifications>` (the shared bell), `<ol-app-switcher current="…">` and `<ol-account-menu>`. The chrome loads at
 runtime from OL Auth (`https://auth.oberonlogistics.com/chrome/v1/ol-chrome.js`, `tokens.css`, `fonts.css`). The theme
-comes from the person's OL Auth account (`GET /api/v1/me`). The chrome needs a second token
-(`auth:apps auth:account`, audience `https://auth.oberonlogistics.com/api`) and a Notify token (`notify:read`), and the
-PWA's CSP has to allow all of it.
+is the shared `ol-theme` cookie on `oberonlogistics.com` (common DESIGN §2.2), so one choice holds in every OL app. The
+chrome needs a second token (`auth:apps`, audience `https://auth.oberonlogistics.com/api`, for the switcher) and a
+Notify token (`notify:read`), and the PWA's CSP has to allow all of it.
 
 **Approach.** Philo gets a small, vendor-neutral seam upstream: an operator-supplied *host script* that the PWA loads,
 plus a slot in the top bar, a token hook and a CSP that the operator can extend. The Oberon layer is then one script
@@ -282,21 +287,27 @@ notifications module), which layers the Oberon files onto the stock image built 
 | File | What it is |
 |---|---|
 | `oberon/web/philo-host.js` | The host script (§3.2). Framework-free, a classic script with no build step. |
-| `oberon/web/philo-ol.css` | Maps Philo's CSS variables onto `--ol-*` tokens (§4). |
+| `oberon/web/philo-ol.css` | Maps Philo's CSS variables onto `--ol-*` tokens, then Philo's components onto the shared shapes (§4, [`design.md`](design.md)). |
+| `oberon/web/philo-theme.js` | The first-paint theme boot script (§4.1). A classic script, no build step. |
 | `oberon/web/test/*.test.ts` | Tests against a stub chrome (§6). Run by `oberon/scripts/verify.sh` and `ol-ci.yml`. |
-| `oberon/Dockerfile` | Copies `oberon/web/*.js` and `*.css` into `apps/web/dist/oberon/`, so they're served same-origin at `/oberon/…`. [`DEPLOY.md`](../DEPLOY.md) §2.1. |
+| `oberon/scripts/inject-theme-boot.mjs` | Adds `philo-theme.js` to the built shell's `<head>` (§4.1). Run by `oberon/Dockerfile`. |
+| `oberon/common.json`, `oberon/scripts/sync-common.mjs` | The common release this layer is written against: tag, commit, hashes; no content ([`design.md`](design.md) §1). |
+| `oberon/Dockerfile` | Copies `oberon/web/*.js` and `*.css` into `apps/web/dist/oberon/`, so they're served same-origin at `/oberon/…`, and replaces `dist/index.html` with the injected shell. [`DEPLOY.md`](../DEPLOY.md) §2.1. |
 
 The image serves `/oberon/` with no `Cache-Control` (ADR-0013's `no-cache` covers only `/host/`), so the script URL
 carries `?v=<tag>` and the script loads `philo-ol.css` from beside itself **with the same query**: one bump per
-release versions both files ([`DEPLOY.md`](../DEPLOY.md) §3.2).
+release versions both files ([`DEPLOY.md`](../DEPLOY.md) §3.2). `philo-theme.js` is versioned by its content hash,
+which the injection writes into the shell.
 
 ### 3.2 `philo-host.js`
 
 It implements ADR-0013's contract (`window.PhiloHost.mount(ctx)`, `PhiloHostContext` version 1,
 `apps/web/src/host.ts`). It does the following, in order:
 
-1. Adds `<link rel=stylesheet>` for `${ctx.issuer}/chrome/v1/tokens.css`, `${ctx.issuer}/chrome/v1/fonts.css` and
-   `philo-ol.css` from beside the script (in that order, so the mapping sees the tokens). Then it loads
+1. Remembers the three stylesheet URLs and `ctx.config.themeDomain` in `localStorage["philo.ol-host"]` for
+   `philo-theme.js` (§4.1). Adds `<link rel=stylesheet>` for `${ctx.issuer}/chrome/v1/tokens.css`,
+   `${ctx.issuer}/chrome/v1/fonts.css` and `philo-ol.css` from beside the script (in that order, so the mapping sees
+   the tokens), except one `philo-theme.js` already added on this load, which it keeps. Then it loads
    `${ctx.issuer}/chrome/v1/ol-chrome.js` with `data-issuer`, `data-defer-config` and `crossorigin="anonymous"`, once
    per page. A trailing `/` on the issuer is trimmed.
 2. Builds, for `ctx.slot`:
@@ -306,10 +317,15 @@ It implements ADR-0013's contract (`window.PhiloHost.mount(ctx)`, `PhiloHostCont
      as `PHILO_OIDC_CLIENT_ID`: `philo` (`identity.md` §5).
    - `<ol-account-menu>` with one `<a slot="item">` for each of `ctx.accountItems`. A plain click calls
      `preventDefault()` and then `ctx.navigate(path)`. It gets `compact` below 760 px through a `matchMedia` listener.
-3. Calls `OLChrome.configure({ issuer, notifyUrl, getToken, onSignOut })` **before** the elements connect, and
-   `OLChrome.refresh()` when the chrome was already on the page (a later sign-in), so no element draws the last
-   person's account:
-   - `getToken({audience})`: `"auth"` → `ctx.getToken({ resource: \`${issuer}/api\`, scope: "auth:apps auth:account" })`.
+3. Calls `OLChrome.configure({ issuer, themeDomain, me, notifyUrl, getToken, onSignOut })` **before** the elements
+   connect, and `OLChrome.refresh({ me })` when the chrome was already on the page (a later sign-in), so no element
+   draws the last person's account:
+   - `themeDomain`: `ctx.config.themeDomain`, trimmed and lower-cased; anything that is not a bare domain name is `''`
+     (no shared cookie: the chrome then keeps the theme in this origin's storage only).
+   - `me`: `{ name, email }` from `ctx.user`, Philo's own record of the person (common's `configure`, "`me`"). The menu
+     therefore never calls OL Auth's `GET /me`, and shows initials and no role pills: `ctx.user` carries no picture and
+     no OL roles (§7, item 7).
+   - `getToken({audience})`: `"auth"` → `ctx.getToken({ resource: \`${issuer}/api\`, scope: "auth:apps" })`.
      `"notify"` → `ctx.getToken({ resource: ctx.config.notifyResource, scope: "notify:read" })`. Anything else → `null`.
      Both resources must be listed, exactly as the script asks for them, in `PHILO_WEB_HOST_TOKEN_RESOURCES`; Philo
      answers `null` for anything else. No `prompt`: OL Auth answers the first request for a new audience only without
@@ -319,8 +335,9 @@ It implements ADR-0013's contract (`window.PhiloHost.mount(ctx)`, `PhiloHostCont
 4. Inserts the elements and requires `<ol-account-menu>` to upgrade (an open shadow root). A chrome that defines it
    after its script has loaded gets `READY_MS` (2 s).
 5. **Theme sync** (§4): it watches `document.documentElement`'s `data-theme` with a `MutationObserver` and calls
-   `ctx.setTheme(…)` when the value differs from the last one it saw. That guard matters: `setTheme` writes the same
-   attribute, and without it the two would loop.
+   `ctx.setTheme(…)` when the value differs from the last one it saw, then records the value in
+   `localStorage["philo.ol-theme-synced"]`. That guard matters: `setTheme` writes the same attribute, and without it
+   the two would loop.
 6. Resolves `{ replaces: ['account-menu'] }`.
 
 **Failures.** ADR-0013 gives the mount 5 s from injecting `philo-host.js`; the stylesheets, `ol-chrome.js` and the
@@ -332,11 +349,11 @@ upgrade all come out of that, which is why `READY_MS` is shorter.
 - *After it resolves*, it calls `ctx.fallback()` (Philo shows its own menu again) when the account menu reports an
   error before the person has used it, when the menu leaves the slot, or when `ol-chrome.js` throws. A muted
   cross-origin "Script error." names no script and isn't counted. Philo's own watch (an empty slot) also applies.
-- On `ctx.signal` abort it removes its stylesheets, empties the slot, and drops its observers, listeners and token
-  access.
+- On `ctx.signal` abort it removes the stylesheets it added (not those `philo-theme.js` added: they style the
+  signed-out screens too), empties the slot, and drops its observers, listeners and token access.
 - `/sign-out` signs out whatever the top bar shows (ADR-0013).
 
-It ignores `ctx.user` and `ctx.role`: the account menu reads the person from OL Auth (`GET /api/v1/me`).
+It reads `ctx.user` for `me` and ignores `ctx.role`.
 
 ### 3.3 Environment (production)
 
@@ -347,13 +364,15 @@ source.
 
 ```sh
 PHILO_WEB_HOST_SCRIPT_URL=/oberon/philo-host.js?v=<tag>
-PHILO_WEB_HOST_CONFIG={"notifyUrl":"https://notify.oberonlogistics.com","notifyResource":"https://notify.oberonlogistics.com"}
+PHILO_WEB_HOST_CONFIG={"notifyUrl":"https://notify.oberonlogistics.com","notifyResource":"https://notify.oberonlogistics.com","themeDomain":"oberonlogistics.com"}
 PHILO_WEB_HOST_TOKEN_RESOURCES=https://auth.oberonlogistics.com/api,https://notify.oberonlogistics.com
 PHILO_WEB_ASSET_ORIGINS=https://auth.oberonlogistics.com/chrome/v1/
 PHILO_WEB_CONNECT_ORIGINS=https://notify.oberonlogistics.com
 ```
 
-- **Script.** Same-origin, so `'self'` covers it and the policy gains nothing for it.
+- **Script.** Same-origin, so `'self'` covers it and the policy gains nothing for it. So is `philo-theme.js`.
+- **`themeDomain`** is the parent every OL app shares, the value the other apps pass (common DESIGN §2.2). Without
+  it Philo's theme is its own: the chrome writes no cookie on a public host.
 - **Token resources.** `${issuer}/api` with no trailing slash, and `notifyResource` exactly as written in
   `PHILO_WEB_HOST_CONFIG`: Philo compares them as exact strings. Philo refuses at startup a list that names its own
   audience, or one set without `PHILO_OIDC_AUDIENCE`.
@@ -377,9 +396,11 @@ PHILO_WEB_CONNECT_ORIGINS=https://notify.oberonlogistics.com
 ### 3.4 What the chrome needs from the auth work (`ol/spec-auth`)
 
 1. External-IdP sign-in through OL Auth, with `resource` on the request (philo-crm/philo#61, which UP-2 builds on).
-2. The OL Auth public client is **first-party**, and it holds `auth:apps`, `auth:account` and `notify:read`, with the
-   audiences `https://auth.oberonlogistics.com/api` and Notify's identifier. Those audiences are for the extra tokens,
-   **never the sign-in token** (Handbook `deployment.md`, "Scopes"/"Audiences"/"First-party").
+2. The OL Auth public client is **first-party**, and it holds `auth:apps` and `notify:read`, with the audiences
+   `https://auth.oberonlogistics.com/api` and Notify's identifier. Those audiences are for the extra tokens, **never
+   the sign-in token** (Handbook `deployment.md`, "Scopes"/"Audiences"/"First-party"). Since common v2.4.0 Philo asks
+   for `auth:account` no more; leave it on the client's list until the chrome's `GET /me` fallback is gone, so an
+   older `philo-host.js` (a rollback) still works.
 3. The tile: `launch_url` must be on Philo's origin (`https://philo.oberonlogistics.com/`). OL Auth serves the chrome
    assets cross-origin only to the launch origins of enabled first-party clients (integration.md §9). It also needs a
    tint and glyph that no other app in the switcher uses (DESIGN §6). **The orchestrator picks them, because this repo
@@ -392,19 +413,50 @@ PHILO_WEB_CONNECT_ORIGINS=https://notify.oberonlogistics.com
 
 ## 4. Theme
 
-- **The OL Auth account's value wins.** The chrome reads `theme` from `GET /api/v1/me` and applies it, and the account
-  menu saves changes with `PATCH /api/v1/me`. Philo's own picker is hidden once the host replaces the account menu, so
-  the person has only one control for it.
+- **The shared cookie wins** (common DESIGN §2.2, v2.4.0). The theme is a browser setting, not an account one: the
+  `ol-theme` cookie on `themeDomain` (`light`, `dark` or `system`), with `localStorage["ol-theme"]` as this origin's
+  copy. The chrome reads it when configured, applies it to `data-theme`, and writes it when the person picks a theme
+  in its menu; it also follows another tab or app (focus, `pageshow`, a `BroadcastChannel`). Philo's own picker is
+  hidden once the host replaces the account menu, so the person has only one control for it.
 - Both systems write `<html data-theme>` with the same meaning, so they agree without translation. What Philo adds is
-  the `theme-color` meta and its `philo.theme` copy. Because the chrome applies the account's theme without an event
+  the `theme-color` meta and its `philo.theme` copy. Because the chrome applies the shared theme without an event
   (`ol-theme-change` fires only on a click in the menu), the host script watches the attribute rather than the event
-  (§3.2, step 4) and passes every change to `ctx.setTheme`.
-- First paint: `main.tsx:9` applies `philo.theme` before React. After the first visit, the host script has kept
-  `philo.theme` equal to the account's value, so the first paint is right. On a new device the first paint follows the
-  system until `/me` answers, exactly as in every other OL app.
+  (§3.2, step 5) and passes every change to `ctx.setTheme`.
+- **Philo's own picker still counts.** Signed out, or after the chrome fell back, the person can change `philo.theme`
+  with Philo's picker. Without §4.1 the chrome would overrule that choice with the cookie (or with *system*) at the
+  next load. `philo-theme.js` reads a `philo.theme` that differs from the last value the host synced as a newer choice
+  and shares it.
+
+### 4.1 First paint: `philo-theme.js`
+
+Every OL app runs a same-origin, blocking boot script in `<head>` that applies the cookie before the first paint (never
+from the issuer, so a slow OL Auth never delays a page). Common ships `ol-theme.js` for it, but this repository cannot
+carry a copy (private source, public repository), so `oberon/web/philo-theme.js` is Philo's own implementation of the
+same contract, written from DESIGN §2.2 and tested in `oberon/web/test/philo-theme.test.ts`.
+
+- **Where it runs.** Philo's `index.html` is upstream's and has no seam for a head script, so `oberon/Dockerfile` adds
+  `<script src="/oberon/philo-theme.js?v=<content hash>">` as the last element of the built shell's `<head>`
+  (`oberon/scripts/inject-theme-boot.mjs`). It runs after Philo's stylesheet link and before `main.tsx`, which applies
+  `philo.theme`. Same-origin, so the CSP's `'self'` already allows it. The image check in `ol-release.yml` asserts the
+  shell loads it.
+- **What it knows.** The shell is a static file, so the script cannot read `PHILO_WEB_HOST_CONFIG`. `philo-host.js`
+  leaves the stylesheet URLs and `themeDomain` in `localStorage["philo.ol-host"]` at each mount. Until a first mount on
+  this origin (a fresh device; standalone mode, which never mounts) the script does nothing at all, and Philo paints
+  as it always has; the chrome corrects the theme when it loads.
+- **What it does**, after that: adds the remembered stylesheets (tokens, fonts, `philo-ol.css`; not render-blocking),
+  so signed-out screens and the first paint of a signed-in one have the shared look. Then picks the theme: a Philo
+  pick since the last sync; else the cookie (read only when this host can write it under `themeDomain`, the chrome's
+  rule); else `localStorage["ol-theme"]`; else `philo.theme`; else *system*. It rewrites the cookie with that value
+  when it came from storage (Safari keeps a script-written cookie seven days), sets `ol-theme`, `philo.theme` and the
+  sync marker to it, and applies it. An empty browser writes no cookie, so it never tells every other app *system*.
+- **Cookie attributes** (DESIGN §2.2): `Path=/`, `Max-Age=34560000`, `SameSite=Lax`, `Domain=<themeDomain>`, `Secure`
+  on https; not `HttpOnly`, because scripts read it. A local host (`localhost`, an address) gets a host-only cookie.
+
+### 4.2 CSS
+
 - **CSS mapping** (`oberon/web/philo-ol.css`): Philo keeps its own stylesheet, and this file redefines Philo's variables
   as `--ol-*` tokens under the same light and dark selectors as `index.css:54,76-77`. Because the variable values come
-  from `tokens.css`, OL Auth's dark values apply automatically. Proposed mapping:
+  from `tokens.css`, OL Auth's dark values apply automatically. The mapping:
 
   | Philo | OL token |
   |---|---|
@@ -412,7 +464,7 @@ PHILO_WEB_CONNECT_ORIGINS=https://notify.oberonlogistics.com
   | `--surface`, `--surface-sunken`, `--surface-hover` | `--ol-color-surface`, `--ol-color-surface-2`, `--ol-color-surface-2` |
   | `--border`, `--border-strong` | `--ol-color-border`, `--ol-color-border-strong` |
   | `--text`, `--muted` | `--ol-color-text`, `--ol-color-muted` |
-  | `--accent`, `--accent-soft`, `--accent-contrast` | `--ol-color-action`, `--ol-color-primary-soft`, `--ol-color-on-primary` |
+  | `--accent`, `--accent-soft`, `--accent-contrast` | `--ol-color-link`, `--ol-color-primary-soft`, `--ol-color-on-primary` |
   | `--brand`, `--brand-contrast` | `--ol-color-primary`, `--ol-color-on-primary` |
   | `--error`, `--error-bg` | `--ol-color-danger`, `--ol-color-danger-soft` |
   | `--warn`, `--warn-bg` | `--ol-color-warn`, `--ol-color-warn-soft` |
@@ -421,15 +473,17 @@ PHILO_WEB_CONNECT_ORIGINS=https://notify.oberonlogistics.com
   | `--font-ui`, `--font-mono` | `--ol-font-sans`, `--ol-font-mono` |
   | `--topbar-height` | `--ol-topbar-height` |
 
-  Philo's `--warn-border` and `.topnav`'s accent underline have no exact token. They keep Philo's values, and the
-  underline uses `--ol-color-accent` (the green rule, which is never placed behind text). `--accent` maps to `action`
-  rather than `link`, because Philo uses it for both fills and links. The pairs `--accent` on `--accent-contrast`
-  and `--text` on `--bg` inherit OL's AA checks, but Philo-only combinations (for example `--accent` text on
-  `--accent-soft`) need a contrast pass in review. `theme.ts:42`'s hard-coded `TOPBAR_COLORS` stay Philo's, so the
-  status bar can be off by a shade under OL colours. That's acceptable, and the alternative would be an upstream
+  Philo's `--warn-border` has no exact token and keeps Philo's value. `--accent` maps to `link`, not `action`:
+  Philo uses it for text (links, the current tab, focus) as well as fills, and dark mode's action colour is a fill
+  colour that fails AA as text on the dark background. The fills (submit and primary buttons, *New lead*) read
+  `--ol-color-action` directly in the component layer. `theme.ts:42`'s hard-coded `TOPBAR_COLORS` stay Philo's, so
+  the status bar can be off by a shade under OL colours. That's acceptable, and the alternative would be an upstream
   edit for one colour.
-- **Phasing:** the chrome works with or without `philo-ol.css`. If the visual review of the mapping drags on, ship the
-  chrome first and the CSS after.
+- **Components.** After the tokens, the file restyles Philo's own components in the guide's shapes: type scale,
+  buttons, fields, focus ring, the app bar's green rule, cards, tables, pills, notices. What it changes and where
+  Philo deliberately differs from the guide is in [`design.md`](design.md).
+- **Without `tokens.css`** (OL Auth down) every `--ol-*` read falls back: Philo's tokens to Philo's own value for the
+  scheme, the components to Philo's tokens. The page keeps Philo's colours and takes only the shared sizes.
 
 ---
 
@@ -449,9 +503,10 @@ PHILO_WEB_CONNECT_ORIGINS=https://notify.oberonlogistics.com
   OL Auth's API. The HTTP cache (1 h, `ETag`) covers repeat loads. Offline, or with OL Auth down, the host script fails
   to load the chrome. Philo then keeps its own account menu, because `mount` never resolves with `replaces`. The person
   can still sign out, and the app works as far as Philo's own server is reachable.
-- `/oberon/philo-host.js` and `philo-ol.css` are same-origin but outside `/assets`, so the SW doesn't cache them either.
-  The standalone server gives them no `Cache-Control`, and the HTTP cache revalidates them by `ETag`/`Last-Modified`.
-  That's fine for two small files.
+- `/oberon/philo-host.js`, `philo-ol.css` and `philo-theme.js` are same-origin but outside `/assets`, so the SW doesn't
+  cache them either. The standalone server gives them no `Cache-Control`, and the HTTP cache revalidates them by
+  `ETag`/`Last-Modified`. That's fine for three small files. Offline, the boot script fails to load and the shell
+  paints with `philo.theme`, which the last sync left equal to the shared theme.
 
 ---
 
@@ -470,6 +525,11 @@ None of this needs OL Auth or Notify running.
      and no `prompt`, and any other audience gives `null`.
    - Account items call `ctx.navigate` and don't follow the link.
    - Setting `data-theme` calls `ctx.setTheme` once, with no loop when `setTheme` writes the same value back.
+   - `configure` gets `me` from `ctx.user` and a cleaned `themeDomain`; the settings for the boot script are
+     remembered and its stylesheets reused.
+   - `philo-theme.test.ts` runs the boot script against jsdom's real cookie jar: precedence, the cookie's attributes
+     and domain rule, Philo's own pick, and doing nothing before a first mount. `philo-ol-css.test.ts` holds the
+     mapping's fallbacks and the guide's rules (no colour literals, green only for the rule, link-coloured tab).
    - `onSignOut` calls `ctx.signOut`, and `signal` abort empties the slot and disconnects the observer.
    - When the chrome script fails to load, `mount` rejects, so Philo keeps its own menu.
 2. **CSP.** A standalone-app test, booted with §3.3's env and an external issuer of `https://auth.example.test`,
@@ -503,3 +563,10 @@ Run all of it from `oberon/scripts/verify.sh`. Add a step: `npx vitest run --roo
 6. **Upstream appetite for UP-3.** The maintainer may not want a script hook at all. If they refuse, the fallback is an
    `ol/` edit of `AppShell.tsx` (one slot `<div>` and a hidden `AccountMenu`) plus `standalone` (the CSP), and both
    get recorded in the `oberon/AGENTS.md` table. UP-1, UP-2 and UP-4 still stand alone.
+7. **The account menu's avatar and roles.** With `me` from `ctx.user`, the menu shows initials and no role pills,
+   where OL Auth's `GET /me` gave the uploaded avatar. Philo keeps no picture: the ID token's `picture` claim is read
+   once at sign-in and the token lives in memory only. Options: a generic upstream addition of an optional
+   `ctx.user.picture` (from the stored session), or accept initials. Roles are OL Auth's and have no place in Philo.
+8. **A head-script seam upstream.** `philo-theme.js` is added to the built shell by the Oberon Dockerfile because
+   Philo's `index.html` has no seam for it. A generic `PHILO_WEB_HEAD_SCRIPT_URL` (one same-origin classic script,
+   rendered into the shell by the server) would replace the injection; worth proposing with ADR-0013's next change.

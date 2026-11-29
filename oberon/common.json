@@ -1,0 +1,29 @@
+{
+  "repo": "oberonlogistics/oberonlogistics-common",
+  "ref": "v2.4.0",
+  "commit": "cdbf5b03c0b1c72d21bb2535c74ea6a2dd74abab",
+  "runtime": {
+    "tokens.css": {
+      "path": "packages/brand/tokens.css",
+      "sha256": "f7c90001a9460ccf5dd2e6c1592a181932677b4a4a43b92ce3251ce7ff6729cd"
+    },
+    "fonts.css": {
+      "path": "packages/brand/fonts.css",
+      "sha256": "7382a8b1eff6746f04a362dbeb40ec351fe4d0bdf4f677d00b04a70ca84e4ebe"
+    },
+    "ol-chrome.js": {
+      "path": "packages/chrome/ol-chrome.js",
+      "sha256": "2e81b6a0aea91238cf9f8b22aa2ad7fa6e6c6b2cd46de0d6c10c4135e959250b"
+    }
+  },
+  "references": {
+    "guide": {
+      "path": "DESIGN.md",
+      "sha256": "72b6ea973a4f5b5e53d1c55d1158d5695a1cc69240127451911b58090288e755"
+    },
+    "theme-boot": {
+      "path": "packages/chrome/ol-theme.js",
+      "sha256": "f71c6054dd585c0a74edbbadc0a667949a003a522431b503b47e7b96755a1d42"
+    }
+  }
+}

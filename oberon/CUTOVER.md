@@ -675,7 +675,8 @@ it.
   new-lead notifications in the bell. Anyone outside both roles is refused.
 - [ ] **The `philo` client** holds `auth:apps`, `auth:account` and `notify:read`, with the audiences
   `https://auth.oberonlogistics.com/api` and `https://notify.oberonlogistics.com`, and is first-party (identity spec
-  §5, "Public client"). Without them Philo works, but the chrome falls back to Philo's own menu.
+  §5, "Public client"). Without them Philo works, but the chrome falls back to Philo's own menu. Philo asks for
+  `auth:apps` only since common v2.4.0; `auth:account` stays on the list for a rollback (chrome spec §3.4).
 - [ ] **The tile** has `launch_url` `https://philo.oberonlogistics.com/`, required scope `philo:user`, and a tint and
   glyph no other app uses (chrome spec §3.4).
 - [ ] **For agents** (identity spec §5): the Philo resource and both scopes are `dynamic_clients: true`, and the
@@ -823,7 +824,7 @@ PHILO_OIDC_AGENT_CLIENT_IDS=*
 
 # Chrome: chrome spec §3.3 (philo-crm/philo#78, in v0.7.0; ol/chrome-wiring)
 PHILO_WEB_HOST_SCRIPT_URL=/oberon/philo-host.js?v=<tag>
-PHILO_WEB_HOST_CONFIG={"notifyUrl":"https://notify.oberonlogistics.com","notifyResource":"https://notify.oberonlogistics.com"}
+PHILO_WEB_HOST_CONFIG={"notifyUrl":"https://notify.oberonlogistics.com","notifyResource":"https://notify.oberonlogistics.com","themeDomain":"oberonlogistics.com"}
 PHILO_WEB_HOST_TOKEN_RESOURCES=https://auth.oberonlogistics.com/api,https://notify.oberonlogistics.com
 PHILO_WEB_ASSET_ORIGINS=https://auth.oberonlogistics.com/chrome/v1/
 PHILO_WEB_CONNECT_ORIGINS=https://notify.oberonlogistics.com

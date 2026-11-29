@@ -1,7 +1,8 @@
 # `oberon/web/`
 
 Static files the Oberon layer serves from Philo's own origin at `/oberon/<file>`: the chrome host script
-`philo-host.js` and the token mapping `philo-ol.css` (see [`../docs/chrome.md`](../docs/chrome.md) §3.1).
+`philo-host.js`, the stylesheet `philo-ol.css` and the theme boot script `philo-theme.js` (see
+[`../docs/chrome.md`](../docs/chrome.md) §3.1 and [`../docs/design.md`](../docs/design.md)).
 
 `oberon/Dockerfile` copies every top-level `*.js` and `*.css` here into `apps/web/dist/oberon/` of the image.
 Nothing else is copied, so `test/`, `vitest.config.ts` and this README stay out. Keep shipped file names flat

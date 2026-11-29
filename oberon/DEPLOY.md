@@ -56,9 +56,18 @@ FROM busybox:1.37@sha256:<index digest> AS oberon-web
 COPY oberon/web/ /in/
 RUN mkdir /out && find /in -maxdepth 1 -type f \( -name '*.js' -o -name '*.css' \) -exec cp {} /out/ \;
 
+FROM ${PHILO_BASE} AS oberon-shell
+COPY oberon/scripts/inject-theme-boot.mjs oberon/web/philo-theme.js /tmp/oberon/
+RUN node /tmp/oberon/inject-theme-boot.mjs /app/apps/web/dist/index.html /tmp/oberon/philo-theme.js /tmp/index.html
+
 FROM ${PHILO_BASE}
 COPY --from=oberon-web /out/ /app/apps/web/dist/oberon/
+COPY --from=oberon-shell /tmp/index.html /app/apps/web/dist/index.html
 ```
+
+- **The shell gains one tag:** `oberon-shell` adds `<script src="/oberon/philo-theme.js?v=<content hash>">` as the
+  last element of the stock `dist/index.html`'s `<head>` (chrome spec §4.1), with the base image's own `node`. It
+  fails the build when the shell no longer has exactly one `</head>`, rather than shipping it without the script.
 
 - **The base image is built first, from the same commit:** `docker build -t philo-upstream:local .` (upstream's
   `Dockerfile`), then `docker build -f oberon/Dockerfile --build-arg PHILO_BASE=philo-upstream:local .`.
@@ -84,7 +93,8 @@ COPY --from=oberon-web /out/ /app/apps/web/dist/oberon/
 - Build the upstream `Dockerfile` (load only, never pushed), then `oberon/Dockerfile` with `PHILO_BASE` set to it.
 - Smoke-test the **layered** image, as upstream's workflow does for the stock one: `GET /version` returns
   `name: philo` and the `package.json` `version`. Then every `oberon/web/*.js` and `*.css` in the checkout must be
-  served at `/oberon/<file>` with 200 (today `philo-host.js` and `philo-ol.css`). And once upstream's standalone app
+  served at `/oberon/<file>` with 200 (today `philo-host.js`, `philo-ol.css` and `philo-theme.js`), and `GET /` must
+  load `philo-theme.js` (the shell the Oberon Dockerfile injects, chrome spec §4.1). And once upstream's standalone app
   sets a `Content-Security-Policy`, `GET /` must still carry it (it does from v0.6.0: `apps/standalone/src/csp.ts`).
 - Push `ghcr.io/oberonlogistics/philo:<tag>` only, and print `<image>:<tag>@sha256:<digest>` in the job summary:
   that is the reference production pins (rule 1 below). Each action is pinned by SHA, as upstream does.
@@ -167,7 +177,8 @@ record the current launch command (`docker inspect`) before the window, because 
   (ADR-0013's mounted directory), so browsers (and Cloudflare, if proxied) cache `/oberon/philo-host.js` and
   `/oberon/philo-ol.css` heuristically. Version the URL per release:
   `PHILO_WEB_HOST_SCRIPT_URL=/oberon/philo-host.js?v=<tag>`. Philo accepts the query, and the script loads
-  `philo-ol.css` from beside itself with the same query, so the one bump versions both. Alternatively, have Caddy add
+  `philo-ol.css` from beside itself with the same query, so the one bump versions both (`philo-theme.js` carries its
+  content hash, written into the shell at build). Alternatively, have Caddy add
   `Cache-Control: no-cache` for `/oberon/*`.
 
 ### 3.3 The OL environment
@@ -203,7 +214,7 @@ PHILO_OIDC_AGENT_CLIENT_IDS=*
 
 # Chrome: chrome spec §3.3 (philo-crm/philo#78, in v0.7.0; ol/chrome-wiring)
 PHILO_WEB_HOST_SCRIPT_URL=/oberon/philo-host.js?v=<tag>
-PHILO_WEB_HOST_CONFIG={"notifyUrl":"https://notify.oberonlogistics.com","notifyResource":"https://notify.oberonlogistics.com"}
+PHILO_WEB_HOST_CONFIG={"notifyUrl":"https://notify.oberonlogistics.com","notifyResource":"https://notify.oberonlogistics.com","themeDomain":"oberonlogistics.com"}
 PHILO_WEB_HOST_TOKEN_RESOURCES=https://auth.oberonlogistics.com/api,https://notify.oberonlogistics.com
 PHILO_WEB_ASSET_ORIGINS=https://auth.oberonlogistics.com/chrome/v1/
 PHILO_WEB_CONNECT_ORIGINS=https://notify.oberonlogistics.com

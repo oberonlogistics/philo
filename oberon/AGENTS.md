@@ -186,7 +186,9 @@ Under `~/src/oberonlogistics/`:
 - `oberonlogistics-common` is **private**. Do not vendor its files here. Load the chrome, tokens,
   fonts and icons at runtime from OL Auth (`https://auth.oberonlogistics.com/chrome/v1/…`), as
   `DESIGN.md` §5.2 shows. Copy a brand image into this repository only when it is already public
-  on the Oberon Logistics website, and say so in the PR.
+  on the Oberon Logistics website, and say so in the PR. The release the Oberon layer follows is
+  pinned by hash in `oberon/common.json`, and Philo's own design choices are in
+  [`docs/design.md`](docs/design.md).
 - Fork issues and PRs are public. Do not put customer details in them.
 - Philo is AGPL-3.0. The fork stays public, so the source of what we run is always available to
   its users.
