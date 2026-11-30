@@ -475,15 +475,16 @@ same contract, written from DESIGN §2.2 and tested in `oberon/web/test/philo-th
 
   Philo's `--warn-border` has no exact token and keeps Philo's value. `--accent` maps to `link`, not `action`:
   Philo uses it for text (links, the current tab, focus) as well as fills, and dark mode's action colour is a fill
-  colour that fails AA as text on the dark background. The fills (submit and primary buttons, *New lead*) read
+  colour that fails AA as text on the dark background. The fills (submit and primary buttons) read
   `--ol-color-action` directly in the component layer. `theme.ts:42`'s hard-coded `TOPBAR_COLORS` stay Philo's, so
   the status bar can be off by a shade under OL colours. That's acceptable, and the alternative would be an upstream
   edit for one colour.
-- **Components.** After the tokens, the file restyles Philo's own components in the guide's shapes: type scale,
-  buttons, fields, focus ring, the app bar's green rule, cards, tables, pills, notices. What it changes and where
+- **Components.** After the tokens, the file gives Philo's own components the shared colour roles (headings, commits,
+  danger, focus ring, the app bar's green rule and current tab, the selected settings section, notices) and keeps
+  Philo's sizes, except the app bar's two actions at the guide's 32 px compact height. What it changes and where
   Philo deliberately differs from the guide is in [`design.md`](design.md).
 - **Without `tokens.css`** (OL Auth down) every `--ol-*` read falls back: Philo's tokens to Philo's own value for the
-  scheme, the components to Philo's tokens. The page keeps Philo's colours and takes only the shared sizes.
+  scheme, the components to Philo's tokens. The page keeps Philo's colours.
 
 ---
 

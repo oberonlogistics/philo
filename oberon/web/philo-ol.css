@@ -8,9 +8,11 @@
  *
  * 1. Philo's design tokens, redefined as the shared ones under the same three selectors as apps/web/src/index.css, so
  *    every Philo rule that reads a token follows. Each var() falls back to Philo's own value for that scheme.
- * 2. Philo's components in the shared shapes (DESIGN.md §2–§4): type scale, 40 px buttons, 44 px fields, the 3 px focus
- *    ring, the 3 px green rule on the app bar, cards, table headers, pills. Without tokens.css they keep Philo's
- *    colours (every --ol-* token has a fallback) and take only the shared sizes.
+ * 2. The shared colour roles on Philo's own components (DESIGN.md §2–§4): headings in the heading colour, commits in
+ *    the action colour, the danger tones, the 3 px focus ring, the 3 px green rule on the app bar and the current tab
+ *    in the link colour. Philo keeps its own sizes, spacing and 15 px root: its controls are one compact height, and
+ *    the shared 40/44 px scale would make them taller than the dense screens they sit on. The one exception is the
+ *    app bar, where the funnel switcher and New lead are the guide's 32 px compact default buttons.
  *
  * Nothing here is copied from oberonlogistics-common; the values are the guide's, read through its tokens.
  */
@@ -93,71 +95,18 @@
 
 /* ---- 2. components ----------------------------------------------------------------------------------------------- */
 
-/*
- * The root (§2.3): the shared scales, and the chrome's own 40 px top-bar tools, are rems of the browser's 16 px, and body
- * text is 15 px. Philo's stylesheet makes the root itself 15 px, which would draw every one of them at 15/16.
- */
-:root {
-  font-size: 100%;
-}
-
-body {
-  font-size: var(--ol-text-md, 0.9375rem);
-}
-
-/* Type (§2.3): headings in the heading colour at 700; H1 is the page title, H2 a card heading, a section's H2 bigger. */
+/* Type (§2.3): headings in the heading colour at 700, at Philo's own sizes. */
 h1,
 h2,
 h3 {
   color: var(--ol-color-heading, var(--text));
   font-weight: 700;
-  letter-spacing: -0.01em;
-  line-height: var(--ol-heading-line-height, 1.2);
 }
 
-h1 {
-  font-size: var(--ol-text-2xl, 1.375rem);
-}
-
-h2 {
-  font-size: var(--ol-text-lg, 0.95rem);
-}
-
-h3 {
-  font-size: var(--ol-text-md, 0.9rem);
-}
-
-.section-head h2 {
-  font-size: var(--ol-text-xl, 1.1rem);
-}
-
-.hint,
-.breadcrumb {
-  font-size: var(--ol-text-sm, 0.82rem);
-}
-
-/* Focus (§1.6): one 3 px ring everywhere. */
+/* Focus (§1.6): one 3 px ring everywhere; a field shows the focus colour on its border instead of a second outline. */
 :focus-visible {
   outline: 3px solid var(--ol-color-focus, var(--accent));
   outline-offset: 2px;
-}
-
-/* Fields (§4): 44 px, the label above in the body colour, the ring instead of the border on focus. */
-.field-label {
-  font-size: var(--ol-text-sm, 0.8rem);
-  font-weight: 600;
-  color: var(--text);
-}
-
-input:not([type='checkbox'], [type='radio'], [type='file'], [type='range']),
-select {
-  box-sizing: border-box;
-  min-height: 2.75rem;
-  padding: 0 var(--ol-space-3, 0.55rem);
-}
-
-textarea {
-  padding: var(--ol-space-2, 0.4rem) var(--ol-space-3, 0.55rem);
 }
 
 input:focus,
@@ -172,97 +121,23 @@ textarea:focus-visible {
   outline-offset: -1px;
 }
 
-/* A card's quick add and a card's stage picker stay compact: they sit inside a 288 px lane. */
-.quick-add input {
-  min-height: 2rem;
-}
-
-.board-card-move {
-  min-height: 0;
-  padding: 0.1rem 0.25rem;
-}
-
 /*
- * Buttons (§4). Only buttons that take Philo's plain look are reshaped: a classed one (menu items, icon buttons, the
- * menu triggers, link buttons) keeps its own geometry. Default: bordered surface, 40 px, 600. Primary (every submit but
- * `.secondary`, `.primary`, the New lead link): the action fill. Danger: a `type="button"` one starts a destructive
- * action behind a confirmation and is quiet red text; the filled red is only the submit that confirms it.
+ * Buttons (§4), colours only. A commit (every submit but `.secondary`, and `.primary`) fills in the action colour.
+ * Danger: a `type="button"` one starts a destructive action behind a confirmation and is quiet red text; the filled red
+ * is only the submit that confirms it.
  */
-button:not([class]),
-button.primary,
-button.secondary,
-button.danger,
-a.button-link {
-  box-sizing: border-box;
-  min-height: 2.5rem;
-  padding: 0 var(--ol-space-4, 0.8rem);
-  border-radius: var(--ol-radius, var(--radius));
-  font-size: 0.875rem;
-  font-weight: 600;
-  line-height: 1.2;
-  transition:
-    background var(--ol-dur, 0s) var(--ol-ease, ease),
-    border-color var(--ol-dur, 0s) var(--ol-ease, ease),
-    color var(--ol-dur, 0s) var(--ol-ease, ease);
-}
-
-button:not([class]):hover:not(:disabled),
-button.secondary:hover:not(:disabled) {
-  background: var(--ol-color-surface-2, var(--surface-hover));
-}
-
 button[type='submit'],
-button.primary,
-a.button-link {
+button.primary {
   background: var(--ol-color-action, var(--accent));
   border-color: var(--ol-color-action, var(--accent));
   color: var(--ol-color-on-primary, var(--accent-contrast));
 }
 
 button[type='submit']:hover:not(:disabled),
-button.primary:hover:not(:disabled),
-a.button-link:hover {
+button.primary:hover:not(:disabled) {
   background: var(--ol-color-action-hover, var(--accent));
   border-color: var(--ol-color-action-hover, var(--accent));
   filter: none;
-}
-
-button[type='submit'].secondary {
-  font-weight: 600;
-}
-
-/* A link that goes somewhere (Funnel settings on the board) is the default button: the same 600 as the others. */
-a.button-link.button-quiet {
-  font-weight: 600;
-}
-
-/*
- * The funnel switcher sits beside New lead in the app bar, so it takes the same geometry: a default button (§4) whose
- * label is the caption and the funnel's name.
- */
-.switcher-trigger {
-  box-sizing: border-box;
-  gap: var(--ol-space-2, 0.4rem);
-  min-height: 2.5rem;
-  padding: 0 var(--ol-space-4, 0.8rem);
-  border-color: var(--ol-color-border-strong, var(--border-strong));
-  border-radius: var(--ol-radius, var(--radius));
-  background: var(--ol-color-surface, var(--surface));
-  font-size: 0.875rem;
-  font-weight: 600;
-  line-height: 1.2;
-}
-
-.switcher-caption {
-  font-size: var(--ol-text-xs, 0.75rem);
-  font-weight: 500;
-}
-
-/* A button that ends a row of fields (Add funnel, Invite, Send test email, Save detail) is as tall as they are. */
-.inline-form > button,
-.field-row-end > button,
-.detail-form > button {
-  min-height: 2.75rem;
 }
 
 button.danger {
@@ -288,47 +163,14 @@ button.danger[type='button']:hover:not(:disabled) {
   border-color: transparent;
 }
 
-button:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-/* Buttons that sit in a tight place keep a smaller height: the theme picker's tiles and a lane's quick add (32 px). */
-.theme-picker button {
-  min-height: 0;
-  padding: 0.45rem 0.25rem;
-  font-size: var(--ol-text-xs, 0.78rem);
-  font-weight: 500;
-}
-
-.theme-picker button[aria-pressed='true'] {
-  font-weight: 600;
-}
-
-.quick-add .stage-form-actions button {
-  min-height: 2rem;
-  padding: 0 var(--ol-space-3, 0.6rem);
-}
-
-/* A signed-out card's one action spans the card (§8, .ol-btn-block). */
-.auth-card button {
-  min-height: 2.875rem;
-  font-size: var(--ol-text-md, 0.9375rem);
-}
-
-/* An icon button (§4): 32 px, quiet, the heading colour on hover. Philo's are 28 px beside a lane's title. */
-.icon-button {
-  border-radius: var(--ol-radius-sm, var(--radius));
-}
-
 .icon-button:hover:not(:disabled),
 .icon-button[aria-expanded='true'] {
   color: var(--ol-color-heading, var(--text));
 }
 
 /*
- * The app bar (§3.2, pattern B): 56 px, the 3 px green rule along its top, the app name, then the tabs. The current tab
- * is underlined in the link colour; the rule is the one place green marks "here".
+ * The app bar (§3.2, pattern B): the 3 px green rule along its top, the app name, then the tabs. The current tab is
+ * underlined in the link colour; the rule is the one place green marks "here".
  */
 .topbar {
   box-shadow: inset 0 var(--ol-rule-width, 0) 0 var(--ol-color-accent, transparent);
@@ -336,62 +178,38 @@ button:disabled {
 
 .wordmark {
   color: var(--ol-color-heading, var(--text));
-  font-size: var(--ol-text-lg, 1.05rem);
-  letter-spacing: -0.01em;
-}
-
-.topnav a {
-  font-weight: 500;
 }
 
 .topnav a[aria-current='page'] {
   color: var(--ol-color-heading, var(--text));
-  font-weight: 600;
   border-bottom-color: var(--ol-color-link, var(--accent));
 }
 
-/* The page (§3.3): at most 76 rem, 32 px above, 24 px at the sides (16 on a phone). */
-main {
-  padding: var(--ol-space-6, 1.5rem) var(--ol-space-5, 1.5rem) var(--ol-space-7, 3rem);
-}
-
-.screen,
-.install-banner {
-  max-width: 76rem;
-}
-
-.screen-head {
-  align-items: flex-start;
-}
-
-/* Cards (§3.3): radius-lg, a 1 px border, the resting shadow. */
-.panel,
-.grid-scroll,
-.auth-card {
-  box-shadow: var(--shadow-card);
-}
-
-/* Tables (§4): header cells in the eyebrow type on surface-2, cells top-aligned. */
-.grid th {
-  font-size: var(--ol-text-xs, 0.8rem);
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-.grid td {
-  vertical-align: top;
-}
-
-.grid td a {
+/*
+ * The funnel switcher and New lead are the app bar's two actions: one geometry, the guide's compact default button
+ * (§4, 32 px in headers). New lead opens a form, so it is a default button, not a filled commit. In px: Philo's root is
+ * a fixed 15 px, so rem would miss the guide's numbers.
+ */
+.switcher-trigger,
+a.new-lead {
+  box-sizing: border-box;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--ol-color-border-strong, var(--border-strong));
+  border-radius: var(--ol-radius, var(--radius));
+  background: var(--ol-color-surface, var(--surface));
+  color: var(--ol-color-text, var(--text));
+  font-size: 14px;
   font-weight: 600;
+  line-height: 1.2;
 }
 
-/* Pills (§4): 12 px, 600, never wrapping their label. */
-.tag,
-.board-column-count {
-  font-size: var(--ol-text-xs, 0.75rem);
-  font-weight: 600;
+.switcher-trigger:hover:not(:disabled),
+a.new-lead:hover {
+  background: var(--ol-color-surface-2, var(--surface-hover));
+  border-color: var(--ol-color-border-strong, var(--border-strong));
+  filter: none;
 }
 
 /* Selected (§2.1): the selected tint behind the current settings section. */
@@ -413,49 +231,16 @@ ol-account-menu > a[slot='item'] {
   color: var(--ol-color-text, var(--text));
 }
 
-/* Menus: Philo's own (the funnel switcher, a lane's tools, the account menu when the chrome is not there). */
-.menu-panel {
-  border-radius: var(--ol-radius-lg, var(--radius-lg));
-}
-
-.menu-item {
-  border-radius: var(--ol-radius-sm, var(--radius));
-  font-size: var(--ol-text-sm, 0.95rem);
-  font-weight: 500;
-}
-
-.menu-item:hover:not(:disabled) {
-  background: var(--ol-color-surface-2, var(--surface-hover));
-}
-
-.menu-heading {
-  font-size: var(--ol-text-xs, 0.78rem);
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .menu-panel {
-    animation-duration: var(--ol-dur, 120ms);
-    animation-timing-function: var(--ol-ease, ease-out);
-  }
-}
-
 @media (max-width: 760px) {
-  main {
-    padding: var(--ol-space-5, 1rem) var(--ol-space-4, 1rem) var(--ol-space-6, 2.5rem);
-  }
-
   .settings-nav a[aria-current='page'] {
     background: none;
     box-shadow: inset 0 -2px 0 var(--ol-color-link, var(--accent));
   }
 
-  /* Icon only on a phone: a 40 px square, the height of the switcher beside it. */
+  /* Icon only on a phone: a 32 px square, the height of the switcher beside it. */
   a.new-lead {
     justify-content: center;
-    min-width: 2.5rem;
+    min-width: 32px;
     padding: 0;
   }
 }

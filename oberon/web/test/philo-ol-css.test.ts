@@ -47,8 +47,6 @@ function declarations(rules: [string, string][], match: (selector: string) => bo
   return new Map([...rule[1].matchAll(/([a-z-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1], m[2].trim().replace(/\s+/g, ' ')]))
 }
 
-const isButtonGroup = (selector: string) => selector.split(',').map((s) => s.trim()).includes('a.button-link') && selector.includes('button.primary')
-
 describe('philo-ol.css', () => {
   for (const [scheme, selector] of Object.entries(SELECTORS)) {
     it(`falls back to Philo's own ${scheme} values`, () => {
@@ -105,36 +103,37 @@ describe('philo-ol.css', () => {
     return [...source.slice(source.indexOf('{', start) + 1).matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => [m[1].trim(), m[2]])
   }
 
-  it("puts the root back at the browser's 16 px, the size the shared rems and the chrome's 40 px tools assume", () => {
-    expect(PHILO).toMatch(/:root \{[^}]*font-size: 15px;/)
-    const components = stripComments(MAPPING.slice(MAPPING.indexOf('---- 2. components')))
-    expect(components).toMatch(/:root \{\s*font-size: 100%;\s*\}/)
-    expect(components).toMatch(/body \{\s*font-size: var\(--ol-text-md, 0\.9375rem\);\s*\}/)
-  })
+  const APP_BAR = '.switcher-trigger, a.new-lead'
+  const isAppBar = (selector: string) => selector.split(',').map((s) => s.trim()).join(', ') === APP_BAR
 
-  it('gives the funnel switcher the geometry and type of New lead beside it in the app bar', () => {
+  it("leaves Philo's 15 px root and its own type and control sizes alone (design-system proposal §5.1)", () => {
     const rules = componentRules()
-    const button = declarations(rules, isButtonGroup)
-    const switcher = declarations(rules, (selector) => selector === '.switcher-trigger')
-    for (const property of ['box-sizing', 'min-height', 'padding', 'border-radius', 'font-size', 'font-weight', 'line-height']) {
-      expect(switcher.get(property), property).toBeDefined()
-      expect(switcher.get(property), property).toBe(button.get(property))
+    for (const [selector, body] of rules) {
+      expect(selector, 'no root or body override').not.toMatch(/(^|,)\s*(:root|html|body)\s*(,|$)/)
+      if (isAppBar(selector) || selector === 'a.new-lead') continue
+      expect(body, `${selector} sets a size`).not.toMatch(/(^|[;\s])(font-size|min-height|height|padding|line-height)\s*:/)
     }
-    expect(button.get('min-height')).toBe('2.5rem')
+    for (const [selector, body] of phoneRules()) {
+      if (selector === 'a.new-lead') continue
+      expect(body, `${selector} sets a size on a phone`).not.toMatch(/(^|[;\s])(font-size|min-height|height|padding)\s*:/)
+    }
   })
 
-  it('keeps New lead a 40 px square on a phone, with a selector that outranks a.button-link', () => {
+  it('gives the funnel switcher and New lead one compact 32 px geometry, New lead a default button', () => {
+    const bar = declarations(componentRules(), isAppBar)
+    expect(bar.get('min-height')).toBe('32px')
+    for (const property of ['box-sizing', 'padding', 'border', 'border-radius', 'background', 'font-size', 'font-weight', 'line-height']) {
+      expect(bar.get(property), property).toBeDefined()
+    }
+    expect(bar.get('background')).toMatch(/^var\(--ol-color-surface,/)
+    const fills = componentRules().filter(([selector, body]) => /new-lead|button-link/.test(selector) && /--ol-color-action/.test(body))
+    expect(fills).toEqual([])
+  })
+
+  it('keeps New lead a square of the same height on a phone, with a selector that outranks a.button-link', () => {
     const newLead = declarations(phoneRules(), (selector) => selector === 'a.new-lead')
-    expect(newLead.get('min-width')).toBe(declarations(componentRules(), isButtonGroup).get('min-height'))
+    expect(newLead.get('min-width')).toBe(declarations(componentRules(), isAppBar).get('min-height'))
     expect(newLead.get('padding')).toBe('0')
-  })
-
-  it('makes a button that ends a row of fields as tall as the fields', () => {
-    const rules = componentRules()
-    const field = declarations(rules, (selector) => selector.startsWith('input:not('))
-    const rowEnd = declarations(rules, (selector) => selector.includes('.inline-form > button'))
-    expect(field.get('min-height')).toBe('2.75rem')
-    expect(rowEnd.get('min-height')).toBe(field.get('min-height'))
   })
 
   it('maps Philo’s accent, which colours text too, to the link colour, and fills from the action colour', () => {
