@@ -310,7 +310,7 @@ The rest of the block arrives as an env-and-image upgrade (`oberon/DEPLOY.md` §
   places links in email and notifications. The registered redirect is therefore
   `https://philo.oberonlogistics.com/auth/callback`, which matches `FIRST_PARTY_CALLBACK_PATH`
   (`oauth/first-party.ts:13`).
-- The chrome's second token (`openid auth:apps auth:account`, `resource=https://auth.oberonlogistics.com/api`; the
+- The chrome's second token (`openid auth:apps`, `resource=https://auth.oberonlogistics.com/api`; the
   extra-token helper adds `openid` itself, `apps/web/src/extra-token.ts:180-183`) and the bell's Notify token are wired
   by the chrome and notifications specs. This spec only registers their scopes and audiences on the client (§5).
   ADR-0013's `PHILO_WEB_HOST_TOKEN_RESOURCES` (row 17) must list `https://auth.oberonlogistics.com/api` and Notify's
@@ -507,7 +507,9 @@ and first-party.
 PWA a refresh token (OLA §4 step 3). Without it, the PWA has to redirect every 15 minutes.
 
 `auth:apps` and `auth:account`, with the audience `https://auth.oberonlogistics.com/api`, are for the
-shared chrome. Philo asks for them in a token of their own, never in the sign-in token, and the first time
+shared chrome. Since common v2.4.0 Philo asks for `auth:apps` only (the account menu is drawn from Philo's own record
+of the person); `auth:account` stays on the client until the chrome's `GET /me` fallback is removed, so a rolled-back
+host script still works. Philo asks for them in a token of their own, never in the sign-in token, and the first time
 without `prompt=none` (OLA §9; see the chrome spec). `notify:read`, with Notify's audience, is for the
 bell (see the notifications spec). If any of these is missing, Philo still works, but the chrome degrades
 as Handbook's does.

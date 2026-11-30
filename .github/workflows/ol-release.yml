@@ -123,6 +123,9 @@ jobs:
               || fail "GET /oberon/${f##*/} did not return 200"
             echo "served /oberon/${f##*/}"
           done
+          curl -fsS http://127.0.0.1:3000/ | grep -q '<script src="/oberon/philo-theme.js?v=' \
+            || fail "GET / does not load /oberon/philo-theme.js"
+          echo "the shell loads philo-theme.js"
 
           # Only once upstream's standalone app sets a CSP: then the layer must keep it.
           if grep -rqi 'content-security-policy' apps/standalone/src; then

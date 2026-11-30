@@ -1,13 +1,23 @@
 /*
- * philo-ol.css: Philo's design tokens, redefined as the shared Oberon Logistics tokens (oberon/docs/chrome.md §4).
+ * philo-ol.css: Philo in the shared Oberon Logistics design language (common DESIGN.md v2.4.0; oberon/docs/design.md
+ * records Philo's choices, oberon/docs/chrome.md §4 the mapping).
  *
- * The host script (philo-host.js) adds it after ${issuer}/chrome/v1/tokens.css, which defines the --ol-* values for
- * light and dark. Philo keeps its own stylesheet; this file only points Philo's variables at the shared ones, under
- * the same three selectors as apps/web/src/index.css, so it wins over each of Philo's blocks at equal specificity.
+ * philo-theme.js (before the first paint, once the host has mounted here) and philo-host.js add it after
+ * ${issuer}/chrome/v1/tokens.css, which defines the --ol-* values for light and dark, and after Philo's own
+ * stylesheet. Two parts:
  *
- * Every var() falls back to Philo's own value for that scheme, so if tokens.css fails to load the page looks exactly
- * as it does without this file.
+ * 1. Philo's design tokens, redefined as the shared ones under the same three selectors as apps/web/src/index.css, so
+ *    every Philo rule that reads a token follows. Each var() falls back to Philo's own value for that scheme.
+ * 2. The shared colour roles on Philo's own components (DESIGN.md §2–§4): headings in the heading colour, commits in
+ *    the action colour, the danger tones, the 3 px focus ring, the 3 px green rule on the app bar and the current tab
+ *    in the link colour. Philo keeps its own sizes, spacing and 15 px root: its controls are one compact height, and
+ *    the shared 40/44 px scale would make them taller than the dense screens they sit on. The one exception is the
+ *    app bar, where the funnel switcher and New lead are the guide's 32 px compact default buttons.
+ *
+ * Nothing here is copied from oberonlogistics-common; the values are the guide's, read through its tokens.
  */
+
+/* ---- 1. tokens --------------------------------------------------------------------------------------------------- */
 
 :root {
   --font-ui: var(--ol-font-sans, system-ui, -apple-system, 'Segoe UI', sans-serif);
@@ -21,7 +31,7 @@
   --border-strong: var(--ol-color-border-strong, #b3bdc7);
   --text: var(--ol-color-text, #14191e);
   --muted: var(--ol-color-muted, #5b6672);
-  --accent: var(--ol-color-action, #1a5fa8);
+  --accent: var(--ol-color-link, #1a5fa8);
   --accent-soft: var(--ol-color-primary-soft, #e3edf8);
   --accent-contrast: var(--ol-color-on-primary, #ffffff);
   --error: var(--ol-color-danger, #a4231c);
@@ -50,7 +60,7 @@
   --border-strong: var(--ol-color-border-strong, #46525d);
   --text: var(--ol-color-text, #e6ebef);
   --muted: var(--ol-color-muted, #98a4b0);
-  --accent: var(--ol-color-action, #7db4ec);
+  --accent: var(--ol-color-link, #7db4ec);
   --accent-soft: var(--ol-color-primary-soft, #1d2f43);
   --accent-contrast: var(--ol-color-on-primary, #0d1216);
   --error: var(--ol-color-danger, #f2b8b5);
@@ -71,7 +81,7 @@
     --border-strong: var(--ol-color-border-strong, #46525d);
     --text: var(--ol-color-text, #e6ebef);
     --muted: var(--ol-color-muted, #98a4b0);
-    --accent: var(--ol-color-action, #7db4ec);
+    --accent: var(--ol-color-link, #7db4ec);
     --accent-soft: var(--ol-color-primary-soft, #1d2f43);
     --accent-contrast: var(--ol-color-on-primary, #0d1216);
     --error: var(--ol-color-danger, #f2b8b5);
@@ -83,8 +93,154 @@
   }
 }
 
-/* The current tab's underline: the shared green rule, which never sits behind text. Same selector as Philo's, so
-   it wins by coming later; without tokens.css it stays Philo's accent. */
+/* ---- 2. components ----------------------------------------------------------------------------------------------- */
+
+/* Type (§2.3): headings in the heading colour at 700, at Philo's own sizes. */
+h1,
+h2,
+h3 {
+  color: var(--ol-color-heading, var(--text));
+  font-weight: 700;
+}
+
+/* Focus (§1.6): one 3 px ring everywhere; a field shows the focus colour on its border instead of a second outline. */
+:focus-visible {
+  outline: 3px solid var(--ol-color-focus, var(--accent));
+  outline-offset: 2px;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--ol-color-focus, var(--accent));
+}
+
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline-offset: -1px;
+}
+
+/*
+ * Buttons (§4), colours only. A commit (every submit but `.secondary`, and `.primary`) fills in the action colour.
+ * Danger: a `type="button"` one starts a destructive action behind a confirmation and is quiet red text; the filled red
+ * is only the submit that confirms it.
+ */
+button[type='submit'],
+button.primary {
+  background: var(--ol-color-action, var(--accent));
+  border-color: var(--ol-color-action, var(--accent));
+  color: var(--ol-color-on-primary, var(--accent-contrast));
+}
+
+button[type='submit']:hover:not(:disabled),
+button.primary:hover:not(:disabled) {
+  background: var(--ol-color-action-hover, var(--accent));
+  border-color: var(--ol-color-action-hover, var(--accent));
+  filter: none;
+}
+
+button.danger {
+  background: var(--ol-color-danger-strong, var(--error));
+  border-color: var(--ol-color-danger-strong, var(--error));
+  color: var(--ol-color-on-primary, var(--accent-contrast));
+}
+
+button.danger:hover:not(:disabled) {
+  background: var(--ol-color-danger-strong-hover, var(--error));
+  border-color: var(--ol-color-danger-strong-hover, var(--error));
+  filter: none;
+}
+
+button.danger[type='button'] {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ol-color-danger, var(--error));
+}
+
+button.danger[type='button']:hover:not(:disabled) {
+  background: var(--ol-color-danger-soft, var(--error-bg));
+  border-color: transparent;
+}
+
+.icon-button:hover:not(:disabled),
+.icon-button[aria-expanded='true'] {
+  color: var(--ol-color-heading, var(--text));
+}
+
+/*
+ * The app bar (§3.2, pattern B): the 3 px green rule along its top, the app name, then the tabs. The current tab is
+ * underlined in the link colour; the rule is the one place green marks "here".
+ */
+.topbar {
+  box-shadow: inset 0 var(--ol-rule-width, 0) 0 var(--ol-color-accent, transparent);
+}
+
+.wordmark {
+  color: var(--ol-color-heading, var(--text));
+}
+
 .topnav a[aria-current='page'] {
-  border-bottom-color: var(--ol-color-accent, var(--accent));
+  color: var(--ol-color-heading, var(--text));
+  border-bottom-color: var(--ol-color-link, var(--accent));
+}
+
+/*
+ * The funnel switcher and New lead are the app bar's two actions: one geometry, the guide's compact default button
+ * (§4, 32 px in headers). New lead opens a form, so it is a default button, not a filled commit. In px: Philo's root is
+ * a fixed 15 px, so rem would miss the guide's numbers.
+ */
+.switcher-trigger,
+a.new-lead {
+  box-sizing: border-box;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--ol-color-border-strong, var(--border-strong));
+  border-radius: var(--ol-radius, var(--radius));
+  background: var(--ol-color-surface, var(--surface));
+  color: var(--ol-color-text, var(--text));
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.switcher-trigger:hover:not(:disabled),
+a.new-lead:hover {
+  background: var(--ol-color-surface-2, var(--surface-hover));
+  border-color: var(--ol-color-border-strong, var(--border-strong));
+  filter: none;
+}
+
+/* Selected (§2.1): the selected tint behind the current settings section. */
+.settings-nav a[aria-current='page'] {
+  color: var(--ol-color-heading, var(--text));
+  background: var(--ol-color-primary-soft, var(--surface));
+  box-shadow: inset 3px 0 0 var(--ol-color-link, var(--accent));
+}
+
+/* Notices (§7.1): soft background in their tone. "That worked" is the good tone. */
+.notice-ok {
+  color: var(--ol-color-good-ink, var(--text));
+  background: var(--ol-color-accent-soft, var(--surface-sunken));
+  border-color: transparent;
+}
+
+/* Philo's items in the shared account menu: the chrome styles them like its own, but Philo's `a` colour would win. */
+ol-account-menu > a[slot='item'] {
+  color: var(--ol-color-text, var(--text));
+}
+
+@media (max-width: 760px) {
+  .settings-nav a[aria-current='page'] {
+    background: none;
+    box-shadow: inset 0 -2px 0 var(--ol-color-link, var(--accent));
+  }
+
+  /* Icon only on a phone: a 32 px square, the height of the switcher beside it. */
+  a.new-lead {
+    justify-content: center;
+    min-width: 32px;
+    padding: 0;
+  }
 }
