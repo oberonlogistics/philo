@@ -58,16 +58,23 @@ export function smtpGreetingName(publicBaseUrl: string): string | undefined {
  * only add a socket to keep alive across the settings edit that invalidates it.
  */
 export const createSmtpSender = (name: string | undefined): EmailSenderFactory => (config) => async (email) => {
+  // An empty username is a relay that takes no credentials — passing `auth`
+  // with blank values makes such a server refuse the session outright.
+  const auth = config.smtpUsername === ''
+    ? undefined
+    : { user: config.smtpUsername, pass: config.smtpPassword }
   const transport = createTransport({
     host: config.smtpHost,
     port: config.smtpPort,
     secure: config.smtpSecure,
+    // Without this nodemailer upgrades only when EHLO advertises STARTTLS, so
+    // anyone on the path can strip that line and read the credential and the
+    // message in cleartext. With credentials stored, a missing or failed
+    // upgrade has to end the send. Ignored when `secure` is on, which is TLS
+    // from the first byte anyway.
+    requireTLS: auth !== undefined || config.smtpPassword !== '',
     ...(name === undefined ? {} : { name }),
-    // An empty username is a relay that takes no credentials — passing `auth`
-    // with blank values makes such a server refuse the session outright.
-    auth: config.smtpUsername === ''
-      ? undefined
-      : { user: config.smtpUsername, pass: config.smtpPassword },
+    auth,
     connectionTimeout: SMTP_TIMEOUT_MS,
     greetingTimeout: SMTP_TIMEOUT_MS,
     socketTimeout: SMTP_TIMEOUT_MS,

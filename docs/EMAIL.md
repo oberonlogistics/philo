@@ -71,7 +71,11 @@ Fastmail, a self-hosted Postfix — all of them fit the table above.
 Two rules of thumb:
 
 - **Port 587 with "TLS from the start" off** is the right answer almost
-  everywhere. Use 465 with it on only if the provider says so.
+  everywhere. Use 465 with it on only if the provider says so. On 587, with a
+  username or password saved, Philo upgrades the connection with STARTTLS
+  before it sends either one, and refuses to send at all if the server does
+  not offer STARTTLS or the upgrade fails — so a credential never crosses the
+  network in cleartext.
 - **Do not use a personal Gmail or Outlook account.** Consumer mail providers
   throttle and eventually block automated sending, and the failure shows up as
   leads you never heard about.
@@ -165,6 +169,7 @@ carefully — it can author what goes out under your business's name.
 | Boot log warns SMTP is not configured | Host or From address is empty. Both are required before anything is attempted. |
 | Test send fails with a 502 | The SMTP server refused. The error detail is the provider's own message — usually a wrong password or an unverified sender domain. |
 | Test send fails with `421 ... (EHLO)` | The relay refused Philo's greeting name. Set `PHILO_PUBLIC_BASE_URL` to the instance's public hostname — Philo greets with its host. |
+| Test send fails with `ETLS` or a STARTTLS error | A username or password is saved but the server did not complete a STARTTLS upgrade. Check the host and port, or switch to 465 with "TLS from the start" on. Something between Philo and the server stripping STARTTLS looks the same, which is why Philo will not fall back to cleartext. |
 | Test send fails with a 409 | Nothing is configured to send *with* yet. Save the settings first. |
 | Mail sends but lands in spam | SPF/DKIM incomplete, or the From address is not on the verified domain. |
 | The business email arrives, the acknowledgment does not | The lead had no email address — only a phone number. Nothing to acknowledge to. |
