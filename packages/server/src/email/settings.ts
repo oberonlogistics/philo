@@ -38,7 +38,11 @@ const KEYS = {
 export interface EmailSettings {
   smtpHost: string
   smtpPort: number
-  /** Implicit TLS from the first byte (port 465). False means STARTTLS. */
+  /**
+   * Implicit TLS from the first byte (port 465). False means STARTTLS, which
+   * the transport requires whenever a username or password is stored; only a
+   * relay that takes no credentials may fall back to cleartext.
+   */
   smtpSecure: boolean
   smtpUsername: string
   /**
