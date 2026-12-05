@@ -15,7 +15,7 @@ import { ROLES_ON_ACCOUNTS, userWithAccess } from '../auth/access.ts'
 import { bearerToken } from '../auth/middleware.ts'
 import { hashPassword } from '../auth/password.ts'
 import type { AuthGuards } from '../auth/routes.ts'
-import { delay } from '../auth/rate-limit.ts'
+import { waitOut } from '../auth/rate-limit.ts'
 import type { SessionUser } from '../auth/session.ts'
 import { clientKey } from '../client-key.ts'
 import type { Db } from '../db/index.ts'
@@ -250,7 +250,9 @@ export function createOAuthRoutes(deps: OAuthDeps): Hono {
     // a stranger can fill this table is here and in `MAX_REGISTERED_CLIENTS`.
     const key = `oauth_register:${clientKey(c, deps.trustProxy)}`
     deps.guards.throttle.recordAttempt(key)
-    await delay(deps.guards.throttle.delayFor(key), c.req.raw.signal)
+    if (!(await waitOut(deps.guards.throttle.delayFor(key), c.req.raw.signal))) {
+      return oauthError(c, 400, 'invalid_request', 'The request was cancelled.')
+    }
 
     let body: unknown
     try {
@@ -373,7 +375,9 @@ export function createOAuthRoutes(deps: OAuthDeps): Hono {
       // closes the window for good.
       const setupKey = `setup:${clientKey(c, deps.trustProxy)}`
       throttle.recordAttempt(setupKey)
-      await delay(throttle.delayFor(setupKey), c.req.raw.signal)
+      if (!(await waitOut(throttle.delayFor(setupKey), c.req.raw.signal))) {
+        return refuse('The request was cancelled. Try again.', 400)
+      }
 
       if (email === undefined) return refuse('Enter a valid email address.', 400)
       if (password === undefined) return refuse('Choose a longer password.', 400)
@@ -405,12 +409,11 @@ export function createOAuthRoutes(deps: OAuthDeps): Hono {
       throttle.delayFor(ipKey),
       emailKey === undefined ? 0 : throttle.delayFor(emailKey),
     )
-    await delay(wait, c.req.raw.signal)
+    const stillThere = await waitOut(wait, c.req.raw.signal)
 
-    if (email === undefined || password === undefined) {
+    if (!stillThere || email === undefined || password === undefined) {
       return refuse('That email or password is not right.', 401)
     }
-    if (c.req.raw.signal.aborted) return refuse('That email or password is not right.', 401)
     if (!hashGate.tryAcquire()) {
       c.header('Retry-After', '1')
       return refuse('Philo is busy checking other sign-ins. Try again.', 429)
