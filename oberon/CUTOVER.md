@@ -649,17 +649,20 @@ boot. Tell the maintainer when R2 starts, and again if it passes that target.
 
 ## Release 2 (chrome and several users)
 
-**Draft.** An env-and-image upgrade on top of release 1, through DEPLOY.md §7, with one small data migration:
-`0014_account_links` adds the empty `account_links` table (people management, philo-crm/philo#80, landed early as
-fork PR #19). It needs no window: intake is down only while the container is swapped (upgrade step 2, about a minute,
-while the new container migrates and turns healthy), and only signed-in pages change. The §1 waiver doesn't cover
+**Draft.** An env-and-image upgrade on top of release 1, through DEPLOY.md §7, with five data migrations,
+`0014`–`0018` (see "Release 2: the migrations it applies"). Since the sync of upstream `074be2a` (fork PR #38) they
+include a backfill and a rebuild of the lead search index, so the way back is a restore of the named pre-upgrade backup
+(see "Release 2: rollback"), not a reversal of one migration. It needs no window: intake is down only while the
+container is swapped (upgrade step 2, about a minute, while the new container migrates and turns healthy), and only
+signed-in pages change. Leads that arrive after the backup are lost if the restore runs, which is why the backup is
+taken right before the swap. The §1 waiver doesn't cover
 it; the maintainer runs it or gives a new one. Re-check this section against the release's own commit before using
 it.
 
 | | After release 1 | After release 2 |
 |---|---|---|
 | Image | `ol-v0.7.0-1` | The release-2 tag (`ol-v0.7.0-2`, or `ol-v<next>-1` if a sync lands first), which contains `oberon/web/philo-host.js` from `ol/chrome-wiring`, self-registered agents (philo-crm/philo#79, landed early as fork PR #17) and people management (philo-crm/philo#80, fork PR #19) |
-| Data | Release 1's volume, 14 migrations | **The same volume**, migrated in place by `0014_account_links` (adds the `account_links` table, which stays empty under OL Auth: invite and reset links are the built-in IdP's) |
+| Data | Release 1's volume, 14 migrations | **The same volume**, migrated in place by `0014`–`0018` to 19 migrations (`19\|1796566153599`): see "Release 2: the migrations it applies" |
 | Top bar | Philo's own account menu | The shared bell, app switcher and account menu (chrome spec §3); Philo's menu returns on any chrome failure, and `/sign-out` always works |
 | Sign-in | Only `id=1`, by its bound subject | Every OL Auth person with a Philo role, with the role their token's scopes give (identity spec §4.5) |
 | Agents | API keys | Also MCP agents that register themselves with OL Auth (`PHILO_OIDC_AGENT_CLIENT_IDS=*`, ID-U5), each acting as the person who connected it, with that person's role. API keys keep working |
@@ -704,18 +707,70 @@ git merge-base --is-ancestor $REL2_COMMIT origin/main && echo on-main           
 git merge-base --is-ancestor 076e66672b377b752497adf90dabc8413344518a $REL2_COMMIT && echo people  # people (fork PR #19)
 git merge-base --is-ancestor cfb9bd99599096529ba756d01840372ad016593c $REL2_COMMIT && echo agents  # agents (fork PR #17)
 git ls-tree --name-only $REL2_COMMIT oberon/web/philo-host.js                                  # oberon/web/philo-host.js
-git diff --name-only v0.5.1 $REL2_COMMIT -- 'packages/server/drizzle/*.sql'    # exactly 0013_user_roles.sql, 0014_account_links.sql
-git ls-tree --name-only $REL2_COMMIT packages/server/drizzle/ | grep -c '\.sql$'                # 15
+git diff --name-only v0.5.1 $REL2_COMMIT -- 'packages/server/drizzle/*.sql'    # exactly 0013_user_roles.sql … 0018_stage_rules.sql (6 files)
+git ls-tree --name-only $REL2_COMMIT packages/server/drizzle/ | grep -c '\.sql$'                # 19
 git show $REL2_COMMIT:packages/server/drizzle/meta/_journal.json | grep -c '"when": 1795751123839'   # 1 (0014's)
+git show $REL2_COMMIT:packages/server/drizzle/meta/_journal.json | grep -c '"when": 1796566153599'   # 1 (0018's, the newest)
 git show $REL2_COMMIT:package.json | grep '"version"'                                         # names <version>
 git tag -a <tag> -m "<tag>" $REL2_COMMIT
 git push origin <tag>        # this one tag only; never --tags
 ```
 
 `<tag>` is `ol-v<version>-<n>` (§0's table): `ol-v0.7.0-2` while the version is `0.7.0`. If the diff lists anything
-but those two migrations, stop: the rollback below covers only 0014 on top of release 1. Never push the fetched
+but `0013_user_roles.sql`, `0014_account_links.sql`, `0015_stage_timers.sql`, `0016_typed_fields.sql`,
+`0017_screening_checklists.sql` and `0018_stage_rules.sql`, or the newest journal entry is not 0018's, stop: this
+section, its rehearsal and its rollback were written for exactly those, and a later sync must update them first. Never push the fetched
 `v0.5.1` tag. Then take the image reference with its digest from the workflow's job summary and check it on the host
 without the data volume, as §4 does, before it goes into `vars.sh`.
+
+### Release 2: the migrations it applies
+
+Release 2's first boot applies these in one transaction (drizzle runs a boot's pending migrations together, §8 R2),
+so a failed boot leaves all of them or none. The `when` values are from `packages/server/drizzle/meta/_journal.json`.
+
+| Migration | `when` | What it does |
+|---|---|---|
+| `0014_account_links` | `1795751123839` | Adds the empty `account_links` table (people management, philo-crm/philo#80, fork PR #19). It stays empty under OL Auth: invite and reset links are the built-in IdP's |
+| `0015_stage_timers` | `1796559109292` | Adds `leads.stage_entered_at` (`NOT NULL DEFAULT 0`) and `leads.last_contact_at`, with an index on each, then **backfills** `stage_entered_at` for every existing lead with one `UPDATE` (ADR-0014) |
+| `0016_typed_fields` | `1796561486708` | Adds the `funnel_fields` table and the lead columns `field_values` (`'{}'`) and `field_issues` (`'[]'`); **drops the `leads_fts_insert`, `leads_fts_delete` and `leads_fts_update` triggers**, rebuilds the lead search index with the new column, recreates the three triggers and repopulates the index from every lead |
+| `0017_screening_checklists` | `1796564113843` | Adds the `funnel_checklist_items` table and `leads.checklist` (`'{}'`): screening checklists per funnel |
+| `0018_stage_rules` | `1796566153599` | Adds the `stage_rules` table: stage-timer rules per funnel |
+
+None of them writes anything a person entered, but 0015 and 0016 rewrite every lead row and the search index, so the
+time they take grows with the lead count (seconds at today's size), and release 1's image was never tested on the
+result. Hence the restore-based rollback. All of it is additive for the website: the intake route and its CORS are
+unchanged; answers that match a funnel's typed fields are also copied there, and one that doesn't fit is flagged,
+never refused (nothing happens until someone defines typed fields). The MCP server only gains tools (fields,
+checklists, stage rules, a lead timeline).
+
+### Release 2: settings it adds or changes (check before the upgrade)
+
+- **Attachment quotas**, optional, from upstream's attachment cap (philo-crm/philo#103):
+  `PHILO_ATTACHMENT_LEAD_LIMIT_MB` (default `20`: megabytes of files one lead may hold; each file is still capped at
+  10 MB) and `PHILO_ATTACHMENT_TOTAL_LIMIT_MB` (default `30`: megabytes of files the whole instance may hold).
+  Uploads past either limit get `413 attachment_quota_exceeded`. A value must be a whole number from 1 up, or boot
+  fails. Files live inside `philo.db`, so keep the total well under the data disk's free space. Read today's use
+  (storage only, no row content) and set the total above it with room to grow before the upgrade:
+  ```sh
+  docker run --rm -v <data volume>:/data:ro <sqlite helper image> sqlite3 "file:/data/philo.db?mode=ro" \
+    "SELECT count(*) FROM lead_attachments; SELECT round(coalesce(sum(pgsize),0)/1048576.0,1) FROM dbstat WHERE name='lead_attachment_blobs';"
+  df -h <data dir>
+  ```
+  If you set either, add it to `philo-ol.env.public` with the other release-2 lines below.
+- **SMTP now requires STARTTLS** when implicit TLS is off (upstream `f925020`): with `email.smtp_secure` false, the
+  sender sets `requireTLS`, so a server that doesn't offer STARTTLS fails every send (new-lead and applicant emails)
+  instead of falling back to plain text. Check the stored settings and the server **before** the upgrade, printing
+  only the port, the mode and the result, never the host's credentials:
+  ```sh
+  Q() { docker run --rm -v <data volume>:/data:ro <sqlite helper image> sqlite3 "file:/data/philo.db?mode=ro" "$1"; }
+  H=$(Q "SELECT value FROM settings WHERE key='email.smtp_host'" | tr -d '"')   # into a variable, not the screen
+  P=$(Q "SELECT value FROM settings WHERE key='email.smtp_port'" | tr -d '"')
+  echo "port $P, implicit TLS $(Q "SELECT value FROM settings WHERE key='email.smtp_secure'")"
+  printf 'EHLO philo.oberonlogistics.com\r\nQUIT\r\n' | timeout 15 openssl s_client -quiet -starttls smtp \
+    -connect "$H:$P" 2>&1 | grep -c '^verify return:1'                         # 1 or more: STARTTLS works
+  ```
+  Implicit TLS `true` (port 465) is unaffected. With it `false`, a count of 0 is a stop: fix the mail settings
+  (Server settings → Email) first, or the upgrade stops all email.
 
 ### Release 2: working directory
 
@@ -907,32 +962,24 @@ differs from §6 is written here. As in §6, there is no sign-in on the copy.
    ```
    The empty `PATCH` writes nothing. Anything but `200` then `409` is a stop: the people API's probe would fail the
    same way on production.
-6. **After stopping it:** 0014 has applied, and nothing else changed:
-   - `SELECT count(*), max(created_at) FROM __drizzle_migrations` is `15|1795751123839` (0014's `when` in
+6. **After stopping it:** 0014–0018 have applied, and nothing else changed:
+   - `SELECT count(*), max(created_at) FROM __drizzle_migrations` is `19|1796566153599` (0018's `when` in
      `packages/server/drizzle/meta/_journal.json`);
-   - `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'account_links'` is 1, and
-     `SELECT count(*) FROM account_links` is 0;
+   - `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('account_links', 'funnel_fields',
+     'funnel_checklist_items', 'stage_rules')` is 4, and `SELECT count(*) FROM account_links` is 0;
+   - `SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'leads_fts_%'` is 3, and
+     `SELECT count(*) FROM leads` equals `SELECT count(*) FROM leads_fts_docsize` (the rebuilt index covers every
+     lead);
    - U0 and the `id=1` admin count are unchanged, and `PRAGMA integrity_check` is `ok`. Booting in role mode
      rewrites no role.
-7. **Release 1's image boots on it**, which is what the image rollback relies on. Release 1's identity lines go in
-   their own file: `grep '^PHILO_OIDC_' /<deploy dir>/philo-ol.env.public.r1 > "$D/identity-r1.env"`. Boot
-   `"$R1_IMG"` with `"$D/identity-r1.env"` in place of `identity.env`. The wait reports `running healthy`, and the boot
-   log's identity line ends `, one account`. After stopping it, the migration line is still `15|1795751123839` and
-   `PRAGMA integrity_check` is `ok`: release 1 applied nothing and left the table alone (the image rollback below says
-   why).
-8. **0014's reversal works**, on the copy, with the container stopped. It is needed only on the way back to stock
-   (the image rollback's last paragraph). The migration line must be `15|1795751123839`. Then:
-   ```sh
-   docker run --rm -v philo-scratch:/data alpine sh -c 'apk add --no-cache sqlite >/dev/null && sqlite3 -bail /data/philo.db "
-     BEGIN;
-     DROP TABLE account_links;
-     DELETE FROM __drizzle_migrations WHERE created_at = 1795751123839;
-     SELECT changes();
-     COMMIT;" && chown -R 1000:1000 /data'                # expect 1
-   ```
-   Afterwards the migration line is `14|1795723669355`, and
-   `SELECT count(*) FROM sqlite_master WHERE name LIKE 'account_links%'` is 0 (the table and both its indexes). Boot
-   `"$R1_IMG"` with `identity-r1.env` once more: it turns healthy, and the migration line stays `14|1795723669355`.
+7. **The restore works**, which is what every rollback below relies on, on the copy and with it stopped. Restore
+   the copy from the backup §6 step 2 made of it (the same commands as the image rollback's step 2 in "Release 2: rollback", with
+   `philo-scratch` for the data volume and that backup file), then boot `"$R1_IMG"` with release 1's identity lines in
+   their own file (`grep '^PHILO_OIDC_' /<deploy dir>/philo-ol.env.public.r1 > "$D/identity-r1.env"`, in place of
+   `identity.env`). The wait reports `running healthy`, the boot log's identity line ends `, one account`, and after
+   stopping it the migration line is `14|1795723669355` and `PRAGMA integrity_check` is `ok`.
+8. *(Removed: 0014's in-place reversal. Since 0015 and 0016 rewrite every lead and the search index, the way back is
+   the restore in step 7.)*
 9. **`id=1` stays admin on sign-in**, by the code path, since no OL Auth token reaches the copy: `id=1` is already
    bound, so its token finds it by subject (`findOrProvisionAccount` in `external-idp.ts`), and with `philo:admin`
    `confirmRole` keeps `admin` and refreshes the confirmation. Only a PWA token without `philo:admin` demotes it, which
@@ -941,8 +988,11 @@ differs from §6 is written here. As in §6, there is no sign-in on the copy.
 
 ### Release 2: the upgrade
 
-1. Back up to a named file. This is CUTOVER §7 step 2's online backup, with release 2's directory and file name
-   (production keeps running, and the online form is safe on a live database):
+1. **Back up to a named file and verify it, right before the swap.** Philo keeps everything, uploaded files
+   included, in one SQLite database (`philo.db`; attachments are rows of `lead_attachment_blobs`) plus two key files
+   in the data directory, so this one backup is the rollback. It is CUTOVER §7 step 2's online backup, with release
+   2's directory and file name (production keeps running, and SQLite's `.backup` is safe on a live database). Take it
+   as late as possible: leads that arrive between it and a restore are not in it.
    ```sh
    . ~/philo-release2-<date>/vars.sh
    ( umask 077; mkdir -p "$D/prerelease2" )
@@ -950,9 +1000,16 @@ differs from §6 is written here. As in §6, there is no sign-in on the copy.
      'apk add --no-cache sqlite >/dev/null &&
       sqlite3 /data/philo.db ".backup /backup/philo-prerelease2.db" &&
       cp /data/oidc-signing-key.json /data/vapid-keys.json /backup/ &&
-      sqlite3 -readonly /backup/philo-prerelease2.db "PRAGMA integrity_check; SELECT count(*), max(created_at) FROM leads;"'
+      sqlite3 -readonly /backup/philo-prerelease2.db "PRAGMA integrity_check;
+        SELECT count(*), max(created_at) FROM __drizzle_migrations;
+        SELECT count(*) FROM leads; SELECT count(*) FROM lead_attachments;"'
+   cp -p /<deploy dir>/compose.yaml /<deploy dir>/philo-ol.env.public /<deploy dir>/philo-ol.env "$D/prerelease2/"   # env holds the secret: never print it
+   ( cd "$D/prerelease2" && sha256sum * > ../prerelease2.sha256 && ls -l )   # sizes only into the log
    ```
-   Expect `ok`, write the count to the log, and copy the three files off the host as §7 step 2 does.
+   Expect `ok`, then `14|1795723669355` (release 1's last migration; anything else is a stop), then the lead and
+   attachment counts: write them to the log as **L0** and **F0**. Copy the directory and `prerelease2.sha256` off the
+   host as §7 step 2 does, and check the copy with `sha256sum -c` there. **No backup, or any check failing, is a
+   stop**: release 2 has no other way back.
 2. **Swap the container**, as §7 steps 3–4 do, so there is never a second writer. Intake is down from the stop until
    the wait passes.
    - **`docker run` launch:** stop release 1's container, check it, and set it aside for the image rollback:
@@ -973,8 +1030,9 @@ differs from §6 is written here. As in §6, there is no sign-in on the copy.
      from `vars.sh` typed out, then `docker compose up -d` with the project and file recorded in §3. Compose stops
      the old container before it creates the new one.
 
-   The first boot applies 0014 before it listens. It logs nothing for that, and a failure there fails the boot,
-   with none of 0014 left behind (one transaction, as §8 R2 explains). Then the bounded wait:
+   The first boot applies 0014–0018 before it listens. It logs nothing for that, and a failure there fails the
+   boot, with none of them left behind (one transaction, as §8 R2 explains). After it turns healthy, the migration
+   line (read-only, with the helper) is `19|1796566153599`. Then the bounded wait:
    `sh "$D/wait.sh" <philo container>`. If it fails, read only
    `docker logs <philo container> 2>&1 | grep -iE 'error|config'`, under the data rules, and go to the image
    rollback below.
@@ -1053,7 +1111,7 @@ Then the bounded wait, `sh "$D/wait.sh" <philo container>`. If it fails, go to t
        SELECT count(*), max(created_at) FROM __drizzle_migrations;" && chown -R 1000:1000 /data'
      ```
      Write the three lines to the log. The first is **A**, the second **N**, and the third must be
-     `15|1795751123839`, release 2's last migration (anything else: stop and ask). A doesn't read
+     `19|1796566153599`, release 2's last migration (0018; anything else: stop and ask). A doesn't read
      `role_confirmed_at`, and needn't: one-account mode ignores the 30-day rule, so a lapsed `id=1` works again after
      step 5.
      - **A is 1 and N is 0:** no data step. Go to step 5.
@@ -1108,16 +1166,29 @@ Then the bounded wait, `sh "$D/wait.sh" <philo container>`. If it fails, go to t
   1's image runs one-account mode too, so the accounts need the same check.
   1. **Stop.** `docker stop <philo container>` (under Compose, `docker compose stop`). This also stops a
      crash-looping container.
-  2. **The roles rollback's steps 2 to 4**: the account check, then, if needed, the OK and a backup (its step 3,
-     before any write) and the data step. The migration line decides first. Drizzle runs a boot's pending migrations
-     in one transaction (§8 R2), so a failed boot leaves all of 0014 or none of it:
-     - **`15|1795751123839`:** 0014 applied. Release 1's image runs on it as it is (below): no reversal.
-     - **`14|1795723669355`:** 0014 never committed; release 2's first boot failed before it. Nothing to reverse.
-     - **Anything else:** stop and ask.
-
-     If A is 0, the OL Auth fix needs release 2 to boot; if it doesn't, use the admin write. If the wait in upgrade
-     step 2 failed, nobody signed in on release 2, and the check should find A 1 and N 0. The undo is the roles
-     rollback's, run once release 2 is back.
+  2. **Restore the named backup.** With the container stopped (`docker inspect --format '{{.State.Running}}'
+     <philo container>` prints `false`), set the release-2 database aside, unread, and put upgrade step 1's backup in
+     its place. This replaces 0014–0018, every account release 2 created and anything written since the backup, so
+     the account check and data step of the roles rollback aren't needed here:
+     ```sh
+     . ~/philo-release2-<date>/vars.sh
+     ( umask 077; mkdir -p "$D/failed-release2" )
+     ( cd "$D/prerelease2" && sha256sum -c ../prerelease2.sha256 )                     # all OK, or stop
+     docker run --rm -v <data volume>:/data -v "$D/prerelease2":/backup:ro -v "$D/failed-release2":/keep \
+       alpine sh -c 'apk add --no-cache sqlite >/dev/null &&
+         sqlite3 -readonly /backup/philo-prerelease2.db "PRAGMA integrity_check" | grep -qx ok &&
+         for f in philo.db philo.db-wal philo.db-shm; do [ ! -e /data/$f ] || mv /data/$f /keep/; done &&
+         cp /backup/philo-prerelease2.db /data/philo.db &&
+         cp /backup/oidc-signing-key.json /backup/vapid-keys.json /data/ &&
+         chown -R 1000:1000 /data &&
+         sqlite3 -readonly /data/philo.db "PRAGMA integrity_check;
+           SELECT count(*), max(created_at) FROM __drizzle_migrations;
+           SELECT count(*) FROM leads; SELECT count(*) FROM lead_attachments;"'
+     ```
+     Expect `ok`, `14|1795723669355`, then L0 and F0 from upgrade step 1. Anything else: stop and tell the
+     maintainer, and start nothing. `$D/failed-release2` holds the release-2 database: leads that came in after the
+     backup are only there (and in the staff new-lead emails). Don't read it under §1's data rules; the maintainer
+     decides how to recover them, and it is deleted with the backups under D3.
   3. **Release 1's env files** back, from the copies:
      ```sh
      . ~/philo-release2-<date>/vars.sh
@@ -1145,22 +1216,22 @@ Then the bounded wait, `sh "$D/wait.sh" <philo container>`. If it fails, go to t
      `docker inspect --format '{{.Config.Image}}' <philo container>` prints the `R1_IMG` value and that the boot line
      ends `, one account`. If the wait fails, stop and tell the maintainer.
 
-  **Why release 1's image needs no reversal.** Both images ship `drizzle-orm` 0.45.2. Its migrator
-  (`SQLiteSyncDialect.migrate`) reads only the newest `__drizzle_migrations` row and applies each migration whose
-  `when` is later than that row's `created_at`. Release 1's newest migration (0013, `1795723669355`) is earlier than
-  0014's row (`1795751123839`), so release 1 applies nothing and touches neither the row nor `account_links`. Its other
-  boot checks pass too: the migration count only decides the one-time VACUUM (`before < 10`), and
-  `PRAGMA foreign_key_check` stays clean because nothing in release 1 deletes a user, the only row `account_links`
-  points to. The rehearsal's step 7 runs this on production's data. Leave the table and the row in place. If release 2
-  is tried again later, it finds 0014 applied and applies nothing.
+  **After the restore**, check the way back is complete:
+  ```sh
+  . ~/philo-release2-<date>/vars.sh
+  docker inspect --format '{{.Config.Image}} {{.State.Health.Status}}' <philo container>   # $R1_IMG healthy
+  curl -s https://philo.oberonlogistics.com/version                                       # {"name":"philo","version":"0.7.0"}
+  docker run --rm -v <data volume>:/data:ro <sqlite helper image> sqlite3 "file:/data/philo.db?mode=ro" \
+    "SELECT count(*), max(created_at) FROM __drizzle_migrations; SELECT count(*) FROM leads;"   # 14|1795723669355, L0
+  ```
+  `R1_IMG` is release 1's pinned reference, today
+  `ghcr.io/oberonlogistics/philo:ol-v0.7.0-1@sha256:6f47e9477cb4e7d9013ca4e480cce8fa26467404936ba72abd8dbccdc89094c9`.
+  `/version` says `0.7.0` for both releases (DEPLOY.md §7), so the image check is the one that proves which runs.
+  Then `scripts/health-check.sh` from the website repo: 0 failures. If release 2 is tried again later, it starts
+  from upgrade step 1 with a new backup.
 
-  **Further back, to stock 0.5.1**, only if release 1's image fails too. That is §8 R2, and its checks expect release
-  1's state, so 0014 goes first. With the container stopped and a fresh backup taken (upgrade step 1's block, with
-  `rollback-<HHMM>`), the migration line must be `15|1795751123839`. Run the rehearsal's step 8 reversal with
-  `-v <data volume>:/data` in place of `-v philo-scratch:/data`. It prints `1`, and the migration line is then
-  `14|1795723669355`. Then §8 R2 from its step 3, which reverses 0013. Its "more than 1 user: stop and ask" applies,
-  and after release 2 it is the likely answer. `account_links` holds nothing worth keeping under OL Auth: invite and
-  reset links are refused there (`managed_by_idp`).
+  **Further back, to stock 0.5.1**, only if release 1's image fails too: §8 R2 from its start. The restore left
+  release 1's state (`14|1795723669355`), which is what its checks expect.
 
 Then the upgrade's steps 3, 4 and 7 again: expecting Philo's own menu after a chrome, roles or image rollback, and the
 shared chrome still after an agent-only one.
