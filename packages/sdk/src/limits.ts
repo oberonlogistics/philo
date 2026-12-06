@@ -29,11 +29,20 @@ export const LEAD_EVENT_TYPES = [
   'attachment_removed',
   'fields_changed',
   'checklist_updated',
+  'next_step_changed',
 ] as const
 export type LeadEventType = (typeof LEAD_EVENT_TYPES)[number]
 /** The orders the lead list offers. */
-export const LEAD_SORTS = ['created', 'stageEntered', 'lastContact'] as const
+export const LEAD_SORTS = ['created', 'stageEntered', 'lastContact', 'nextStep'] as const
 export type LeadSort = (typeof LEAD_SORTS)[number]
+
+/** packages/server/src/leads/next-step.ts — a lead's next step, ADR-0017. */
+export const MAX_NEXT_STEP_NOTE_LENGTH = 200
+/** How far from today, either way, a next step may be. */
+export const MAX_NEXT_STEP_YEARS = 10
+/** The lead list's `nextStep` filter: overdue, due (today or overdue), any set, none. */
+export const NEXT_STEP_FILTERS = ['overdue', 'due', 'set', 'none'] as const
+export type NextStepFilter = (typeof NEXT_STEP_FILTERS)[number]
 
 /** A lead's whole `fieldValues`, serialized. */
 export const MAX_FIELD_VALUES_BYTES = 256_000
@@ -63,7 +72,7 @@ export type ChecklistResult = (typeof CHECKLIST_RESULTS)[number]
 export const CHECKLIST_STATUSES = ['pass', 'flag', 'pending', 'none'] as const
 export type ChecklistStatus = (typeof CHECKLIST_STATUSES)[number]
 
-/** Stage-timer rules — packages/server/src/rules/service.ts, ADR-0014. */
+/** Stage rules — packages/server/src/rules/service.ts and answers.ts, ADR-0014 and ADR-0016. */
 export const RULE_CONDITIONS = ['time_in_stage', 'no_contact'] as const
 export type RuleCondition = (typeof RULE_CONDITIONS)[number]
 export const MAX_RULES = 20
@@ -71,6 +80,27 @@ export const MAX_RULES = 20
 export const MAX_RULE_HOURS = 8_760
 /** Leads a preview lists; its `total` counts them all. */
 export const RULE_PREVIEW_LIMIT = 200
+/** Answer conditions one rule may hold. */
+export const MAX_RULE_ANSWERS = 10
+/** What a field answer condition may test. Which apply depends on the field's type — see FieldAnswer. */
+export const FIELD_ANSWER_OPS = [
+  'set',
+  'empty',
+  'eq',
+  'gt',
+  'gte',
+  'lt',
+  'lte',
+  'before',
+  'onOrBefore',
+  'after',
+  'onOrAfter',
+  'in',
+  'includes',
+] as const
+export type FieldAnswerOp = (typeof FIELD_ANSWER_OPS)[number]
+/** The overall checklist results a rule may test; `none` describes the funnel, not the lead. */
+export const CHECKLIST_ANSWER_STATUSES = ['pass', 'flag', 'pending'] as const
 
 /** packages/server/src/leads/attachments.ts */
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -106,6 +136,14 @@ export const MAX_WEBHOOKS = 50
 export const MAX_WEBHOOK_URL_LENGTH = 2_000
 export const MAX_AUTH_HEADER_NAME_LENGTH = 100
 export const MAX_AUTH_HEADER_VALUE_LENGTH = 4_000
+
+/** packages/server/src/conversions — ad-platform conversion tracking, ADR-0015. */
+export const CONVERSION_PROVIDERS = ['meta'] as const
+export type ConversionProvider = (typeof CONVERSION_PROVIDERS)[number]
+/** The intake keys a connection reads platform ids and consent from. */
+export const MAX_CONVERSION_INTAKE_KEY_LENGTH = 100
+/** packages/server/src/conversions/meta.ts — a Meta event name. */
+export const MAX_META_EVENT_NAME_LENGTH = 100
 
 /** packages/server/src/events/feed.ts */
 export const CHANGE_TYPES = [

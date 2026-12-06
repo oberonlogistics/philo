@@ -1,4 +1,4 @@
-import type { ChangeType, ChecklistResult, ChecklistStatus, ContactKind, FieldType, LeadEventType, LeadSort, RuleCondition } from './limits.ts'
+import type { ChangeType, ChecklistResult, ChecklistStatus, ContactKind, ConversionProvider, FieldAnswerOp, FieldType, LeadEventType, LeadSort, NextStepFilter, RuleCondition } from './limits.ts'
 
 // The REST shapes are the contract. Each one mirrors a response the server
 // builds; a change on either side lands in the same PR.
@@ -39,9 +39,28 @@ export interface LeadRecord {
   stageEnteredAt: string
   /** The latest logged contact, or null if nobody has logged reaching the lead — ADR-0014. */
   lastContactAt: string | null
+  /** What is promised to the lead next, or null — ADR-0017. */
+  nextStep: NextStep | null
   createdAt: string
   updatedAt: string
 }
+
+/**
+ * A lead's next step — ADR-0017. `at` is local to the instance's time zone:
+ * `YYYY-MM-DD` for a day, `YYYY-MM-DDTHH:MM` for a time that day. `overdue`
+ * and `due` are the server's reading of it against that zone's clock.
+ */
+export interface NextStep {
+  at: string
+  note: string | null
+  /** A day-only step before today, or a timed step before now. */
+  overdue: boolean
+  /** Overdue, or on today. */
+  due: boolean
+}
+
+/** Sets a next step (a note left out is cleared). `null` clears it. */
+export type NextStepPatch = { at: string; note?: string | null | undefined } | null
 
 export interface LeadEventRecord {
   id: number
@@ -101,6 +120,8 @@ export interface NewNote {
    * string with a zone, or a bare `YYYY-MM-DD` meaning some time that day.
    */
   contactedAt?: string | Date | undefined
+  /** Set or clear the lead's next step in the same write — "called, call back Thursday". */
+  nextStep?: NextStepPatch | undefined
 }
 
 export interface LeadQuery {
@@ -126,11 +147,17 @@ export interface LeadQuery {
   checklist?: ChecklistStatus | undefined
   /** One item's result; `unknown` also matches an item not yet answered. Narrows to the funnel like `fields`. */
   checks?: readonly { key: string; result: ChecklistResult }[] | undefined
+  /** By next step — ADR-0017; read against the instance's time zone. */
+  nextStep?: NextStepFilter | undefined
   /** Defaults to `created`. */
   sort?: LeadSort | undefined
   /** Sorts by this field's value instead of `sort`. */
   sortField?: string | undefined
-  /** Defaults to `desc`. Leads never contacted sort last either way. */
+  /**
+   * Defaults to `desc`, except `nextStep`, which defaults to soonest first.
+   * Leads with no value for the sort (never contacted, no next step) sort last
+   * either way.
+   */
   order?: 'asc' | 'desc' | undefined
   limit?: number | undefined
   offset?: number | undefined
@@ -172,6 +199,8 @@ export interface LeadPatch extends LeadContactPatch {
    * checklist lacks fails with `invalid_checklist_item` naming the key.
    */
   checklist?: Record<string, ChecklistPatchEntry | null> | undefined
+  /** Sets the next step, or clears it with `null` — ADR-0017. */
+  nextStep?: NextStepPatch | undefined
 }
 
 export interface ChecklistPatchEntry {
@@ -199,27 +228,64 @@ export interface ChecklistItem {
 }
 
 /**
- * A stage-timer rule — ADR-0014: after `hours` in `fromStageId` (time_in_stage),
- * or `hours` without contact counted from the later of the last contact and the
- * stage entry (no_contact), the lead moves to `toStageId`. Created disabled;
- * enabled only against a preview's count.
+ * One condition on a typed field — ADR-0016. Every type takes `set` and
+ * `empty` (no `value`; a blank text or an empty list is empty). Beyond those:
+ * `text` takes `eq` (exact); `number` takes `eq`, `gt`, `gte`, `lt`, `lte`;
+ * `date` takes `eq`, `before`, `onOrBefore`, `after`, `onOrAfter` against a
+ * `YYYY-MM-DD` day; `boolean` takes `eq`; `select` takes `in` and
+ * `multi_select` takes `includes` (any of), both against a list of option
+ * values. A stored value that does not fit its field never satisfies a
+ * comparison.
+ */
+export interface FieldAnswer {
+  field: string
+  op: FieldAnswerOp
+  value?: string | number | boolean | string[] | undefined
+}
+
+/** The overall checklist result — `pass`, `flag` or `pending` (`none` describes the funnel, not the lead). */
+export interface ChecklistAnswer {
+  checklist: Exclude<ChecklistStatus, 'none'>
+}
+
+/** One checklist item's result; `unknown` also matches an item with no result yet. */
+export interface CheckAnswer {
+  check: string
+  result: ChecklistResult
+}
+
+export type AnswerCondition = FieldAnswer | ChecklistAnswer | CheckAnswer
+
+/**
+ * A stage rule — ADR-0014, amended by ADR-0016. A lead in `fromStageId` moves
+ * to `toStageId` once every condition holds: the time condition, if any (after
+ * `hours` in the stage for time_in_stage, or `hours` without contact counted
+ * from the later of the last contact and the stage entry for no_contact), and
+ * every one of `answers` (field values and checklist results). A rule with
+ * no time condition moves a lead at the next sweep, within a minute. Created
+ * disabled; enabled only against a preview's count.
  */
 export interface StageRule {
   id: number
   funnelId: number
   fromStageId: number
-  condition: RuleCondition
-  hours: number
+  /** Null, with `hours`, when the rule tests only answers. */
+  condition: RuleCondition | null
+  hours: number | null
+  answers: AnswerCondition[]
   toStageId: number
   enabled: boolean
   createdAt: string
   actor: string
 }
 
+/** A rule must test something: a time condition, at least one answer, or both. */
 export interface NewStageRule {
   fromStageId: number
-  condition: RuleCondition
-  hours: number
+  /** Leave out, with `hours`, for a rule that tests only answers. */
+  condition?: RuleCondition | null | undefined
+  hours?: number | null | undefined
+  answers?: AnswerCondition[] | undefined
   toStageId: number
 }
 
@@ -233,8 +299,11 @@ export type StageRuleDraft = { [K in keyof NewStageRule]?: NewStageRule[K] | und
  */
 export interface StageRulePatch {
   fromStageId?: number | undefined
-  condition?: RuleCondition | undefined
-  hours?: number | undefined
+  /** `null` drops the time condition, and `hours` with it. */
+  condition?: RuleCondition | null | undefined
+  hours?: number | null | undefined
+  /** Replaces the whole list. */
+  answers?: AnswerCondition[] | undefined
   toStageId?: number | undefined
   enabled?: false | undefined
   expectedCount?: number | undefined
@@ -615,4 +684,77 @@ export interface NewWebhookResult {
   webhook: WebhookRecord
   /** Signs every delivery (`X-Philo-Signature`). Shown once; nothing stores it for you. */
   secret: string
+}
+
+/** A stage a conversion connection reports, and what the platform calls it. */
+export interface ConversionStageEvent {
+  stageId: number
+  eventName: string
+}
+
+/** How the last call to the platform went. */
+export interface ConversionOutcome {
+  at: string
+  /** Null when there was no HTTP answer at all. */
+  status: number | null
+  ok: boolean
+  error: string | null
+}
+
+/**
+ * A funnel's link to one ad platform account — ADR-0015. Mirrors
+ * packages/server/src/conversions/service.ts. Credentials are never answered:
+ * only whether there are any.
+ */
+export interface ConversionConnection {
+  id: number
+  funnelId: number
+  provider: ConversionProvider
+  enabled: boolean
+  /** The adapter's non-secret settings. Meta: `{ datasetId, testEventCode }`. */
+  config: Record<string, unknown>
+  hasSecret: boolean
+  stageEvents: ConversionStageEvent[]
+  /** The adapter's id type to the intake key in `fields` that holds it. Meta: `lead_id`, `fbc`. */
+  clickIdKeys: Record<string, string>
+  sendContact: boolean
+  requirePlatformId: boolean
+  /** Empty: not checked. */
+  consentKey: string
+  /** Empty: a phone written without `+` is not sent. */
+  phoneCountryCode: string
+  actor: string
+  createdAt: string
+  lastOutcome: ConversionOutcome | null
+  sentSinceBoot: number
+  skippedSinceBoot: number
+}
+
+/**
+ * A connection's settings. On update a key left out keeps its value. A
+ * connection is created off; turning it on needs credentials and a stage.
+ * Changing the account in `config` clears stored credentials unless `secret`
+ * comes with it. `eventName` left out names the event after the stage.
+ */
+export interface ConversionConnectionInput {
+  enabled?: boolean | undefined
+  config?: Record<string, unknown> | undefined
+  /** Meta: `{ accessToken }`. Null clears it. Never answered back. */
+  secret?: Record<string, unknown> | null | undefined
+  stageEvents?: Array<{ stageId: number; eventName?: string | undefined }> | undefined
+  clickIdKeys?: Record<string, string> | undefined
+  sendContact?: boolean | undefined
+  requirePlatformId?: boolean | undefined
+  consentKey?: string | undefined
+  phoneCountryCode?: string | undefined
+}
+
+export interface NewConversionConnection extends ConversionConnectionInput {
+  provider: ConversionProvider
+}
+
+/** The instance's clock — ADR-0017: the time zone next steps are due in. */
+export interface ScheduleSettings {
+  /** An IANA zone name; `UTC` until an admin sets one. */
+  timezone: string
 }

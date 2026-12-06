@@ -43,7 +43,9 @@ API keys, MCP, and the OAuth server are all on `main`; nothing has been tagged
 for release yet. Work is tracked as GitHub issues. The design document lives in
 `docs/`, and contested architectural calls are recorded in `docs/adr/`. Read
 both before proposing implementation work — a change that contradicts an
-accepted ADR needs a superseding ADR, not a patch.
+accepted ADR needs a superseding ADR, not a patch. The order of feature work
+after the MVP is [docs/ROADMAP.md](docs/ROADMAP.md): take the next unticked
+slice, and do its design step first.
 
 First production use case: pre-screening driver applicants for a trucking
 company. Second (future) use case: sales CRM for a consulting practice.
@@ -90,6 +92,14 @@ What it does not do, permanently:
   only where the operator puts it: free-form `details`, or the typed fields
   a funnel defines ([ADR-0014](docs/adr/0014-typed-fields-checklists-stage-timers.md)).
   Philo ships and seeds no field definitions or checklist items of its own.
+
+Lead data leaves the instance only where an admin configured it: email, push
+and webhooks to destinations they chose, and ad platforms
+([ADR-0015](docs/adr/0015-conversion-tracking-integrations.md)) only as
+platform-issued ids and SHA-256 hashes of email and phone, never names,
+details or field values. A conversion adapter never widens what the core
+sends; anything past ADR-0015's bounds needs a new ADR. Consent for ad
+measurement is the operator's job; Philo builds no consent record-keeping.
 
 If you find yourself building a regulated workflow or a hardcoded PII column,
 stop and flag it to the human instead of building it.

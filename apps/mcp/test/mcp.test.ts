@@ -57,6 +57,7 @@ const TOOL_NAMES = [
   'add_lead_attachment',
   'add_lead_note',
   'create_checklist_item',
+  'create_conversion_connection',
   'create_field',
   'create_funnel',
   'create_lead',
@@ -64,6 +65,7 @@ const TOOL_NAMES = [
   'create_stage_rule',
   'create_webhook',
   'delete_checklist_item',
+  'delete_conversion_connection',
   'delete_field',
   'delete_funnel',
   'delete_lead',
@@ -77,6 +79,7 @@ const TOOL_NAMES = [
   'get_lead_attachment',
   'get_lead_timeline',
   'list_checklist_items',
+  'list_conversion_connections',
   'list_email_templates',
   'list_fields',
   'list_funnels',
@@ -91,8 +94,10 @@ const TOOL_NAMES = [
   'reorder_checklist_items',
   'reorder_fields',
   'reorder_stages',
+  'test_conversion_connection',
   'test_webhook',
   'update_checklist_item',
+  'update_conversion_connection',
   'update_email_template',
   'update_field',
   'update_funnel',
@@ -488,6 +493,47 @@ describe('mcp lead tools', () => {
       expect(off.data['rule']).toMatchObject({ enabled: false })
       expect((await call('list_stage_rules', { funnelId })).data['rules']).toHaveLength(1)
       expect((await call('delete_stage_rule', { funnelId, ruleId: rule.id })).data).toEqual({ rules: [] })
+    })
+  })
+
+  it('takes field and checklist conditions on a rule, and names the rules in refusals — ADR-0016', async () => {
+    const testApp = createTestApp()
+    const { key } = agentKey(testApp)
+
+    await withMcpClient(testApp, key, async (call) => {
+      const funnelId = ((await call('list_funnels')).data['funnels'] as { id: number }[])[0]!.id
+      const [a, b] = ((await call('list_stages', { funnelId })).data['stages'] as { id: number }[]).map((s) => s.id)
+      const field = await call('create_field', { funnelId, key: 'years', label: 'Years', type: 'number' })
+      expect(field.isError).toBe(false)
+      const answers = [{ field: 'years', op: 'lt', value: 2 }]
+      const forth = await call('create_stage_rule', { funnelId, fromStageId: a, toStageId: b, answers })
+      const rule = forth.data['rule'] as { id: number; condition: unknown; hours: unknown; answers: unknown }
+      expect(rule).toMatchObject({ condition: null, hours: null, answers })
+      const back = await call('create_stage_rule', { funnelId, fromStageId: b, toStageId: a, answers: [{ field: 'years', op: 'set' }] })
+      const backId = (back.data['rule'] as { id: number }).id
+
+      expect((await call('preview_stage_rule', { funnelId, ruleId: rule.id, answers: [{ field: 'years', op: 'empty' }] })).data).toMatchObject({ total: 0 })
+      expect((await call('enable_stage_rule', { funnelId, ruleId: rule.id, expectedCount: 0 })).isError).toBe(false)
+      const loop = await call('enable_stage_rule', { funnelId, ruleId: backId, expectedCount: 0 })
+      expect(loop.isError).toBe(true)
+      expect(loop.data).toMatchObject({ error: 'rule_cycle', rules: [rule.id, backId] })
+
+      const fieldId = (field.data['field'] as { id: number }).id
+      expect((await call('delete_field', { funnelId, fieldId })).data).toMatchObject({ error: 'field_in_use', rules: [rule.id, backId] })
+      const wrong = await call('create_stage_rule', { funnelId, fromStageId: a, toStageId: b, answers: [{ field: 'years', op: 'before', value: '2027-01-01' }] })
+      expect(wrong.data).toMatchObject({ error: 'invalid_answers' })
+
+      const item = await call('create_checklist_item', { funnelId, key: 'licence_ok', question: 'Licence checked?' })
+      const itemId = (item.data['item'] as { id: number }).id
+      const checked = await call('create_stage_rule', {
+        funnelId,
+        fromStageId: a,
+        toStageId: b,
+        answers: [{ checklist: 'flag' }, { check: 'licence_ok', result: 'flag' }],
+      })
+      const checkedId = (checked.data['rule'] as { id: number }).id
+      expect(checked.data['rule']).toMatchObject({ answers: [{ checklist: 'flag' }, { check: 'licence_ok', result: 'flag' }] })
+      expect((await call('delete_checklist_item', { funnelId, itemId })).data).toMatchObject({ error: 'checklist_item_in_use', rules: [checkedId] })
     })
   })
 
@@ -1032,6 +1078,11 @@ describe('roles — ADR-0012', () => {
     update_webhook: { webhookId: 1, authHeader: null },
     test_webhook: { webhookId: 1 },
     delete_webhook: { webhookId: 1 },
+    list_conversion_connections: { funnelId: 1 },
+    create_conversion_connection: { funnelId: 1, provider: 'meta', config: { datasetId: '1' } },
+    update_conversion_connection: { funnelId: 1, connectionId: 1, enabled: false },
+    test_conversion_connection: { funnelId: 1, connectionId: 1 },
+    delete_conversion_connection: { funnelId: 1, connectionId: 1 },
   }
 
   it('lists a user only the tools a user can call', async () => {
