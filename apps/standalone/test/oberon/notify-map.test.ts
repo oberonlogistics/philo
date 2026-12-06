@@ -25,6 +25,8 @@ function lead(overrides: Partial<Lead> = {}): Lead {
     checklistStatus: 'none',
     stageEnteredAt: '2026-11-26T10:00:00.000Z',
     lastContactAt: null,
+    lastReplyAt: null,
+    attribution: {},
     nextStep: null,
     createdAt: '2026-11-26T10:00:00.000Z',
     updatedAt: '2026-11-26T10:00:00.000Z',

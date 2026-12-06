@@ -3,6 +3,7 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import { currentUser, type AuthEnv } from '../auth/middleware.ts'
 import type { Db } from '../db/index.ts'
 import { parseFunnelParam, readFunnelEmailSettings, resolveFunnelId } from '../funnels/service.ts'
+import { isReceiving } from '../inbound/state.ts'
 import { ackReplyTo, sendTestEmail, type TestEmailError } from '../email/service.ts'
 import {
   readEmailSettings,
@@ -13,6 +14,7 @@ import {
 } from '../email/settings.ts'
 import {
   isEmailTrigger,
+  deleteEmailTemplate,
   getEmailTemplate,
   listEmailTemplates,
   previewEmailTemplate,
@@ -22,7 +24,7 @@ import {
 } from '../email/templates.ts'
 import type { EmailSenderFactory } from '../email/transport.ts'
 import { readJsonBody } from '../json-body.ts'
-import { isTimezone, readTimezone, writeTimezone } from './zone.ts'
+import { isDigestHour, isTimezone, readSchedule, writeDigestHour, writeTimezone } from './zone.ts'
 
 export interface SettingsRoutesDeps {
   db: Db
@@ -39,11 +41,13 @@ export interface SettingsRoutesDeps {
  */
 interface EmailSettingsResponse extends Omit<EmailSettings, 'smtpPassword'> {
   smtpPasswordSet: boolean
+  /** Whether the SMTP receiver is listening — ADR-0020. Read only. */
+  receiving: boolean
 }
 
 function toResponse(config: EmailSettings): EmailSettingsResponse {
   const { smtpPassword, ...rest } = config
-  return { ...rest, smtpPasswordSet: smtpPassword !== '' }
+  return { ...rest, smtpPasswordSet: smtpPassword !== '', receiving: isReceiving() }
 }
 
 const TEST_STATUS: Record<TestEmailError, ContentfulStatusCode> = {
@@ -70,6 +74,8 @@ const TEMPLATE_STATUS: Record<EmailTemplateError, ContentfulStatusCode> = {
   invalid_subject_template: 400,
   invalid_body_template: 400,
   invalid_lead: 400,
+  // The two arrival emails belong to every funnel: switch one off instead.
+  not_deletable: 409,
 }
 
 /**
@@ -134,19 +140,22 @@ export function createSettingsRoutes(deps: SettingsRoutesDeps): Hono<AuthEnv> {
 
   /**
    * The business's clock — ADR-0017: the time zone that decides which next
-   * steps are due. Admin-only, like the rest of `/settings`.
+   * steps are due, and the local hour the daily digest goes out. Admin-only,
+   * like the rest of `/settings`.
    */
-  routes.get('/schedule', (c) => c.json({ settings: { timezone: readTimezone(deps.db) } }))
+  routes.get('/schedule', (c) => c.json({ settings: readSchedule(deps.db) }))
 
   routes.patch('/schedule', async (c) => {
     const body = await readJsonBody(c)
     if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
     const timezone = body['timezone']
-    if (timezone !== undefined) {
-      if (!isTimezone(timezone)) return c.json({ error: 'invalid_timezone' }, 400)
-      writeTimezone(deps.db, timezone)
-    }
-    return c.json({ settings: { timezone: readTimezone(deps.db) } })
+    const digestHour = body['digestHour']
+    // Both checked before either is written.
+    if (timezone !== undefined && !isTimezone(timezone)) return c.json({ error: 'invalid_timezone' }, 400)
+    if (digestHour !== undefined && !isDigestHour(digestHour)) return c.json({ error: 'invalid_digest_hour' }, 400)
+    if (timezone !== undefined) writeTimezone(deps.db, timezone)
+    if (digestHour !== undefined) writeDigestHour(deps.db, digestHour)
+    return c.json({ settings: readSchedule(deps.db) })
   })
 
   routes.get('/email/templates', (c) => {
@@ -175,6 +184,17 @@ export function createSettingsRoutes(deps: SettingsRoutesDeps): Hono<AuthEnv> {
     const result = updateEmailTemplate(deps.db, deps.appUrl, funnelId, trigger, body)
     if (!result.ok) return templateError(c, result)
     return c.json({ template: result.value })
+  })
+
+  /** A stage's email only — ADR-0019. Saving one with PATCH is what creates it. */
+  routes.delete('/email/templates/:trigger', (c) => {
+    const funnelId = templateFunnel(c, deps.db)
+    if (funnelId instanceof Response) return funnelId
+    const trigger = c.req.param('trigger')
+    if (!isEmailTrigger(trigger)) return c.json({ error: 'not_found' }, 404)
+    const result = deleteEmailTemplate(deps.db, funnelId, trigger)
+    if (!result.ok) return templateError(c, result)
+    return c.body(null, 204)
   })
 
   /**
@@ -220,9 +240,10 @@ export function createSettingsRoutes(deps: SettingsRoutesDeps): Hono<AuthEnv> {
       {
         subject: rendered.value.subject,
         html: rendered.value.body,
-        // The acknowledgment carries one in production, so the rehearsal has to
-        // as well — a reply-to that is wrong is exactly what this test is for.
-        ...(trigger === 'new_lead_ack' ? { replyTo: ackReplyTo(config) } : {}),
+        // Mail to a lead carries one in production — the acknowledgment and the
+        // stage emails — so the rehearsal has to as well: a reply-to that is
+        // wrong is exactly what this test is for.
+        ...(trigger === 'new_lead_notify' ? {} : { replyTo: ackReplyTo(config) }),
       },
     )
     if (result.ok) return c.json({ ok: true, to: result.to })

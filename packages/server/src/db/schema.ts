@@ -42,6 +42,11 @@ export const pipelines = sqliteTable('pipelines', {
   replyTo: text('reply_to').notNull().default(''),
   /** JSON array of addresses for the new-lead notification. Empty: everyone who can sign in. */
   notifyRecipients: text('notify_recipients').notNull().default('[]'),
+  /**
+   * Approve before send — ADR-0019: `off`, `agents` (mail an API key or
+   * connector writes waits for a person) or `everyone` (all mail waits).
+   */
+  approval: text('approval', { enum: ['off', 'agents', 'everyone'] }).notNull().default('off'),
   createdAt: createdAt(),
 })
 
@@ -202,6 +207,18 @@ export const leads = sqliteTable(
      */
     lastContactAt: timestamp('last_contact_at'),
     /**
+     * The latest reply from the lead — ADR-0019: the date of a matched inbound
+     * message that is not an auto-reply, clamped to now and to the lead's
+     * creation, never moved backwards.
+     */
+    lastReplyAt: timestamp('last_reply_at'),
+    /**
+     * The local part of the lead's reply address — ADR-0019, ADR-0020: 10
+     * random base32 characters, made when the first email with it is sent and
+     * never reused. Goes with the row, so mail to a deleted lead is refused.
+     */
+    replyToken: text('reply_token'),
+    /**
      * The next thing promised to the lead — ADR-0017: local wall-clock text in
      * the instance's time zone, `YYYY-MM-DD` (a day) or `YYYY-MM-DDTHH:MM` (a
      * time that day). Null when nothing is owed. ISO text sorts as stored.
@@ -226,6 +243,13 @@ export const leads = sqliteTable(
      * hand in its migration, for the reason given on `field_values`.
      */
     checklist: text('checklist').notNull().default('{}'),
+    /**
+     * Where the lead came from — ADR-0018: UTM tags, the referrer's host, the
+     * landing path and platform click ids, filled once at intake and never
+     * changed. Not searched (the same values are in `fields`). Its `json_valid`
+     * CHECK is on the column, for the reason given on `field_values`.
+     */
+    attribution: text('attribution').notNull().default('{}'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -233,6 +257,8 @@ export const leads = sqliteTable(
     index('leads_current_stage_idx').on(table.currentStageId),
     index('leads_stage_entered_at_idx').on(table.stageEnteredAt),
     index('leads_last_contact_at_idx').on(table.lastContactAt),
+    index('leads_last_reply_at_idx').on(table.lastReplyAt),
+    uniqueIndex('leads_reply_token_idx').on(table.replyToken),
     index('leads_next_step_at_idx').on(table.nextStepAt),
     index('leads_created_at_idx').on(table.createdAt),
     index('leads_email_idx').on(table.email),
@@ -267,6 +293,10 @@ export const leadEvents = sqliteTable(
         'fields_changed',
         'checklist_updated',
         'next_step_changed',
+        'message_sent',
+        'message_failed',
+        'message_received',
+        'message_drafted',
       ],
     }).notNull(),
     payload: text('payload').notNull().default('{}'),
@@ -281,6 +311,82 @@ export const leadEvents = sqliteTable(
     index('lead_events_lead_created_idx').on(table.leadId, table.createdAt),
     check('lead_events_payload_json', sql`json_valid(${table.payload})`),
   ],
+)
+
+/**
+ * Every email to (and, from 5.3, from) a lead — ADR-0019. The timeline's
+ * `message_*` events carry only the id; the body lives here and goes with the
+ * lead. A queued row is the durable send queue: the sender retries from
+ * `next_attempt_at`, so a restart loses nothing.
+ */
+export const leadMessages = sqliteTable(
+  'lead_messages',
+  {
+    id: id(),
+    leadId: integer('lead_id').references(() => leads.id, { onDelete: 'cascade' }),
+    direction: text('direction', { enum: ['out', 'in'] }).notNull(),
+    /** `received` is inbound filed on a lead; `unmatched` waits in the review queue with no lead. */
+    status: text('status', { enum: ['draft', 'queued', 'sent', 'failed', 'received', 'unmatched'] }).notNull(),
+    /** `imported`: forwarded to the lead's address by someone in the business, or uploaded as a .eml (5.5). */
+    kind: text('kind', { enum: ['composed', 'stage_email', 'reply', 'imported'] }).notNull(),
+    fromAddr: text('from_addr').notNull(),
+    toAddr: text('to_addr').notNull(),
+    subject: text('subject').notNull(),
+    bodyText: text('body_text').notNull(),
+    /** Outbound from a template only: the HTML the operator wrote, rendered. Never inbound HTML. */
+    bodyHtml: text('body_html'),
+    /**
+     * The RFC 5322 Message-ID, angle brackets included: the one Philo set, or
+     * the sender's on inbound mail. A second copy of an inbound Message-ID is
+     * the same mail delivered again, and is not filed twice.
+     */
+    messageId: text('message_id').notNull(),
+    /** Inbound: the `In-Reply-To` header as received, for threading. */
+    inReplyTo: text('in_reply_to'),
+    /** Inbound: an auto-reply or bulk mail, which never moves `last_reply_at`. */
+    auto: integer('auto', { mode: 'boolean' }).notNull().default(false),
+    /**
+   * JSON list of labels on the message: `unverified` (failed DMARC, ADR-0020),
+   * `unsplit` (a forward kept whole), `sensitive` plus `id_number`,
+   * `birth_date` or `document` (ADR-0019 D1, a label only).
+   */
+    flags: text('flags').notNull().default('[]'),
+    attempts: integer('attempts').notNull().default(0),
+    nextAttemptAt: timestamp('next_attempt_at'),
+    lastError: text('last_error'),
+    actor: text('actor').notNull(),
+    /** Approve before send — ADR-0019: the person whose approval sent a draft, and when. */
+    approvedBy: text('approved_by'),
+    approvedAt: timestamp('approved_at'),
+    createdAt: createdAt(),
+    sentAt: timestamp('sent_at'),
+  },
+  (table) => [
+    index('lead_messages_lead_idx').on(table.leadId, table.id),
+    index('lead_messages_queue_idx').on(table.status, table.nextAttemptAt),
+    uniqueIndex('lead_messages_message_id_idx').on(table.messageId),
+  ],
+)
+
+/**
+ * Attachments on mail waiting in the review queue — ADR-0019 (5.5). Held here,
+ * with no lead, until the message is assigned (they become lead attachments
+ * then) or discarded or purged (they go with it).
+ */
+export const heldAttachments = sqliteTable(
+  'held_attachments',
+  {
+    id: id(),
+    messageId: integer('message_id')
+      .notNull()
+      .references(() => leadMessages.id, { onDelete: 'cascade' }),
+    filename: text('filename').notNull(),
+    contentType: text('content_type').notNull(),
+    size: integer('size').notNull(),
+    data: blob('data', { mode: 'buffer' }).notNull(),
+    createdAt: createdAt(),
+  },
+  (table) => [index('held_attachments_message_idx').on(table.messageId)],
 )
 
 /**
@@ -320,8 +426,12 @@ export const emailTemplates = sqliteTable(
     pipelineId: integer('pipeline_id')
       .notNull()
       .references(() => pipelines.id, { onDelete: 'cascade' }),
-    /** Enum grows to `stage_changed:<stage>` post-MVP — see DESIGN.md (Email). */
-    trigger: text('trigger', { enum: ['new_lead_notify', 'new_lead_ack'] }).notNull(),
+    /**
+     * `new_lead_notify`, `new_lead_ack`, or `stage_changed:<stage id>` for an
+     * email a person may send on moving a lead into that stage — ADR-0019.
+     * Checked by `isEmailTrigger` in email/templates.ts; SQLite holds text.
+     */
+    trigger: text('trigger').$type<'new_lead_notify' | 'new_lead_ack' | `stage_changed:${number}`>().notNull(),
     subject: text('subject').notNull(),
     body: text('body').notNull(),
     enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
@@ -359,6 +469,11 @@ export const users = sqliteTable('users', {
   roleConfirmedAt: timestamp('role_confirmed_at'),
   /** Set when an admin deactivates the account. Every credential it holds is refused. */
   disabledAt: timestamp('disabled_at'),
+  /**
+   * Whether the daily follow-up digest reaches this person — ADR-0017. On by
+   * default; each person turns it off for themselves, both channels at once.
+   */
+  followUpDigest: integer('follow_up_digest', { mode: 'boolean' }).notNull().default(true),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 })

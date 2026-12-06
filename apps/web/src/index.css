@@ -1559,6 +1559,68 @@ main {
   background: var(--bg);
 }
 
+/* ---- email thread (ADR-0019) -------------------------------------------- */
+
+.message-form {
+  display: grid;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.message-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.message {
+  border-top: 1px solid var(--border);
+  padding-top: 0.5rem;
+}
+
+.message-head {
+  display: grid;
+  gap: 0.125rem;
+  text-align: left;
+  width: 100%;
+}
+
+.message-subject {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.message-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0.5rem 0 0;
+}
+
+/* ---- stage email confirm (ADR-0019) ------------------------------------- */
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgb(0 0 0 / 0.4);
+}
+
+.modal {
+  width: min(40rem, 100%);
+  max-height: calc(100vh - 2rem);
+  overflow: auto;
+  background: var(--surface);
+}
+
+.stage-email-prompt h2 {
+  margin-top: 0;
+}
+
 /* ---- api keys ----------------------------------------------------------- */
 
 .key-form {

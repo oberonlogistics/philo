@@ -25,6 +25,7 @@ const UNCONFIGURED: StoredEmailSettings = {
   fromName: '',
   fromAddress: '',
   replyTo: '',
+  replyDomain: '',
   businessName: '',
 }
 
@@ -67,6 +68,19 @@ describe('Settings', () => {
     expect(api.emailSettings.smtpHost).toBe('smtp2.example.com')
     expect(api.emailSettings.smtpPort).toBe(465)
     expect(api.emailSettings.smtpSecure).toBe(true)
+  })
+
+  it('saves the reply domain, and says when the receiver is not running (ADR-0020)', async () => {
+    const api = installFakeApi()
+    renderSettings()
+    await loaded()
+
+    expect(screen.getByText(/receiver is not running/)).toBeDefined()
+    fireEvent.change(screen.getByLabelText('Reply domain'), { target: { value: 'Reply.Example.com' } })
+    save()
+
+    expect(await screen.findByText('Settings saved.')).toBeDefined()
+    expect(api.emailSettings.replyDomain).toBe('reply.example.com')
   })
 
   it('leaves the stored password alone when the box is not touched', async () => {
@@ -208,7 +222,7 @@ describe('Settings', () => {
     const nav = screen.getByRole('navigation', { name: 'Server settings sections' })
     expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual([
       'Email & business',
-      'Time zone',
+      'Time zone & digest',
       'Funnels',
       'People',
       'Notifications',

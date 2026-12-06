@@ -35,12 +35,16 @@ typed fields; their values are in \`fieldValues\`, filled from the intake
 answers a definition names, and \`fieldIssues\` lists the keys whose answer
 did not fit (the answer stays in \`fields\`). A funnel may define a screening
 checklist; each lead's results are in \`checklist\` by item key, and
-\`checklistStatus\` rolls them up. All of these may hold sensitive
+\`checklistStatus\` rolls them up. Where the lead came from (UTM tags, the
+referring site's host, the landing path, ad click ids) is in
+\`attribution\`, captured once at intake and never changed. All of these may hold sensitive
 personal data when the business needs it; the timeline records which keys
 changed, never their values.
 
 Email templates are live. Editing one changes what the business sends out under
-its own name from the next lead onwards.
+its own name from the next lead onwards. A funnel may also keep an email per
+stage (\`stage_changed:<stage id>\`). It goes to the lead only when whoever
+moves the lead into that stage asks for it; a stage rule's move never sends it.
 
 A business may run several funnels. Each has its own stages, intake forms,
 email templates, sender name, reply-to and notification recipients; the mail
@@ -117,8 +121,15 @@ email and webhook tools are for admins):
   filters and a full-text \`search\`), \`get_lead\` (record, attachments and
   whole timeline), \`create_lead\`, \`update_lead\` (contact, \`details\`,
   \`fieldValues\` and \`checklist\`),
-  \`move_lead_stage\`, \`add_lead_note\`, \`delete_lead\` (permanent, no
-  undo)
+  \`move_lead_stage\` (\`send_email\` sends the stage's email; never by
+  default), \`preview_stage_email\`, \`get_lead_thread\`, \`send_message\`
+  (plain-text email to the lead), \`add_lead_note\`, \`delete_lead\`
+  (permanent, no undo)
+- Review queue (inbound email that named no lead): \`list_unmatched_messages\`,
+  \`assign_message\`, \`discard_message\`
+- Drafts (approve before send): \`draft_message\` (always a draft),
+  \`update_draft\`, \`discard_draft\`. Where a funnel holds agents' email,
+  \`send_message\` answers with a draft too. Only a person approves, in Philo.
 - Attachments: \`add_lead_attachment\`, \`get_lead_attachment\`,
   \`remove_lead_attachment\`
 - Fields: \`list_fields\`, \`create_field\`, \`update_field\`,
@@ -130,7 +141,9 @@ email and webhook tools are for admins):
 - Funnel: \`list_stages\`, \`create_stage\`, \`update_stage\`,
   \`reorder_stages\`, \`delete_stage\`
 - Email: \`list_email_templates\`, \`get_email_template\`,
-  \`update_email_template\`, \`preview_email_template\`
+  \`update_email_template\` (saving a new \`stage_changed:<stage id>\`
+  creates it), \`delete_email_template\` (stage emails only),
+  \`preview_email_template\`
 - Webhooks: \`list_webhooks\`, \`create_webhook\`, \`update_webhook\`,
   \`test_webhook\`, \`delete_webhook\`
 - Ad-platform conversion tracking: \`list_conversion_connections\`,
@@ -144,7 +157,9 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
 
 - GET /funnels, POST /funnels, GET /funnels/{id}, PATCH /funnels/{id},
   DELETE /funnels/{id} — intake flows, each with its forms' intake URLs and its
-  \`fromName\`, \`replyTo\` and \`notifyRecipients\` overrides (empty inherits).
+  \`fromName\`, \`replyTo\` and \`notifyRecipients\` overrides (empty inherits),
+  and \`approval\` (\`off\`, \`agents\` or \`everyone\`): email held for a
+  person to approve. Only a person signed in to Philo changes \`approval\`.
   A funnel holding leads will not delete, and neither will the last one left.
 - GET /funnels/{id}/fields, POST /funnels/{id}/fields, PATCH and DELETE
   /funnels/{id}/fields/{fieldId}, POST /funnels/{id}/fields/reorder — a funnel's
@@ -187,14 +202,17 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   \`rule:<id>\`. A field, or a select option, that a rule names will not
   delete: a 409 \`field_in_use\` naming \`rules\`; nor will a checklist item
   one names (409 \`checklist_item_in_use\`).
-- GET /leads — \`?funnel=&stage=&form=&spam=&search=&createdAfter=&createdBefore=&inStageOver=&noContactOver=&sort=&order=&limit=&offset=\`.
+- GET /leads — \`?funnel=&stage=&form=&spam=&search=&createdAfter=&createdBefore=&inStageOver=&noContactOver=&noReplyOver=&utmSource=&utmMedium=&utmCampaign=&sort=&order=&limit=&offset=\`.
+  \`utmSource\`, \`utmMedium\` and \`utmCampaign\` match \`attribution\` exactly, ignoring case.
   Newest first, with a total. \`limit\` defaults to 50, maximum 200. \`spam\`
-  defaults to false, so the quarantine is opt-in. \`inStageOver\` and
-  \`noContactOver\` are whole hours (1 to 8760); a lead never contacted counts
-  as over. \`sort\` is \`created\` (default), \`stageEntered\` or
-  \`lastContact\`, \`order\` is \`desc\` (default) or \`asc\`; leads never
-  contacted sort last either way. Each lead carries \`stageEnteredAt\` and
-  \`lastContactAt\` (null until a contact note is logged). Typed fields filter
+  defaults to false, so the quarantine is opt-in. \`inStageOver\`,
+  \`noContactOver\` and \`noReplyOver\` are whole hours (1 to 8760); a lead
+  never contacted (or never replied) counts as over. \`sort\` is \`created\`
+  (default), \`stageEntered\`, \`lastContact\`, \`lastReply\` or \`nextStep\`,
+  \`order\` is \`desc\` (default) or \`asc\`; leads with no value sort last
+  either way. Each lead carries \`stageEnteredAt\`, \`lastContactAt\` (null
+  until a contact is logged or an email sent) and \`lastReplyAt\` (null until
+  the lead replies by email; auto-replies do not count). Typed fields filter
   as \`f.<key>=value\` (a multi-select: holds that choice), \`f.<key>.gte=\` and
   \`f.<key>.lte=\` (numbers and dates), \`f.<key>.in=a,b\` (choices) and
   \`f.<key>.empty=true|false\`; \`fieldIssues=true\` keeps leads with an answer
@@ -230,7 +248,46 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   its Content-Type; up to 10 MB.
 - GET /leads/{id}/attachments/{attachmentId} — the file, always as a download.
 - DELETE /leads/{id}/attachments/{attachmentId} — removes it for good.
-- POST /leads/{id}/stage — \`{"stageId": n}\`. Any stage to any stage.
+- POST /leads/{id}/stage — \`{"stageId": n}\`. Any stage to any stage. Add
+  \`"sendEmail": true\` to send the stage's email to the lead; nothing is sent
+  otherwise. The answer's \`stageEmail\` is \`{"status": "sending", "to"}\` or
+  \`{"status": "not_sent", "reason"}\` (\`not_requested\`, \`unchanged\`,
+  \`no_template\`, \`no_email\`, \`not_configured\`, \`spam\`). Pass the preview's
+  \`"emailHash"\` too and the move is refused (409 \`stage_email_changed\`)
+  unless that exact email would still go.
+- GET /leads/{id}/stage-email/{stageId} — what that move would offer to send:
+  \`{"email": {"to", "subject", "body", "hash"}, "reason": null}\` or \`{"email": null, "reason"}\`.
+- GET /leads/{id}/messages — the lead's emails, newest first:
+  \`{"messages": [...], "nextBefore"}\`. Page with \`?limit=\` (1-100) and
+  \`?before=<nextBefore>\`.
+  A message's \`flags\` may hold \`unverified\` (failed DMARC), \`unsplit\`
+  (a forward kept whole) or \`sensitive\` with \`id_number\`, \`birth_date\`
+  or \`document\`: inbound mail that looks like it holds that. A label only;
+  nothing is hidden.
+- POST /leads/{id}/messages — \`{"subject", "body"}\`, plain text. 201
+  \`{"message"}\`, queued and sent at once, retried if the server is down.
+  422 \`no_email\` or \`spam\`, 409 \`not_configured\`.
+- POST /leads/{id}/messages/import — the raw body is a .eml file
+  (\`Content-Type: message/rfc822\`, at most 10 MB). Filed on the lead as
+  \`imported\` mail with its own date; outbound (counts as contact) when its
+  sender is one of the business's addresses, else inbound (counts as a
+  reply). A forward from the business is split into the messages it carries.
+  201 \`{"messages", "duplicates", "dropped"}\`, or 200 with no messages when
+  Philo already held it. 400 \`invalid_email\`, 413 \`email_too_large\`.
+- GET /messages/unmatched — the review queue: inbound mail that named no
+  lead, newest first, each with \`suggestedLeadIds\` (leads with the
+  sender's email) and \`attachments\` (files held until it is assigned,
+  when they become lead attachments). Paged like the thread.
+- GET /messages/{id}/attachments/{attachmentId} — a held file, as a download.
+- POST /messages/{id}/assign — \`{"leadId": n}\`: files a queued message on
+  the lead. 404 \`message_not_found\` or \`lead_not_found\`.
+- DELETE /messages/{id} — discards a queued message or a draft. 204.
+- GET /messages/drafts — drafts waiting for approval, across funnels.
+- PATCH /messages/{id} — \`{"subject", "body"}\`: edits a draft.
+- POST /messages/{id}/approve — sends a draft. Only a person signed in to
+  Philo: an API key or connector gets 403 \`approval_needs_person\`.
+- POST /leads/{id}/messages takes \`"draft": true\` to save without sending;
+  where the funnel holds the caller's email the answer's status is \`draft\`.
 - POST /leads/{id}/notes — \`{"note": "..."}\`. Append-only. Add
   \`"contact": "call" | "email" | "text" | "meeting"\` when the note records
   reaching the lead; that moves \`lastContactAt\`. A contact note may take
@@ -245,8 +302,10 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   otherwise. A stage holding leads will not delete, and neither will the last one left;
   one a rule names is a 409 \`stage_in_use\` with the rule ids in \`rules\`.
 - GET /settings/email/templates, GET and PATCH /settings/email/templates/{trigger},
-  POST /settings/email/templates/{trigger}/preview — a funnel's two templates,
-  \`?funnel=\` as above.
+  DELETE /settings/email/templates/{trigger},
+  POST /settings/email/templates/{trigger}/preview — a funnel's templates:
+  the two arrival emails and any \`stage_changed:<stage id>\` emails, which a PATCH
+  creates (subject and body both) and a DELETE removes. \`?funnel=\` as above.
 - GET /events — every change as Server-Sent Events while you hold it open,
   \`?funnel=\` to narrow it. Each event is named by its type and its data is the
   JSON a webhook would receive. The server ends the stream after 15 minutes;

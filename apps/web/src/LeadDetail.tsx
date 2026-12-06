@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState, type ChangeEvent, type FormEvent } from 'react'
+import { saveBlob } from './saveBlob.ts'
 import {
   addLeadNote,
   apiErrorMessage,
@@ -22,6 +23,7 @@ import {
   MAX_DETAIL_KEY_LENGTH,
   MAX_NOTE_LENGTH,
   type ContactKind,
+  type Attribution,
   type LeadAttachmentRecord,
   type LeadDetail as LeadDetailRecord,
 } from './api.ts'
@@ -39,6 +41,7 @@ import {
 import { useFunnels } from './FunnelPicker.tsx'
 import { LeadChecklistPanel } from './LeadChecklist.tsx'
 import { LeadFieldsPanel } from './LeadFields.tsx'
+import { LeadMessagesPanel } from './LeadMessages.tsx'
 import {
   EMPTY_NOTE_NEXT_STEP,
   NextStepPanel,
@@ -47,6 +50,7 @@ import {
   type NoteNextStepState,
 } from './LeadNextStep.tsx'
 import { Link, navigate } from './router.tsx'
+import { useStageEmailMover } from './StageEmailPrompt.tsx'
 import { useLiveChanges } from './live.ts'
 import { useResource, useSessionGuard } from './useResource.ts'
 
@@ -94,6 +98,7 @@ export function LeadDetail({ leadId, currentUserId, onSessionExpired }: LeadDeta
   const [noteStep, setNoteStep] = useState<NoteNextStepState>(EMPTY_NOTE_NEXT_STEP)
   const [actionError, setActionError] = useState<unknown>(undefined)
   const [busy, setBusy] = useState(false)
+  const stageMover = useStageEmailMover()
 
   const loadLead = useCallback((signal: AbortSignal) => fetchLead(leadId, signal), [leadId])
   const lead = useResource(loadLead)
@@ -258,7 +263,10 @@ export function LeadDetail({ leadId, currentUserId, onSessionExpired }: LeadDeta
                 const stageId = Number(event.target.value)
                 // An option that is not a stage yet, picked before the funnel loaded.
                 if (!Number.isSafeInteger(stageId) || stageId <= 0) return
-                void run(() => moveLeadStage(leadId, stageId))
+                const stageName = stages.data?.find((stage) => stage.id === stageId)?.name ?? 'stage'
+                // Cancelled at the email prompt: nothing moved, and the select
+                // snaps back to the stage the record still names.
+                void run(async () => (await stageMover.move(leadId, stageId, stageName)) ?? fetchLead(leadId))
               }}
             >
               {/* Until the funnel loads, the only option is where the lead already is. */}
@@ -290,6 +298,7 @@ export function LeadDetail({ leadId, currentUserId, onSessionExpired }: LeadDeta
           {apiErrorMessage(error)}
         </p>
       )}
+      {stageMover.prompt}
 
       <div className="panels">
         <div className="panel">
@@ -347,6 +356,8 @@ export function LeadDetail({ leadId, currentUserId, onSessionExpired }: LeadDeta
         />
       )}
 
+      <AttributionPanel attribution={record.attribution} />
+
       <LeadFieldsPanel
         fields={fieldDefinitions.data}
         values={record.fieldValues}
@@ -387,6 +398,14 @@ export function LeadDetail({ leadId, currentUserId, onSessionExpired }: LeadDeta
           onRejected={(message) => setActionError(new Error(message))}
         />
       </div>
+
+      <LeadMessagesPanel
+        leadId={leadId}
+        email={record.email}
+        version={record.events.filter((event) => event.type.startsWith('message_')).length}
+        currentUserId={currentUserId}
+        people={people}
+      />
 
       <div className="panel">
         <h2>Timeline</h2>
@@ -538,23 +557,6 @@ function DeletePanel({ busy, onDelete }: { busy: boolean; onDelete: () => Promis
   )
 }
 
-/**
- * Hands a fetched file to the browser as a download, under its stored name.
- *
- * Retyped as octet-stream first: an object URL lives in this app's origin
- * without the server's sandboxing headers, so an uploaded HTML or SVG file kept
- * at its own type would run as the app in any browser that navigates to the
- * link instead of honouring `download`.
- */
-function saveBlob(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(new Blob([blob], { type: 'application/octet-stream' }))
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  link.click()
-  // Revoked on the next tick: some browsers start the download asynchronously.
-  setTimeout(() => URL.revokeObjectURL(url), 0)
-}
 
 interface DetailsPanelProps {
   details: Record<string, unknown>
@@ -685,6 +687,51 @@ function AttachmentsPanel({ attachments, busy, onUpload, onDownload, onRemove, o
         <span className="field-label">Attach a file</span>
         <input type="file" disabled={busy} onChange={handleFile} />
       </label>
+    </div>
+  )
+}
+
+/** What each captured attribution key is called on the lead page, in reading order — ADR-0018. */
+const ATTRIBUTION_LABELS: ReadonlyArray<[keyof Attribution, string]> = [
+  ['utmSource', 'Source'],
+  ['utmMedium', 'Medium'],
+  ['utmCampaign', 'Campaign'],
+  ['utmTerm', 'Term'],
+  ['utmContent', 'Content'],
+  ['referrerHost', 'Referred by'],
+  ['landingPath', 'Landing page'],
+  ['fbclid', 'Meta ad click'],
+  ['gclid', 'Google ad click'],
+  ['gbraid', 'Google ad click (iOS app)'],
+  ['wbraid', 'Google ad click (iOS web)'],
+  ['ttclid', 'TikTok ad click'],
+  ['liFatId', 'LinkedIn ad click'],
+]
+
+/**
+ * Where the lead came from, as captured at intake: read-only, and hidden when
+ * the website sent nothing for it. Click ids are long opaque strings, so they
+ * say only that one was captured, with the id itself on hover.
+ */
+function AttributionPanel({ attribution }: { attribution: Attribution }) {
+  const rows = ATTRIBUTION_LABELS.filter(([key]) => attribution[key] !== undefined)
+  if (rows.length === 0) return null
+  return (
+    <div className="panel">
+      <h2>Where they came from</h2>
+      <dl className="pairs">
+        {rows.map(([key, label]) => {
+          const value = attribution[key]!
+          const isClickId = key !== 'landingPath' && key !== 'referrerHost' && !key.startsWith('utm')
+          return (
+            <div key={key} className="pair">
+              <dt>{label}</dt>
+              <dd title={isClickId ? value : undefined}>{isClickId ? 'Captured' : value}</dd>
+            </div>
+          )
+        })}
+      </dl>
+      <p className="hint">The first page of the visit that ended in the form. Recorded once, at intake.</p>
     </div>
   )
 }

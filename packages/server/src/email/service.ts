@@ -2,6 +2,7 @@ import { and, asc, eq, gte } from 'drizzle-orm'
 import { activeAdmins, ROLES_ON_ACCOUNTS, type AccessPolicy } from '../auth/access.ts'
 import { readFunnelEmailSettings, type FunnelEmailSettings } from '../funnels/service.ts'
 import type { Db } from '../db/index.ts'
+import { replyToFor } from '../inbound/tokens.ts'
 import { emailTemplates, leadEvents, leads } from '../db/schema.ts'
 import { getLead, CREATED_VIA_API, type LeadDetail, type LeadEventRecord } from '../leads/service.ts'
 import type { LeadCreatedHook } from '../notify.ts'
@@ -24,8 +25,11 @@ import {
 } from './settings.ts'
 import { smtpSender, type EmailSenderFactory, type SendEmail } from './transport.ts'
 
-/** The two the MVP sends. The column's enum is the contract — DESIGN.md (Email). */
-export type EmailTrigger = 'new_lead_notify' | 'new_lead_ack'
+/** A stage's email, sent only when the person moving a lead confirms it — ADR-0019. */
+export type StageEmailTrigger = `stage_changed:${number}`
+
+/** The two sent on arrival, and the stage emails. DESIGN.md (Email) is the contract. */
+export type EmailTrigger = 'new_lead_notify' | 'new_lead_ack' | StageEmailTrigger
 
 /** Enough of an SMTP failure to act on, without pasting a stack into a screen. */
 const MAX_FAILURE_DETAIL = 400
@@ -207,7 +211,7 @@ function plansFor(
       // A lead reachable only by phone gets no acknowledgment, which is not a
       // failure — intake accepts either contact method.
       to: deliverable([lead.email]),
-      replyTo: ackReplyTo(config),
+      replyTo: replyToFor(deps.db, lead.id, config),
     },
   ]
 }

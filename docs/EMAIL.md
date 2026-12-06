@@ -1,6 +1,7 @@
 # Email setup
 
-Philo sends two emails, both on a lead arriving:
+Philo sends two emails on a lead arriving, and optional per-stage emails a
+person chooses to send (see [Stage emails](#stage-emails)):
 
 - **`new_lead_notify`** — to the business, saying a lead came in.
 - **`new_lead_ack`** — to the person who submitted, acknowledging it.
@@ -112,8 +113,111 @@ no separate "notify this address" setting, because the accounts are the people
 who would read it. The acknowledgment goes to the lead's own address, and a lead
 that left only a phone number gets none.
 
-Every send is recorded as an `email_sent` event on the lead's timeline, so the
-lead detail screen is where you check whether something actually went out.
+Every send is recorded on the lead's timeline (`email_sent` for the arrival
+emails, `message_sent` for stage and written emails), so the lead detail
+screen is where you check whether something actually went out.
+
+### Stage emails
+
+A funnel can also keep **an email per stage** — a templated "thanks, but no"
+for a Not a fit stage, say. Add one under **Funnel settings → Email
+templates → Add an email for a stage**; none exist until you do, and deleting
+a stage deletes its email.
+
+A stage email never goes out by itself. When someone moves a lead into that
+stage, Philo shows them the email as it would be sent and asks: **Move without
+sending** (the default), **Move and send**, or Cancel. An agent sends it only
+by asking for it on the move (`send_email` on `move_lead_stage`). A stage rule
+moving a lead never sends it, and nor does a lead with no email address.
+
+A sent stage email carries the funnel's Reply-to, is recorded on the lead's
+timeline under the name of the person who sent it, and counts as contact: it
+moves the lead's last-contact time. It shows in the lead's email thread and
+retries like a written email (below).
+
+### Writing to a lead
+
+On a lead, **Write an email** sends the lead a plain-text email: what you
+type is what goes, from the funnel's sender name with its Reply-to. Agents
+use `send_message`, and `get_lead_thread` reads what was sent. The lead's
+emails are listed under the box, newest first.
+
+Each email is saved before Philo tries to send it, so a mail server outage
+or a restart does not lose it: Philo keeps retrying with the same five
+attempts as below, from the saved copy, and marks it **Not sent** on the
+thread and the timeline if the last attempt fails. A sent email counts as
+contact. Replies still go to your Reply-to inbox for now; threading them
+onto the lead comes next.
+
+### Approve before sending
+
+A funnel can hold email to its leads until a person approves it: **Funnel
+settings → General → Approve before sending**, either for email from agents
+(API keys and connectors) or from everyone. Held email is saved as a draft on
+the lead and listed under **Email** in the top bar. Anyone can edit or discard
+a draft; approving it sends it. Agents can draft (`draft_message`, or
+`send_message` in a held funnel) but never approve, and only a person can
+change the setting.
+
+### Receiving replies
+
+Philo can receive the leads' replies itself, so they land on the lead's
+thread instead of in your inbox. It needs a reply subdomain pointed at Philo
+and port 25 open; [DEPLOYMENT.md](DEPLOYMENT.md#receiving-replies) has the
+steps. Once the **Reply domain** is set and the receiver is running, every
+email to a lead goes out with that lead's own reply address, and:
+
+- **A reply** shows in the lead's thread and on the timeline as "Reply
+  received", and moves the lead's last-reply time. An out-of-office or other
+  automatic reply is filed but does not count as a reply.
+- **Attachments** become the lead's attachments, within the usual size and
+  storage limits; one that does not fit is named in the message instead.
+- **Mail to `inbox@<reply domain>`** that is not a reply to something Philo
+  sent waits under **Email** in the top bar, where anyone can file it on a
+  lead or discard it (agents: `list_unmatched_messages`, `assign_message`,
+  `discard_message`). Philo suggests leads with the sender's address but never files
+  on a guess. Queued mail is deleted after 30 days. Its attachments are kept
+  with it (up to one lead's storage allowance for the whole queue) and become
+  the lead's attachments when you file it.
+- **Mail that fails DMARC** (the sender's domain does not vouch for it) is
+  still filed, with a warning on the message.
+- **Mail that looks sensitive** gets a notice saying what it seems to hold:
+  an ID number (an SSN-shaped number, or one labelled as a licence, passport
+  or similar number), a date of birth (a date labelled as one), or a document
+  (a PDF, or an image too big to be a signature logo). It is only a label:
+  nothing is redacted or hidden, and everyone who works the lead still sees
+  the message. Philo does not read images, so a photo of a licence is flagged
+  as "a document", not recognised.
+
+### Bringing in mail from your own inbox
+
+An email thread that started in your own mailbox can join the lead's thread
+two ways:
+
+- **Forward it** to the lead's reply address (`<token>@<reply domain>`, the
+  Reply-To on any email Philo sent the lead). When the forward comes from one
+  of the business's addresses (a user's email, or the From or Reply-to address
+  in the email settings or a funnel), Philo splits it into the messages it
+  carries, using the "Forwarded message" or "Original Message" headers Gmail,
+  Apple Mail, Outlook and Thunderbird write. Each keeps its own sender and
+  date: yours count as contact, the lead's as replies. What you wrote above
+  the forwarded part becomes a note. A forward Philo cannot split is kept
+  whole and moves no clock. Forwarding the same thread twice adds nothing.
+- **Upload a .eml** (saved from your mail client) on the lead's Email panel
+  (agents: `import_email`). It keeps its own date and direction the same way,
+  and its attachments become the lead's.
+
+A forward that fails DMARC is treated as an ordinary reply, so nobody can
+pass mail off as the business's by faking a From address. A message forwarded
+as an attachment is read as part of the forward's text.
+
+The lead list shows each lead's **Last reply**, can sort by it, and can filter
+to leads with no reply in 48 hours or 7 days. Set the reply domain under
+Server settings → Email → Replies; the card says whether the receiver is
+running.
+
+Without a reply domain, or with the receiver off, replies go to the Reply-to
+address as before.
 
 ### When the mail server is down
 

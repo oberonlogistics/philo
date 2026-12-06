@@ -3,6 +3,7 @@ import * as apiKeys from '../src/auth/api-keys.ts'
 import * as password from '../src/auth/password.ts'
 import * as emailSettings from '../src/email/settings.ts'
 import * as templates from '../src/email/templates.ts'
+import * as messages from '../src/messages/service.ts'
 import * as funnels from '../src/funnels/service.ts'
 import * as attachments from '../src/leads/attachments.ts'
 import * as leads from '../src/leads/service.ts'
@@ -17,6 +18,7 @@ import * as webhooks from '../src/webhooks/service.ts'
 import * as conversions from '../src/conversions/service.ts'
 import * as meta from '../src/conversions/meta.ts'
 import * as intake from '../src/intake/payload.ts'
+import * as attribution from '../src/intake/attribution.ts'
 import * as people from '../src/users/routes.ts'
 import * as sdk from '../../sdk/src/limits.ts'
 
@@ -42,6 +44,7 @@ describe('limits mirror the server', () => {
       MAX_NEXT_STEP_YEARS: sdk.MAX_NEXT_STEP_YEARS,
       NEXT_STEP_FILTERS: sdk.NEXT_STEP_FILTERS,
       MAX_FIELD_VALUES_BYTES: sdk.MAX_FIELD_VALUES_BYTES,
+      MAX_UTM_LENGTH: sdk.MAX_UTM_LENGTH,
       FIELD_TYPES: sdk.FIELD_TYPES,
       MAX_FIELDS: sdk.MAX_FIELDS,
       MAX_SELECT_OPTIONS: sdk.MAX_SELECT_OPTIONS,
@@ -70,6 +73,9 @@ describe('limits mirror the server', () => {
       MAX_SETTINGS_NAME_LENGTH: sdk.MAX_SETTINGS_NAME_LENGTH,
       MAX_TEMPLATE_SUBJECT_LENGTH: sdk.MAX_TEMPLATE_SUBJECT_LENGTH,
       MAX_TEMPLATE_BODY_LENGTH: sdk.MAX_TEMPLATE_BODY_LENGTH,
+      MAX_MESSAGE_SUBJECT_LENGTH: sdk.MAX_MESSAGE_SUBJECT_LENGTH,
+      MAX_MESSAGE_BODY_LENGTH: sdk.MAX_MESSAGE_BODY_LENGTH,
+      MAX_MESSAGE_PAGE: sdk.MAX_MESSAGE_PAGE,
       TEMPLATE_TRIGGERS: sdk.TEMPLATE_TRIGGERS,
       MAX_API_KEY_NAME_LENGTH: sdk.MAX_API_KEY_NAME_LENGTH,
       MIN_PASSWORD_LENGTH: sdk.MIN_PASSWORD_LENGTH,
@@ -101,6 +107,7 @@ describe('limits mirror the server', () => {
       MAX_NEXT_STEP_YEARS: nextStep.MAX_NEXT_STEP_YEARS,
       NEXT_STEP_FILTERS: nextStep.NEXT_STEP_FILTERS,
       MAX_FIELD_VALUES_BYTES: leads.MAX_FIELD_VALUES_BYTES,
+      MAX_UTM_LENGTH: attribution.MAX_UTM_LENGTH,
       FIELD_TYPES: fields.FIELD_TYPES,
       MAX_FIELDS: fields.MAX_FIELDS,
       MAX_SELECT_OPTIONS: fields.MAX_SELECT_OPTIONS,
@@ -129,6 +136,9 @@ describe('limits mirror the server', () => {
       MAX_SETTINGS_NAME_LENGTH: emailSettings.MAX_NAME_LENGTH,
       MAX_TEMPLATE_SUBJECT_LENGTH: templates.MAX_TEMPLATE_SUBJECT_LENGTH,
       MAX_TEMPLATE_BODY_LENGTH: templates.MAX_TEMPLATE_BODY_LENGTH,
+      MAX_MESSAGE_SUBJECT_LENGTH: messages.MAX_MESSAGE_SUBJECT_LENGTH,
+      MAX_MESSAGE_BODY_LENGTH: messages.MAX_MESSAGE_BODY_LENGTH,
+      MAX_MESSAGE_PAGE: messages.MAX_MESSAGE_PAGE,
       TEMPLATE_TRIGGERS: templates.TEMPLATE_TRIGGERS,
       MAX_API_KEY_NAME_LENGTH: apiKeys.MAX_API_KEY_NAME_LENGTH,
       MIN_PASSWORD_LENGTH: password.MIN_PASSWORD_LENGTH,

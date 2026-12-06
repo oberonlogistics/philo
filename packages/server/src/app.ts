@@ -1,3 +1,4 @@
+import { createMessageQueueRoutes } from './inbound/routes.ts'
 import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { cors } from 'hono/cors'
@@ -9,6 +10,7 @@ import { ConcurrencyGate } from './auth/rate-limit.ts'
 import { createAuthGuards, createAuthRoutes, type AuthTuning } from './auth/routes.ts'
 import type { WebHostConfig } from './config.ts'
 import type { Db } from './db/index.ts'
+import type { RetryTuning } from './email/retry.ts'
 import type { EmailSenderFactory } from './email/transport.ts'
 import { ChangeFeed } from './events/feed.ts'
 import { createEventRoutes } from './events/routes.ts'
@@ -57,7 +59,7 @@ const INTAKE_PREFIX = '/api/intake'
  */
 const MAX_BODY_BYTES = 64 * 1024
 
-const ATTACHMENT_UPLOAD_PATH = new RegExp(`^${API_PREFIX}/leads/\\d+/attachments$`)
+const ATTACHMENT_UPLOAD_PATH = new RegExp(`^${API_PREFIX}/leads/\\d+/(attachments|messages/import)$`)
 
 function isAttachmentUpload(c: Context): boolean {
   return c.req.method === 'POST' && ATTACHMENT_UPLOAD_PATH.test(c.req.path)
@@ -99,6 +101,17 @@ export const USER_API_ROUTES: readonly RouteKey[] = [
   ['PATCH', `${API_PREFIX}/leads/:id`],
   ['DELETE', `${API_PREFIX}/leads/:id`],
   ['POST', `${API_PREFIX}/leads/:id/stage`],
+  ['GET', `${API_PREFIX}/leads/:id/stage-email/:stageId`],
+  ['GET', `${API_PREFIX}/leads/:id/messages`],
+  ['POST', `${API_PREFIX}/leads/:id/messages`],
+  ['POST', `${API_PREFIX}/leads/:id/messages/import`],
+  ['GET', `${API_PREFIX}/messages/unmatched`],
+  ['POST', `${API_PREFIX}/messages/:id/assign`],
+  ['GET', `${API_PREFIX}/messages/:id/attachments/:attachmentId`],
+  ['DELETE', `${API_PREFIX}/messages/:id`],
+  ['GET', `${API_PREFIX}/messages/drafts`],
+  ['PATCH', `${API_PREFIX}/messages/:id`],
+  ['POST', `${API_PREFIX}/messages/:id/approve`],
   ['POST', `${API_PREFIX}/leads/:id/notes`],
   ['POST', `${API_PREFIX}/leads/:id/not-spam`],
   ['POST', `${API_PREFIX}/leads/:id/attachments`],
@@ -191,6 +204,8 @@ export interface AppOptions {
    * real one, built from the stored settings; tests substitute their own.
    */
   createEmailSender?: EmailSenderFactory | undefined
+  /** Attempts and backoff for a message to a lead (ADR-0019). Unset: the production curve. */
+  emailRetry?: RetryTuning | undefined
   /** The operator host script — ADR-0013. Unset: none. */
   webHost?: WebHostConfig | undefined
 }
@@ -319,6 +334,8 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
       changes,
       attachmentQuota: options.attachmentQuota ?? DEFAULT_ATTACHMENT_QUOTA,
       attachmentUploads,
+      appUrl: options.appUrl,
+      messages: { db: options.db, createSender: options.createEmailSender, retry: options.emailRetry },
     }),
   )
   app.route(`${API_PREFIX}/stages`, createStageRoutes({ db: options.db, changes }))
@@ -335,6 +352,15 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
   app.route(
     `${API_PREFIX}/webhooks`,
     createWebhookRoutes({ db: options.db, deliveryTuning: options.webhookTuning }),
+  )
+  app.route(
+    `${API_PREFIX}/messages`,
+    createMessageQueueRoutes({
+      db: options.db,
+      changes,
+      messages: { db: options.db, createSender: options.createEmailSender, retry: options.emailRetry },
+      attachmentQuota: options.attachmentQuota ?? DEFAULT_ATTACHMENT_QUOTA,
+    }),
   )
   app.route(`${API_PREFIX}/users`, createUserRoutes(people))
   app.route(`${API_PREFIX}/account`, createAccountRoutes(people))

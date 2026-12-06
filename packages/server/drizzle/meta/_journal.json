@@ -155,6 +155,48 @@
       "when": 1796575130008,
       "tag": "0021_next_step",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1796576090016,
+      "tag": "0022_lead_attribution",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1796576420820,
+      "tag": "0023_follow_up_digest",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1796579006979,
+      "tag": "0024_lead_messages",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1796580255462,
+      "tag": "0025_inbound_replies",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1796582033985,
+      "tag": "0026_approve_before_send",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1796583109691,
+      "tag": "0027_email_import",
+      "breakpoints": true
     }
   ]
 }

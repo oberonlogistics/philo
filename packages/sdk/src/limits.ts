@@ -30,10 +30,14 @@ export const LEAD_EVENT_TYPES = [
   'fields_changed',
   'checklist_updated',
   'next_step_changed',
+  'message_sent',
+  'message_failed',
+  'message_received',
+  'message_drafted',
 ] as const
 export type LeadEventType = (typeof LEAD_EVENT_TYPES)[number]
 /** The orders the lead list offers. */
-export const LEAD_SORTS = ['created', 'stageEntered', 'lastContact', 'nextStep'] as const
+export const LEAD_SORTS = ['created', 'stageEntered', 'lastContact', 'lastReply', 'nextStep'] as const
 export type LeadSort = (typeof LEAD_SORTS)[number]
 
 /** packages/server/src/leads/next-step.ts — a lead's next step, ADR-0017. */
@@ -46,6 +50,8 @@ export type NextStepFilter = (typeof NEXT_STEP_FILTERS)[number]
 
 /** A lead's whole `fieldValues`, serialized. */
 export const MAX_FIELD_VALUES_BYTES = 256_000
+/** packages/server/src/intake/attribution.ts: a UTM value, and so a `utmSource`-style filter — ADR-0018. */
+export const MAX_UTM_LENGTH = 200
 
 /** packages/server/src/fields/service.ts — typed fields a funnel defines, ADR-0014. */
 export const FIELD_TYPES = ['text', 'number', 'date', 'boolean', 'select', 'multi_select'] as const
@@ -115,6 +121,11 @@ export const MAX_NOTIFY_RECIPIENTS = 20
 
 /** packages/server/src/email/settings.ts */
 export const MAX_SETTINGS_NAME_LENGTH = 200
+
+/** packages/server/src/messages/service.ts — ADR-0019 */
+export const MAX_MESSAGE_SUBJECT_LENGTH = 200
+export const MAX_MESSAGE_BODY_LENGTH = 20_000
+export const MAX_MESSAGE_PAGE = 100
 
 /** packages/server/src/email/templates.ts */
 export const MAX_TEMPLATE_SUBJECT_LENGTH = 500
