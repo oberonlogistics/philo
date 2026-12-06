@@ -4,6 +4,7 @@ import type { Db } from '../db/index.ts'
 import { activeAdmins, ROLES_ON_ACCOUNTS, type AccessPolicy } from '../auth/access.ts'
 import { getLead, type LeadRecord } from '../leads/service.ts'
 import type { LeadCreatedHook } from '../notify.ts'
+import { PUSH_AGENT } from './destination.ts'
 import { vapidSubject, type VapidKeys, type VapidKeysResult } from './keys.ts'
 import {
   deleteAllSubscriptions,
@@ -147,7 +148,14 @@ function post(details: RequestDetails): Promise<void> {
   return new Promise((resolve, reject) => {
     const request = https.request(
       details.endpoint,
-      { method: details.method, headers: details.headers, signal: AbortSignal.timeout(SEND_DEADLINE_MS) },
+      {
+        method: details.method,
+        headers: details.headers,
+        signal: AbortSignal.timeout(SEND_DEADLINE_MS),
+        // The stored endpoint was checked when it was saved, but a name can
+        // resolve differently now; this agent refuses to dial a non-public address.
+        agent: PUSH_AGENT,
+      },
       (response) => {
         // Nothing in the answer but its status is used; drain it unread.
         response.resume()

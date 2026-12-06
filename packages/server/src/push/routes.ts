@@ -3,6 +3,7 @@ import { currentUser, type AuthEnv } from '../auth/middleware.ts'
 import type { Db } from '../db/index.ts'
 import { readJsonBody } from '../json-body.ts'
 import type { StreamSlots } from '../sse.ts'
+import { resolvesOnlyToPublicAddresses } from './destination.ts'
 import { liveStream, type LiveFeed, type LiveTuning } from './live.ts'
 import { deleteSubscription, saveSubscription, validateSubscription } from './subscriptions.ts'
 
@@ -46,6 +47,9 @@ export function createPushRoutes(deps: PushRoutesDeps): Hono<AuthEnv> {
 
     const validated = validateSubscription(body)
     if (!validated.ok) return c.json({ error: validated.error }, 400)
+    if (!(await resolvesOnlyToPublicAddresses(validated.value.endpoint))) {
+      return c.json({ error: 'invalid_subscription' }, 400)
+    }
 
     const saved = saveSubscription(deps.db, currentUser(c).id, validated.value)
     if (!saved.ok) return c.json({ error: saved.error }, 409)
