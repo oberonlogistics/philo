@@ -4,7 +4,7 @@ import https from 'node:https'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { leads, pushSubscriptions } from '../src/db/schema.ts'
 import { HONEYPOT_FIELD } from '../src/intake/payload.ts'
 import { VAPID_KEYS_FILENAME, type VapidKeys } from '../src/push/keys.ts'
@@ -20,6 +20,18 @@ import {
   TEST_APP_URL,
   type TestApp,
 } from './support/app.ts'
+
+/**
+ * The catcher listens on loopback, which the push destination check
+ * (destination.ts) refuses by design. This file is about how many sends go
+ * out, not where they may go — push-ssrf.test.ts covers that — so it opens
+ * the destination check for the catcher.
+ */
+vi.mock('../src/push/destination.ts', async () => ({
+  isRefusedHost: () => false,
+  resolvesOnlyToPublicAddresses: () => Promise.resolve(true),
+  PUSH_AGENT: new (await import('node:https')).Agent(),
+}))
 
 /**
  * Bounds a signed-in user must not be able to exceed. One account's browsers,
