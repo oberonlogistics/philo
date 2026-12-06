@@ -563,6 +563,8 @@ export interface Account {
   role: Role
   /** True with an external IdP: email and password live there. */
   managedByIdp: boolean
+  /** Whether the daily follow-up digest reaches this person, by email and push — ADR-0017. */
+  followUpDigest: boolean
 }
 
 /** Changing an email needs `currentPassword` with the built-in IdP. */
@@ -570,6 +572,8 @@ export interface AccountPatch {
   name?: string | null
   email?: string
   currentPassword?: string
+  /** Turn the daily follow-up digest on or off for yourself. */
+  followUpDigest?: boolean
 }
 
 /**
@@ -785,4 +789,6 @@ export interface NewConversionConnection extends ConversionConnectionInput {
 export interface ScheduleSettings {
   /** An IANA zone name; `UTC` until an admin sets one. */
   timezone: string
+  /** The local hour, 0 to 23, the daily follow-up digest goes out. Default 8. */
+  digestHour: number
 }
