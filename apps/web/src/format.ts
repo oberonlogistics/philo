@@ -49,6 +49,30 @@ export function formatDateTime(iso: string): string {
   return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 }
 
+/**
+ * How long ago an instant was, compact enough for a table cell: `just now`,
+ * `40m`, `30h`, `9d`. Hours run to two days before switching, because "a day"
+ * hides the difference between 24 and 47 hours that a 48-hour follow-up
+ * promise turns on. A time in the future (a skewed clock) reads as just now.
+ */
+export function formatElapsed(iso: string, now: number = Date.now()): string {
+  const then = new Date(iso).getTime()
+  if (Number.isNaN(then)) return iso
+  const minutes = Math.floor((now - then) / 60_000)
+  if (minutes < 1) return 'just now'
+  if (minutes < 60) return `${minutes}m`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 48) return `${hours}h`
+  return `${Math.floor(hours / 24)}d`
+}
+
+const CONTACT_LABELS: Record<string, string> = {
+  call: 'Call logged',
+  email: 'Email logged',
+  text: 'Text logged',
+  meeting: 'Meeting logged',
+}
+
 /** How a lead is named in a list or a heading when the form gave no name. */
 export function leadTitle(lead: Pick<LeadRecord, 'id' | 'name' | 'email' | 'phone'>): string {
   return lead.name ?? lead.email ?? lead.phone ?? `Lead ${lead.id}`
@@ -73,6 +97,8 @@ export function actorLabel(actor: string, currentUserId: number, people?: Readon
   if (colleague !== undefined) return people?.get(Number(colleague)) ?? 'A user'
   if (actor.startsWith('user:')) return 'A user'
   if (actor.startsWith('form:')) return 'Intake form'
+  // ADR-0014: a stage-timer rule moved the lead, with no person behind it.
+  if (actor.startsWith('rule:')) return 'Automatic rule'
   // What the REST and MCP surfaces write for a headless caller — see
   // actorOf in packages/server/src/auth/middleware.ts. Without the `oauth:` branch a connector's
   // writes fall through to 'System' and become indistinguishable from
@@ -124,6 +150,17 @@ export function describeEvent(event: LeadEventRecord): EventSummary {
       body: undefined,
     }
   }
+  if (event.type === 'note_added' && typeof payload['contact'] === 'string') {
+    const contactedAt = text(payload['contactedAt'])
+    // Said only when the contact was logged late; a call logged as it happened
+    // already carries its time on the entry.
+    const late = contactedAt !== undefined && Math.abs(Date.parse(contactedAt) - Date.parse(event.createdAt)) > 60_000
+    return {
+      label: CONTACT_LABELS[payload['contact']] ?? 'Contact logged',
+      detail: late ? `for ${formatDateTime(contactedAt)}` : undefined,
+      body: text(payload['note']) ?? '',
+    }
+  }
   if (event.type === 'note_added') {
     return {
       label: payload['system'] === true ? 'System note' : 'Note added',
@@ -139,11 +176,22 @@ export function describeEvent(event: LeadEventRecord): EventSummary {
       body: undefined,
     }
   }
-  if (event.type === 'details_changed') {
+  if (event.type === 'details_changed' || event.type === 'fields_changed') {
     const keys = Array.isArray(payload['keys']) ? payload['keys'].filter((key) => typeof key === 'string') : []
     return {
-      label: 'Details updated',
+      label: event.type === 'fields_changed' ? 'Fields updated' : 'Details updated',
       detail: keys.length === 0 ? undefined : keys.map(humanizeKey).join(', '),
+      body: undefined,
+    }
+  }
+  if (event.type === 'checklist_updated') {
+    const key = text(payload['key'])
+    const to = text(payload['to'])
+    const words: Record<string, string> = { pass: 'passed', flag: 'flagged', unknown: 'not sure' }
+    return {
+      label: 'Checklist updated',
+      detail:
+        key === undefined ? undefined : `${humanizeKey(key)}: ${to === undefined ? 'cleared' : (words[to] ?? to)}`,
       body: undefined,
     }
   }

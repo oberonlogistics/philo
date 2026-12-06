@@ -60,6 +60,87 @@ export const stages = sqliteTable(
   (table) => [index('stages_pipeline_position_idx').on(table.pipelineId, table.position)],
 )
 
+/**
+ * A typed field a funnel defines — ADR-0014. `key` and `type` are fixed once
+ * created; label, options, intake keys and position can change. Values live on
+ * the lead, in `leads.field_values`, keyed by `key`.
+ */
+export const funnelFields = sqliteTable(
+  'funnel_fields',
+  {
+    id: id(),
+    pipelineId: integer('pipeline_id')
+      .notNull()
+      .references(() => pipelines.id, { onDelete: 'cascade' }),
+    key: text('key').notNull(),
+    label: text('label').notNull(),
+    type: text('type', { enum: ['text', 'number', 'date', 'boolean', 'select', 'multi_select'] }).notNull(),
+    /** JSON array of `{ value, label }`; empty for every type but the two selects. */
+    options: text('options').notNull().default('[]'),
+    /** JSON array of the intake form keys that fill this field. */
+    intakeKeys: text('intake_keys').notNull().default('[]'),
+    position: integer('position').notNull(),
+    createdAt: createdAt(),
+  },
+  (table) => [
+    uniqueIndex('funnel_fields_pipeline_key_idx').on(table.pipelineId, table.key),
+    index('funnel_fields_pipeline_position_idx').on(table.pipelineId, table.position),
+  ],
+)
+
+/**
+ * A screening checklist item a funnel defines — ADR-0014. `key` is fixed once
+ * created; the question and position can change. Results live on the lead, in
+ * `leads.checklist`, keyed by `key`.
+ */
+export const funnelChecklistItems = sqliteTable(
+  'funnel_checklist_items',
+  {
+    id: id(),
+    pipelineId: integer('pipeline_id')
+      .notNull()
+      .references(() => pipelines.id, { onDelete: 'cascade' }),
+    key: text('key').notNull(),
+    question: text('question').notNull(),
+    position: integer('position').notNull(),
+    createdAt: createdAt(),
+  },
+  (table) => [
+    uniqueIndex('funnel_checklist_items_pipeline_key_idx').on(table.pipelineId, table.key),
+    index('funnel_checklist_items_pipeline_position_idx').on(table.pipelineId, table.position),
+  ],
+)
+
+/**
+ * A stage-timer rule — ADR-0014: after a time condition in one stage, move the
+ * lead to another stage of the same funnel. Created disabled; enabled only
+ * against a preview's count. The one unattended writer in Philo.
+ */
+export const stageRules = sqliteTable(
+  'stage_rules',
+  {
+    id: id(),
+    pipelineId: integer('pipeline_id')
+      .notNull()
+      .references(() => pipelines.id, { onDelete: 'cascade' }),
+    // The service refuses to delete a stage a rule names; the cascade is only
+    // for a whole funnel going, which takes its stages and rules together.
+    fromStageId: integer('from_stage_id')
+      .notNull()
+      .references(() => stages.id, { onDelete: 'cascade' }),
+    condition: text('condition', { enum: ['time_in_stage', 'no_contact'] }).notNull(),
+    hours: integer('hours').notNull(),
+    toStageId: integer('to_stage_id')
+      .notNull()
+      .references(() => stages.id, { onDelete: 'cascade' }),
+    enabled: integer('enabled', { mode: 'boolean' }).notNull().default(false),
+    createdAt: createdAt(),
+    /** Who created it, in the timeline's words. */
+    actor: text('actor').notNull(),
+  },
+  (table) => [index('stage_rules_pipeline_idx').on(table.pipelineId), index('stage_rules_from_stage_idx').on(table.fromStageId)],
+)
+
 export const intakeForms = sqliteTable('intake_forms', {
   id: id(),
   name: text('name').notNull(),
@@ -94,11 +175,45 @@ export const leads = sqliteTable(
     /** What users and agents add as the lead moves through the funnel — ADR-0008. */
     details: text('details').notNull().default('{}'),
     isSpam: integer('is_spam', { mode: 'boolean' }).notNull().default(false),
+    /**
+     * When the lead entered `current_stage_id` — ADR-0014. Written with every
+     * insert and every stage change, in the same statement. The SQL default only
+     * exists so the column could be added to a table with rows; the migration
+     * backfilled those, and every write since sets it.
+     */
+    stageEnteredAt: timestamp('stage_entered_at')
+      .notNull()
+      .default(sql`0`)
+      .$defaultFn(() => new Date()),
+    /**
+     * The latest time the business reached the lead — ADR-0014. Until two-way
+     * email, only a note logged as a contact moves it, and never backwards.
+     */
+    lastContactAt: timestamp('last_contact_at'),
+    /**
+     * Typed values for the fields the lead's funnel defines, keyed by field key
+     * — ADR-0014. The service checks types; the database only that it is JSON.
+     * Its `json_valid` CHECK is on the column itself, written by hand in
+     * 0016_typed_fields.sql: as a table-level check here, drizzle-kit would
+     * rebuild `leads` to add it, dropping the FTS triggers.
+     */
+    fieldValues: text('field_values').notNull().default('{}'),
+    /** JSON array of field keys whose intake answer did not fit the field's type. No values. */
+    fieldIssues: text('field_issues').notNull().default('[]'),
+    /**
+     * Checklist results by item key — ADR-0014: `{ result, answer, at, by }`.
+     * The overall result is derived from the funnel's current items, never
+     * stored. Not searched. Its `json_valid` CHECK is on the column, written by
+     * hand in its migration, for the reason given on `field_values`.
+     */
+    checklist: text('checklist').notNull().default('{}'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
   (table) => [
     index('leads_current_stage_idx').on(table.currentStageId),
+    index('leads_stage_entered_at_idx').on(table.stageEnteredAt),
+    index('leads_last_contact_at_idx').on(table.lastContactAt),
     index('leads_created_at_idx').on(table.createdAt),
     index('leads_email_idx').on(table.email),
     index('leads_is_spam_idx').on(table.isSpam),
@@ -129,6 +244,8 @@ export const leadEvents = sqliteTable(
         'details_changed',
         'attachment_added',
         'attachment_removed',
+        'fields_changed',
+        'checklist_updated',
       ],
     }).notNull(),
     payload: text('payload').notNull().default('{}'),

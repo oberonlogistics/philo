@@ -56,31 +56,49 @@ function createTestApp(options: Parameters<typeof createServerTestApp>[0] = {}):
 const TOOL_NAMES = [
   'add_lead_attachment',
   'add_lead_note',
+  'create_checklist_item',
+  'create_field',
   'create_funnel',
   'create_lead',
   'create_stage',
+  'create_stage_rule',
   'create_webhook',
+  'delete_checklist_item',
+  'delete_field',
   'delete_funnel',
   'delete_lead',
   'delete_stage',
+  'delete_stage_rule',
   'delete_webhook',
+  'enable_stage_rule',
+  'fill_field_from_intake',
   'get_email_template',
   'get_lead',
   'get_lead_attachment',
+  'get_lead_timeline',
+  'list_checklist_items',
   'list_email_templates',
+  'list_fields',
   'list_funnels',
   'list_leads',
+  'list_stage_rules',
   'list_stages',
   'list_webhooks',
   'move_lead_stage',
   'preview_email_template',
+  'preview_stage_rule',
   'remove_lead_attachment',
+  'reorder_checklist_items',
+  'reorder_fields',
   'reorder_stages',
   'test_webhook',
+  'update_checklist_item',
   'update_email_template',
+  'update_field',
   'update_funnel',
   'update_lead',
   'update_stage',
+  'update_stage_rule',
   'update_webhook',
 ]
 
@@ -337,6 +355,139 @@ describe('mcp lead tools', () => {
       expect(events.map((event) => event.type)).toEqual(['created', 'stage_changed', 'note_added'])
       // One identity per credential — a lead an agent moved is distinguishable.
       expect(events[1]?.actor).toBe(`api_key:${record.id}`)
+    })
+  })
+
+  it('logs a contact, then finds and reads it by the timers — ADR-0014', async () => {
+    const testApp = createTestApp()
+    const { key } = agentKey(testApp)
+    await submit(testApp, { name: 'Dana Reed', email: 'dana@example.com' })
+    await submit(testApp, { name: 'Sam Cole', email: 'sam@example.com' })
+
+    await withMcpClient(testApp, key, async (call) => {
+      const listed = await call('list_leads', { search: 'dana' })
+      const [lead] = listed.data['leads'] as { id: number; stageEnteredAt: string; lastContactAt: string | null }[]
+      expect(lead?.lastContactAt).toBeNull()
+      expect(typeof lead?.stageEnteredAt).toBe('string')
+
+      await call('add_lead_note', { leadId: lead?.id, note: 'Just a thought.' })
+      const noted = await call('add_lead_note', { leadId: lead?.id, note: 'Called her.', contact: 'call' })
+      expect(noted.isError).toBe(false)
+      const contacted = noted.data['lead'] as { lastContactAt: string | null }
+      expect(contacted.lastContactAt).not.toBeNull()
+
+      const refused = await call('add_lead_note', { leadId: lead?.id, note: 'Later.', contact: 'call', contactedAt: '2999-01-01' })
+      expect(refused.isError).toBe(true)
+      expect(refused.data['error']).toBe('invalid_contacted_at')
+
+      // Sam was never contacted, so a "no contact in an hour" filter finds only Sam.
+      const quiet = await call('list_leads', { noContactOver: 1 })
+      expect((quiet.data['leads'] as { name: string }[]).map((l) => l.name)).toEqual(['Sam Cole'])
+      const byContact = await call('list_leads', { sort: 'lastContact' })
+      expect((byContact.data['leads'] as { name: string }[]).map((l) => l.name)).toEqual(['Dana Reed', 'Sam Cole'])
+
+      const timeline = await call('get_lead_timeline', { leadId: lead?.id, types: ['note_added'], limit: 1 })
+      expect(timeline.isError).toBe(false)
+      expect(timeline.data['total']).toBe(2)
+      const [newest] = timeline.data['events'] as { payload: Record<string, unknown> }[]
+      expect(newest?.payload).toMatchObject({ note: 'Called her.', contact: 'call' })
+    })
+  })
+
+  it('defines typed fields, fills them from intake, and filters by them — ADR-0014', async () => {
+    const testApp = createTestApp()
+    const { key } = agentKey(testApp)
+
+    await withMcpClient(testApp, key, async (call) => {
+      const funnels = await call('list_funnels')
+      const funnelId = (funnels.data['funnels'] as { id: number }[])[0]!.id
+      const created = await call('create_field', {
+        funnelId,
+        key: 'years',
+        label: 'Years of experience',
+        type: 'number',
+        intakeKeys: ['years_experience'],
+      })
+      expect(created.isError).toBe(false)
+      const years = created.data['field'] as { id: number }
+      await call('create_field', { funnelId, key: 'cdl', label: 'CDL', type: 'select', options: ['A', 'B'] })
+
+      await submit(testApp, { name: 'Dana Reed', email: 'dana@example.com', years_experience: '6' })
+      await submit(testApp, { name: 'Sam Cole', email: 'sam@example.com', years_experience: 'some' })
+
+      const listed = await call('list_leads', { fieldFilters: [{ key: 'years', gte: 5 }] })
+      const [dana] = listed.data['leads'] as { id: number; name: string; fieldValues: Record<string, unknown> }[]
+      expect(dana?.name).toBe('Dana Reed')
+      expect(dana?.fieldValues).toEqual({ years: 6 })
+      const flagged = await call('list_leads', { fieldIssues: true })
+      expect((flagged.data['leads'] as { name: string }[]).map((l) => l.name)).toEqual(['Sam Cole'])
+
+      const updated = await call('update_lead', { leadId: dana?.id, fieldValues: { cdl: 'A' } })
+      expect((updated.data['lead'] as { fieldValues: Record<string, unknown> }).fieldValues).toEqual({ years: 6, cdl: 'A' })
+      const refused = await call('update_lead', { leadId: dana?.id, fieldValues: { cdl: 'C' } })
+      expect(refused.isError).toBe(true)
+      expect(refused.data).toMatchObject({ error: 'invalid_field_value' })
+      expect(JSON.stringify(refused.data)).toContain('cdl')
+
+      const unknown = await call('list_leads', { fieldFilters: [{ key: 'pets', equals: 'cat' }] })
+      expect(unknown.data['error']).toBe('unknown_field')
+
+      const filled = await call('fill_field_from_intake', { funnelId, fieldId: years.id })
+      expect(filled.data).toEqual({ filled: 0, issues: 0 })
+    })
+  })
+
+  it('defines a screening checklist, records results, and filters by them — ADR-0014', async () => {
+    const testApp = createTestApp()
+    const { key } = agentKey(testApp)
+    await submit(testApp, { name: 'Dana Reed', email: 'dana@example.com' })
+
+    await withMcpClient(testApp, key, async (call) => {
+      const funnels = await call('list_funnels')
+      const funnelId = (funnels.data['funnels'] as { id: number }[])[0]!.id
+      const created = await call('create_checklist_item', { funnelId, key: 'licence', question: 'Valid licence?' })
+      expect(created.isError).toBe(false)
+      const items = await call('list_checklist_items', { funnelId })
+      expect((items.data['items'] as { key: string }[]).map((i) => i.key)).toEqual(['licence'])
+
+      const [dana] = (await call('list_leads', { checklist: 'pending' })).data['leads'] as { id: number }[]
+      const updated = await call('update_lead', { leadId: dana!.id, checklist: { licence: { result: 'flag', answer: 'Expired' } } })
+      expect(updated.data['lead']).toMatchObject({ checklistStatus: 'flag', checklist: { licence: { result: 'flag', answer: 'Expired' } } })
+
+      const flagged = await call('list_leads', { checks: [{ key: 'licence', result: 'flag' }] })
+      expect((flagged.data['leads'] as { name: string }[]).map((l) => l.name)).toEqual(['Dana Reed'])
+      const refused = await call('update_lead', { leadId: dana!.id, checklist: { pets: { result: 'pass' } } })
+      expect(refused.data).toMatchObject({ error: 'invalid_checklist_item' })
+      expect(JSON.stringify(refused.data)).toContain('pets')
+    })
+  })
+
+  it('creates a rule disabled, previews it, and enables it against the count — ADR-0014', async () => {
+    const testApp = createTestApp()
+    const { key } = agentKey(testApp)
+    await submit(testApp, { name: 'Dana Reed', email: 'dana@example.com' })
+
+    await withMcpClient(testApp, key, async (call) => {
+      const funnelId = ((await call('list_funnels')).data['funnels'] as { id: number }[])[0]!.id
+      const [from, to] = ((await call('list_stages', { funnelId })).data['stages'] as { id: number }[]).map((s) => s.id)
+      const created = await call('create_stage_rule', { funnelId, fromStageId: from, condition: 'no_contact', hours: 48, toStageId: to })
+      const rule = created.data['rule'] as { id: number; enabled: boolean }
+      expect(rule.enabled).toBe(false)
+      // The refusal names the blocking rules, as the REST body does.
+      const blocked = await call('delete_stage', { stageId: to })
+      expect(blocked.data).toMatchObject({ error: 'stage_in_use', rules: [rule.id] })
+
+      const preview = await call('preview_stage_rule', { funnelId, ruleId: rule.id })
+      expect(preview.data).toMatchObject({ total: 0, leads: [] })
+      const enabled = await call('enable_stage_rule', { funnelId, ruleId: rule.id, expectedCount: 0 })
+      expect(enabled.data['rule']).toMatchObject({ enabled: true })
+
+      const unconfirmed = await call('update_stage_rule', { funnelId, ruleId: rule.id, hours: 24 })
+      expect(unconfirmed.data).toMatchObject({ error: 'expected_count_required' })
+      const off = await call('update_stage_rule', { funnelId, ruleId: rule.id, enabled: false })
+      expect(off.data['rule']).toMatchObject({ enabled: false })
+      expect((await call('list_stage_rules', { funnelId })).data['rules']).toHaveLength(1)
+      expect((await call('delete_stage_rule', { funnelId, ruleId: rule.id })).data).toEqual({ rules: [] })
     })
   })
 
@@ -837,6 +988,24 @@ describe('roles — ADR-0012', () => {
   const ARGS: Record<string, Record<string, unknown>> = {
     list_leads: {},
     get_lead: { leadId: 1 },
+    get_lead_timeline: { leadId: 1 },
+    list_fields: { funnelId: 1 },
+    create_field: { funnelId: 1, key: 'years', label: 'Years', type: 'number' },
+    update_field: { funnelId: 1, fieldId: 1, label: 'Years' },
+    reorder_fields: { funnelId: 1, fieldIds: [1] },
+    delete_field: { funnelId: 1, fieldId: 1 },
+    fill_field_from_intake: { funnelId: 1, fieldId: 1 },
+    list_checklist_items: { funnelId: 1 },
+    create_checklist_item: { funnelId: 1, key: 'licence', question: 'Licence?' },
+    update_checklist_item: { funnelId: 1, itemId: 1, question: 'Licence?' },
+    reorder_checklist_items: { funnelId: 1, itemIds: [1] },
+    delete_checklist_item: { funnelId: 1, itemId: 1 },
+    list_stage_rules: { funnelId: 1 },
+    create_stage_rule: { funnelId: 1, fromStageId: 1, condition: 'time_in_stage', hours: 24, toStageId: 2 },
+    preview_stage_rule: { funnelId: 1, ruleId: 1 },
+    enable_stage_rule: { funnelId: 1, ruleId: 1, expectedCount: 0 },
+    update_stage_rule: { funnelId: 1, ruleId: 1, enabled: false },
+    delete_stage_rule: { funnelId: 1, ruleId: 1 },
     create_lead: { name: 'Pat', email: 'pat@example.com' },
     update_lead: { leadId: 1, name: 'Pat' },
     move_lead_stage: { leadId: 1, stageId: 1 },

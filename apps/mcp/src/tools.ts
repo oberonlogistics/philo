@@ -3,25 +3,41 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import {
   ApiError,
   CHANGE_TYPES,
+  CHECKLIST_RESULTS,
+  CHECKLIST_STATUSES,
+  CONTACT_KINDS,
   DEFAULT_PAGE_SIZE,
+  FIELD_TYPES,
+  LEAD_EVENT_TYPES,
+  LEAD_SORTS,
+  RULE_CONDITIONS,
   MAX_ATTACHMENT_BYTES,
   MAX_AUTH_HEADER_NAME_LENGTH,
   MAX_AUTH_HEADER_VALUE_LENGTH,
+  MAX_CHECKLIST_TEXT_LENGTH,
   MAX_ATTACHMENT_FILENAME_LENGTH,
   MAX_CONTACT_FIELD_LENGTH,
   MAX_DETAIL_KEY_LENGTH,
   MAX_EMAIL_LENGTH,
+  MAX_FIELD_TEXT_LENGTH,
   MAX_FUNNEL_NAME_LENGTH,
+  MAX_INTAKE_KEY_LENGTH,
+  MAX_INTAKE_KEYS,
+  MAX_OPTION_LENGTH,
+  MAX_SELECT_OPTIONS,
   MAX_NOTE_LENGTH,
   MAX_NOTIFY_RECIPIENTS,
   MAX_PAGE_SIZE,
+  MAX_RULE_HOURS,
   MAX_SEARCH_LENGTH,
   MAX_SETTINGS_NAME_LENGTH,
   MAX_STAGE_NAME_LENGTH,
   MAX_TEMPLATE_BODY_LENGTH,
   MAX_TEMPLATE_SUBJECT_LENGTH,
+  MAX_TIMER_HOURS,
   MAX_WEBHOOK_URL_LENGTH,
   TEMPLATE_TRIGGERS,
+  type FieldFilter,
   type PhiloClient,
   type Role,
 } from '@philo/sdk'
@@ -40,8 +56,17 @@ tools take an optional funnelId; left out, they act on the default funnel.
 
 Two things worth knowing before you write anything:
 
-- What a lead submitted is in \`fields\` and never changes. What you learn
-  afterwards goes in \`details\` (update_lead) or as a file (add_lead_attachment).
+- What a lead submitted is in \`fields\` and never changes. A funnel may define
+  typed fields (list_fields); their values are in \`fieldValues\`, filled from
+  intake where a form asks for them and set with update_lead. \`fieldIssues\`
+  lists fields whose intake answer did not fit. A funnel may also define a
+  screening checklist (list_checklist_items): record each item's result (pass,
+  flag, unknown) in the lead's \`checklist\` with update_lead; \`checklistStatus\`
+  is the overall result. It is a working aid for sorting candidates, not a
+  compliance record. A funnel may also move leads by itself after a time in a
+  stage (list_stage_rules); those moves show actor rule:<id>. Anything else you
+  learn goes in
+  \`details\` (update_lead) or as a file (add_lead_attachment).
   Both may hold sensitive personal data when the business needs it; the
   timeline records which detail keys changed, never their values.
 - Email templates are live. Editing one changes what the business sends out
@@ -62,10 +87,10 @@ function json(value: unknown): CallToolResult {
  * A refusal. `isError` rather than a thrown exception, so the model sees the
  * code and can correct the call instead of the whole request failing.
  */
-function failure(error: string, detail?: string | undefined): CallToolResult {
+function failure(error: string, detail?: string | undefined, extra: Readonly<Record<string, unknown>> = {}): CallToolResult {
   return {
     content: [
-      { type: 'text', text: JSON.stringify({ error, ...(detail === undefined ? {} : { detail }) }) },
+      { type: 'text', text: JSON.stringify({ ...extra, error, ...(detail === undefined ? {} : { detail }) }) },
     ],
     isError: true,
   }
@@ -84,7 +109,7 @@ async function call(key: string | null, request: () => Promise<unknown>): Promis
     const value = await request()
     return json(key === null ? value : { [key]: value })
   } catch (error) {
-    if (error instanceof ApiError) return failure(error.code === '' ? `http_${error.status}` : error.code, error.detail)
+    if (error instanceof ApiError) return failure(error.code === '' ? `http_${error.status}` : error.code, error.detail, error.extra)
     throw error
   }
 }
@@ -124,6 +149,59 @@ const SCOPE = FUNNEL_ID.optional().describe('Which funnel, from list_funnels. De
 
 const STAGE_NAME = z.string().min(1).max(MAX_STAGE_NAME_LENGTH).describe('The stage name, as the board shows it.')
 
+/** A typed field's value: text, number, `YYYY-MM-DD` date, boolean, option value, or option values. */
+const FIELD_VALUE = z.union([z.string(), z.number(), z.boolean(), z.array(z.string())])
+
+const FIELD_VALUES = z
+  .record(z.string().min(1), FIELD_VALUE)
+  .describe('Typed values by field key, e.g. {"years": 6, "cdl_class": "a", "endorsements": ["hazmat"]}.')
+
+const FIELD_FILTER = z
+  .object({
+    key: z.string().min(1).describe('The field key, from list_fields.'),
+    equals: z
+      .union([z.string(), z.number(), z.boolean()])
+      .optional()
+      .describe('Equals this. For a multi-select: has this option among its values.'),
+    gte: z.union([z.string(), z.number()]).optional().describe('At least this. Number and date fields only.'),
+    lte: z.union([z.string(), z.number()]).optional().describe('At most this. Number and date fields only.'),
+    in: z.array(z.string()).min(1).optional().describe('Any of these option values. Select fields only.'),
+    empty: z.boolean().optional().describe('true: has no value; false: has one.'),
+  })
+  .describe('One condition. Give exactly one of equals, gte, lte, in or empty.')
+
+/** One MCP condition as the SDK's filter. The first operator given wins; the API checks the rest. */
+function toFieldFilter(filter: z.infer<typeof FIELD_FILTER>): FieldFilter {
+  if (filter.equals !== undefined) return { key: filter.key, equals: filter.equals }
+  if (filter.gte !== undefined) return { key: filter.key, gte: filter.gte }
+  if (filter.lte !== undefined) return { key: filter.key, lte: filter.lte }
+  if (filter.in !== undefined) return { key: filter.key, in: filter.in }
+  return { key: filter.key, empty: filter.empty ?? true }
+}
+
+const FIELD_ID = z.number().int().positive().describe('The field id, from list_fields.')
+
+const CHECKLIST_ITEM_ID = z.number().int().positive().describe('The item id, from list_checklist_items.')
+const RULE_ID = z.number().int().positive().describe('The rule id, from list_stage_rules.')
+
+const FIELD_OPTIONS = z
+  .array(
+    z.union([
+      z.string().min(1).max(MAX_OPTION_LENGTH),
+      z.object({ value: z.string().min(1).max(MAX_OPTION_LENGTH), label: z.string().min(1).max(MAX_OPTION_LENGTH) }),
+    ]),
+  )
+  .max(MAX_SELECT_OPTIONS)
+  .describe('Choices for a select or multi-select: {value, label}, or a plain string used as both. Other types take none.')
+
+const INTAKE_KEYS = z
+  .array(z.string().min(1).max(MAX_INTAKE_KEY_LENGTH))
+  .max(MAX_INTAKE_KEYS)
+  .describe(
+    'Intake form keys whose answer fills this field on each new lead, first answered wins — e.g. ' +
+      '["years_experience"]. The answer stays in `fields` too.',
+  )
+
 /**
  * Every tool, bound to one API client carrying the caller's own token — so the
  * API decides what the caller may do and the timeline records the caller, not
@@ -148,7 +226,9 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
       description:
         'Leads newest first, with a total for paging. Filters combine. `search` is a ' +
         'full-text search over name, email, phone and the values in `fields` and `details`; it matches ' +
-        'whole words and word prefixes, and is not a query language — type the words, not operators.',
+        'whole words and word prefixes, and is not a query language — type the words, not operators. ' +
+        'Each lead carries `stageEnteredAt` (time in stage is now minus it) and `lastContactAt` (null ' +
+        'until someone logs a contact note).',
       inputSchema: {
         funnelId: FUNNEL_ID.optional().describe('Only leads in this funnel. Defaults to every funnel.'),
         stageId: z.number().int().positive().optional().describe('Only leads in this stage.'),
@@ -160,6 +240,54 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
         search: z.string().max(MAX_SEARCH_LENGTH).optional().describe('Words to search for.'),
         createdAfter: z.string().optional().describe('ISO date or timestamp, inclusive lower bound.'),
         createdBefore: z.string().optional().describe('ISO date or timestamp, inclusive upper bound.'),
+        inStageOver: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_TIMER_HOURS)
+          .optional()
+          .describe('Only leads that have sat in their current stage at least this many hours.'),
+        noContactOver: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_TIMER_HOURS)
+          .optional()
+          .describe('Only leads with no contact logged in at least this many hours. A lead never contacted counts.'),
+        sort: z
+          .enum(LEAD_SORTS)
+          .optional()
+          .describe('created (default), stageEntered or lastContact. Leads never contacted sort last either way.'),
+        order: z.enum(['asc', 'desc']).optional().describe('desc (default) or asc.'),
+        fieldFilters: z
+          .array(FIELD_FILTER)
+          .optional()
+          .describe(
+            'Conditions on typed fields (list_fields), all of which must hold. They act within one funnel: ' +
+              'funnelId, or the default funnel. A key the funnel does not define is refused with unknown_field.',
+          ),
+        fieldIssues: z
+          .boolean()
+          .optional()
+          .describe('true: only leads with an intake answer that did not fit a field; false: only those without.'),
+        sortField: z
+          .string()
+          .optional()
+          .describe('Sort by this typed field\'s value instead of `sort`; empties last. Within one funnel, as fieldFilters.'),
+        checklist: z
+          .enum(CHECKLIST_STATUSES)
+          .optional()
+          .describe(
+            'The overall checklist result: flag (any item flagged), pass (every item passed), pending, ' +
+              'or none (the funnel has no checklist).',
+          ),
+        checks: z
+          .array(z.object({ key: z.string().min(1).describe('The item key, from list_checklist_items.'), result: z.enum(CHECKLIST_RESULTS) }))
+          .optional()
+          .describe(
+            'One item\'s result each, all of which must hold; unknown also matches an item not yet answered. ' +
+              'Within one funnel, as fieldFilters; an item the checklist lacks is refused with unknown_checklist_item.',
+          ),
         limit: z
           .number()
           .int()
@@ -186,6 +314,15 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
           search: args.search,
           createdAfter,
           createdBefore,
+          inStageOver: args.inStageOver,
+          noContactOver: args.noContactOver,
+          sort: args.sort,
+          order: args.order,
+          fields: args.fieldFilters?.map(toFieldFilter),
+          fieldIssues: args.fieldIssues,
+          sortField: args.sortField,
+          checklist: args.checklist,
+          checks: args.checks,
           limit: args.limit ?? DEFAULT_PAGE_SIZE,
           offset: args.offset ?? 0,
         }),
@@ -204,6 +341,31 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
       annotations: { readOnlyHint: true },
     },
     (args) => call('lead', () => philo.leads.get(args.leadId)),
+  )
+
+  server.registerTool(
+    'get_lead_timeline',
+    {
+      title: 'Read a lead\'s timeline',
+      description:
+        'A lead\'s timeline alone, newest first and paged, with a total — for a lead whose full ' +
+        'record from get_lead is long, or to read just its notes or stage changes. A note with a ' +
+        '`contact` in its payload records reaching the lead, and `contactedAt` says when.',
+      inputSchema: {
+        leadId: LEAD_ID,
+        types: z.array(z.enum(LEAD_EVENT_TYPES)).optional().describe('Only these types. Left out: every type.'),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_PAGE_SIZE)
+          .optional()
+          .describe(`Page size, up to ${MAX_PAGE_SIZE}. Defaults to ${DEFAULT_PAGE_SIZE}.`),
+        offset: z.number().int().min(0).optional().describe('How many events to skip.'),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    ({ leadId, ...query }) => call(null, () => philo.leads.events(leadId, query)),
   )
 
   server.registerTool(
@@ -238,8 +400,12 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
           .optional()
           .describe(
             'Answers as a form would have submitted them, as free-form key/value pairs — the same ' +
-              'place intake stores what a form asked. Fixed once filed; later additions go in `details`.',
+              'place intake stores what a form asked. Fixed once filed; later additions go in `details`. ' +
+              'Answers the funnel maps onto typed fields are copied there, as intake does.',
           ),
+        fieldValues: FIELD_VALUES.optional().describe(
+          'Typed values to start with (list_fields for the keys and types). They win over what `fields` maps to.',
+        ),
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
@@ -251,9 +417,14 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
     {
       title: 'Update a lead',
       description:
-        'Corrects contact details and adds to `details`. A field you leave out is unchanged; null ' +
+        'Corrects contact details and adds to `details` and `fieldValues`. A field you leave out is unchanged; null ' +
         'clears it. The lead must still have an email or a phone afterwards. `details` merges by ' +
-        'key: name only the keys you are setting, or null to remove one. The submitted answers in ' +
+        'key: name only the keys you are setting, or null to remove one. `fieldValues` merges the same ' +
+        'way, and each value must fit its typed field (list_fields): a number for a number, ' +
+        'YYYY-MM-DD for a date, an option value for a select — or the call fails with ' +
+        'invalid_field_value naming the key. `checklist` records screening results by item key ' +
+        '(list_checklist_items): {"result": "pass" | "flag" | "unknown", "answer": "what you found"}, ' +
+        'or null to remove one; an answer left out keeps the one stored. The submitted answers in ' +
         '`fields` are not editable — they are the record of what the lead actually sent.',
       inputSchema: {
         leadId: LEAD_ID,
@@ -264,6 +435,22 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
           .record(z.string().min(1).max(MAX_DETAIL_KEY_LENGTH), z.unknown())
           .optional()
           .describe('Keys to set (any JSON value) or remove (null), e.g. {"start_date": "2026-11-02"}.'),
+        fieldValues: z
+          .record(z.string().min(1), FIELD_VALUE.nullable())
+          .optional()
+          .describe('Typed values to set, or null to clear, by field key.'),
+        checklist: z
+          .record(
+            z.string().min(1),
+            z
+              .object({
+                result: z.enum(CHECKLIST_RESULTS),
+                answer: z.string().max(MAX_CHECKLIST_TEXT_LENGTH).nullable().optional(),
+              })
+              .nullable(),
+          )
+          .optional()
+          .describe('Checklist results to record, or null to remove, by item key.'),
       },
       // Destructive by the spec's meaning, which is "not additive": the old
       // name, email, phone and detail values are overwritten in place and no
@@ -294,14 +481,25 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
       title: 'Add a note to a lead',
       description:
         'Appends a note to the lead\'s timeline. The timeline is append-only: a note cannot be ' +
-        'edited or removed afterwards.',
+        'edited or removed afterwards. When the note records reaching the lead — a call, email, ' +
+        'text or meeting — set `contact`, which moves the lead\'s `lastContactAt`. For a contact ' +
+        'that happened earlier, set `contactedAt` too; it cannot be in the future or before the ' +
+        'lead was created. A plain note is not a contact.',
       inputSchema: {
         leadId: LEAD_ID,
         note: z.string().min(1).max(MAX_NOTE_LENGTH).describe('The note, as plain text.'),
+        contact: z.enum(CONTACT_KINDS).optional().describe('How the lead was reached, if this note records a contact.'),
+        contactedAt: z
+          .string()
+          .optional()
+          .describe(
+            'When the contact happened, if not now: ISO 8601 with a zone, or YYYY-MM-DD for some time ' +
+              'that day (today works). Needs `contact`.',
+          ),
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
-    (args) => call('lead', () => philo.leads.addNote(args.leadId, args.note)),
+    ({ leadId, ...note }) => call('lead', () => philo.leads.addNote(leadId, note)),
   )
 
   server.registerTool(
@@ -476,6 +674,280 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
   )
 
   server.registerTool(
+    'list_fields',
+    {
+      title: 'List a funnel\'s typed fields',
+      description:
+        'The typed fields a funnel defines, in order: key, label, type (text, number, date, boolean, ' +
+        'select, multi_select), options for the selects, and the intake form keys that fill each one. ' +
+        'Leads in the funnel carry their values in `fieldValues` by key. A funnel starts with none.',
+      inputSchema: { funnelId: FUNNEL_ID },
+      annotations: { readOnlyHint: true },
+    },
+    (args) => call('fields', () => philo.funnels.fields.list(args.funnelId)),
+  )
+
+  server.registerTool(
+    'create_field',
+    {
+      title: 'Create a typed field',
+      description:
+        'Adds a typed field to the end of a funnel. Its key and type are fixed once created, so choose ' +
+        'them with care: the key is a slug (lowercase letters, digits, underscores, starting with a letter) ' +
+        'unique in the funnel. Existing leads are not filled; fill_field_from_intake does that on request.',
+      inputSchema: {
+        funnelId: FUNNEL_ID,
+        key: z.string().min(1).max(64).describe('e.g. "years_experience". Fixed once created.'),
+        label: z.string().min(1).max(MAX_FIELD_TEXT_LENGTH).describe('What a person sees.'),
+        type: z.enum(FIELD_TYPES).describe('Fixed once created.'),
+        options: FIELD_OPTIONS.optional(),
+        intakeKeys: INTAKE_KEYS.optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    ({ funnelId, ...field }) => call('field', () => philo.funnels.fields.create(funnelId, field)),
+  )
+
+  server.registerTool(
+    'update_field',
+    {
+      title: 'Update a typed field',
+      description:
+        'Changes a field\'s label, options or intake keys; a part you leave out is unchanged. Key and ' +
+        'type cannot change. Removing an option keeps the values that used it on leads, where they ' +
+        'show as not matching an option.',
+      inputSchema: {
+        funnelId: FUNNEL_ID,
+        fieldId: FIELD_ID,
+        label: z.string().min(1).max(MAX_FIELD_TEXT_LENGTH).optional(),
+        options: FIELD_OPTIONS.optional().describe('The complete new list of choices.'),
+        intakeKeys: INTAKE_KEYS.optional().describe('The complete new list of intake keys.'),
+      },
+      annotations: { readOnlyHint: false, idempotentHint: true },
+    },
+    ({ funnelId, fieldId, ...patch }) => call('field', () => philo.funnels.fields.update(funnelId, fieldId, patch)),
+  )
+
+  server.registerTool(
+    'reorder_fields',
+    {
+      title: 'Reorder a funnel\'s fields',
+      description:
+        'Sets the order of all of a funnel\'s fields. Pass every field id, each once, in the new order; ' +
+        'a partial list is refused with invalid_order and nothing moves.',
+      inputSchema: { funnelId: FUNNEL_ID, fieldIds: z.array(FIELD_ID).min(1) },
+      annotations: { readOnlyHint: false, idempotentHint: true },
+    },
+    (args) => call('fields', () => philo.funnels.fields.reorder(args.funnelId, args.fieldIds)),
+  )
+
+  server.registerTool(
+    'delete_field',
+    {
+      title: 'Delete a typed field',
+      description:
+        'Deletes the definition and answers with the fields that remain. Values already on leads are ' +
+        'kept and show as extras that can be cleared; nothing a person entered is deleted.',
+      inputSchema: { funnelId: FUNNEL_ID, fieldId: FIELD_ID },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    },
+    (args) => call('fields', () => philo.funnels.fields.delete(args.funnelId, args.fieldId)),
+  )
+
+  server.registerTool(
+    'fill_field_from_intake',
+    {
+      title: 'Fill a field from intake answers',
+      description:
+        'For every lead in the funnel with no value for this field, reads its intake answers under the ' +
+        'field\'s intake keys and fills the field, converting to its type. Leads that already have a ' +
+        'value are left alone; an answer that does not fit is flagged in `fieldIssues`. Answers with ' +
+        'how many leads were filled and how many flagged.',
+      inputSchema: { funnelId: FUNNEL_ID, fieldId: FIELD_ID },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+    (args) => call(null, () => philo.funnels.fields.fillFromIntake(args.funnelId, args.fieldId)),
+  )
+
+  server.registerTool(
+    'list_checklist_items',
+    {
+      title: 'List a funnel\'s screening checklist',
+      description:
+        'The screening checklist items a funnel defines, in order: key and question. Leads in the ' +
+        'funnel carry their results in `checklist` by key, and `checklistStatus` rolls them up. A ' +
+        'funnel starts with none.',
+      inputSchema: { funnelId: FUNNEL_ID },
+      annotations: { readOnlyHint: true },
+    },
+    (args) => call('items', () => philo.funnels.checklist.list(args.funnelId)),
+  )
+
+  server.registerTool(
+    'create_checklist_item',
+    {
+      title: 'Add a screening checklist item',
+      description:
+        'Adds a question to the end of a funnel\'s checklist. Its key is fixed once created: a slug ' +
+        '(lowercase letters, digits, underscores, starting with a letter) unique in the funnel. Leads ' +
+        'that had passed every item turn pending until this one is answered. Results kept from a deleted ' +
+        'item with the same key count again. The checklist is the ' +
+        'business\'s own screening aid; do not use it to build a regulated or compliance form.',
+      inputSchema: {
+        funnelId: FUNNEL_ID,
+        key: z.string().min(1).max(64).describe('e.g. "weekends". Fixed once created.'),
+        question: z.string().min(1).max(MAX_CHECKLIST_TEXT_LENGTH).describe('What a person checks.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    ({ funnelId, ...item }) => call('item', () => philo.funnels.checklist.create(funnelId, item)),
+  )
+
+  server.registerTool(
+    'update_checklist_item',
+    {
+      title: 'Reword a screening checklist item',
+      description: 'Changes an item\'s question. Its key cannot change. Results already recorded stay.',
+      inputSchema: {
+        funnelId: FUNNEL_ID,
+        itemId: CHECKLIST_ITEM_ID,
+        question: z.string().min(1).max(MAX_CHECKLIST_TEXT_LENGTH),
+      },
+      annotations: { readOnlyHint: false, idempotentHint: true },
+    },
+    ({ funnelId, itemId, question }) => call('item', () => philo.funnels.checklist.update(funnelId, itemId, { question })),
+  )
+
+  server.registerTool(
+    'reorder_checklist_items',
+    {
+      title: 'Reorder a funnel\'s checklist',
+      description:
+        'Sets the order of all of a funnel\'s checklist items. Pass every item id, each once, in the new ' +
+        'order; a partial list is refused with invalid_order and nothing moves.',
+      inputSchema: { funnelId: FUNNEL_ID, itemIds: z.array(CHECKLIST_ITEM_ID).min(1) },
+      annotations: { readOnlyHint: false, idempotentHint: true },
+    },
+    (args) => call('items', () => philo.funnels.checklist.reorder(args.funnelId, args.itemIds)),
+  )
+
+  server.registerTool(
+    'delete_checklist_item',
+    {
+      title: 'Delete a screening checklist item',
+      description:
+        'Deletes the item and answers with the items that remain. Results already recorded on leads ' +
+        'are kept and shown apart; they no longer count toward checklistStatus.',
+      inputSchema: { funnelId: FUNNEL_ID, itemId: CHECKLIST_ITEM_ID },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    },
+    (args) => call('items', () => philo.funnels.checklist.delete(args.funnelId, args.itemId)),
+  )
+
+  server.registerTool(
+    'list_stage_rules',
+    {
+      title: 'List a funnel\'s stage-timer rules',
+      description:
+        'The automatic moves a funnel defines: after `hours` in fromStageId (time_in_stage), or `hours` ' +
+        'without contact counted from the later of the last contact and the stage entry (no_contact), ' +
+        'a lead moves to toStageId. A move made by a rule shows on the timeline with actor rule:<id>.',
+      inputSchema: { funnelId: FUNNEL_ID },
+      annotations: { readOnlyHint: true },
+    },
+    (args) => call('rules', () => philo.funnels.rules.list(args.funnelId)),
+  )
+
+  const RULE_SHAPE = {
+    fromStageId: STAGE_ID.describe('The stage the rule watches.'),
+    condition: z.enum(RULE_CONDITIONS).describe('time_in_stage, or no_contact (no contact logged for `hours`).'),
+    hours: z.number().int().min(1).max(MAX_RULE_HOURS),
+    toStageId: STAGE_ID.describe('Where the lead moves. Another stage of the same funnel.'),
+  }
+
+  server.registerTool(
+    'create_stage_rule',
+    {
+      title: 'Add a stage-timer rule',
+      description:
+        'Adds a rule, always disabled. It applies to leads already in its stage, so before enabling it ' +
+        'call preview_stage_rule and show the person who would move.',
+      inputSchema: { funnelId: FUNNEL_ID, ...RULE_SHAPE },
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    ({ funnelId, ...rule }) => call('rule', () => philo.funnels.rules.create(funnelId, rule)),
+  )
+
+  server.registerTool(
+    'preview_stage_rule',
+    {
+      title: 'Preview a stage-timer rule',
+      description:
+        'Who the rule would move right now: `total`, and the leads longest in the stage first. Changes ' +
+        'nothing. Pass any of fromStageId, condition, hours or toStageId to preview an edit before ' +
+        'saving it.',
+      inputSchema: { funnelId: FUNNEL_ID, ruleId: RULE_ID, ...partialShape() },
+      annotations: { readOnlyHint: true },
+    },
+    ({ funnelId, ruleId, ...draft }) => call(null, () => philo.funnels.rules.preview(funnelId, ruleId, draft)),
+  )
+
+  server.registerTool(
+    'enable_stage_rule',
+    {
+      title: 'Turn on a stage-timer rule',
+      description:
+        'Turns the rule on; it starts moving leads within a minute, including leads already past its ' +
+        'condition. Show the person the preview_stage_rule result first and pass its `total` as ' +
+        'expectedCount, once they agree. Refused with preview_changed (and the new count) if more leads ' +
+        'would move now than that: preview again.',
+      inputSchema: { funnelId: FUNNEL_ID, ruleId: RULE_ID, expectedCount: z.number().int().min(0) },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    },
+    (args) => call('rule', () => philo.funnels.rules.enable(args.funnelId, args.ruleId, args.expectedCount)),
+  )
+
+  server.registerTool(
+    'update_stage_rule',
+    {
+      title: 'Change or turn off a stage-timer rule',
+      description:
+        'Changes stages, condition or hours, or turns the rule off with enabled: false. To turn it on, ' +
+        'use enable_stage_rule. Changing what an enabled rule tests needs expectedCount, the total ' +
+        'preview_stage_rule showed for the edit.',
+      inputSchema: {
+        funnelId: FUNNEL_ID,
+        ruleId: RULE_ID,
+        ...partialShape(),
+        enabled: z.literal(false).optional(),
+        expectedCount: z.number().int().min(0).optional(),
+      },
+      annotations: { readOnlyHint: false, idempotentHint: true },
+    },
+    ({ funnelId, ruleId, ...patch }) => call('rule', () => philo.funnels.rules.update(funnelId, ruleId, patch)),
+  )
+
+  server.registerTool(
+    'delete_stage_rule',
+    {
+      title: 'Delete a stage-timer rule',
+      description: 'Deletes the rule and answers with the rules that remain. Moves it already made stay.',
+      inputSchema: { funnelId: FUNNEL_ID, ruleId: RULE_ID },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    },
+    (args) => call('rules', () => philo.funnels.rules.delete(args.funnelId, args.ruleId)),
+  )
+
+  function partialShape() {
+    return {
+      fromStageId: RULE_SHAPE.fromStageId.optional(),
+      condition: RULE_SHAPE.condition.optional(),
+      hours: RULE_SHAPE.hours.optional(),
+      toStageId: RULE_SHAPE.toStageId.optional(),
+    }
+  }
+
+  server.registerTool(
     'list_email_templates',
     {
       title: 'List email templates',
@@ -568,6 +1040,20 @@ export const ADMIN_TOOLS: ReadonlySet<string> = new Set([
   'update_stage',
   'reorder_stages',
   'delete_stage',
+  'create_field',
+  'update_field',
+  'reorder_fields',
+  'delete_field',
+  'fill_field_from_intake',
+  'create_checklist_item',
+  'update_checklist_item',
+  'reorder_checklist_items',
+  'delete_checklist_item',
+  'create_stage_rule',
+  'preview_stage_rule',
+  'enable_stage_rule',
+  'update_stage_rule',
+  'delete_stage_rule',
   'list_email_templates',
   'get_email_template',
   'update_email_template',

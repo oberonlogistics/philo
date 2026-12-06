@@ -52,6 +52,12 @@ function lead(id: number, stageName = STAGE_MARKER) {
     isSpam: false,
     fields: {},
     details: {},
+    fieldValues: {},
+    fieldIssues: [],
+    checklist: {},
+    checklistStatus: 'none' as const,
+    stageEnteredAt: '2026-11-26T10:00:00.000Z',
+    lastContactAt: null,
     createdAt: '2026-11-26T10:00:00.000Z',
     updatedAt: '2026-11-26T10:00:00.000Z',
   }

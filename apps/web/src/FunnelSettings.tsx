@@ -9,6 +9,9 @@ import {
   type FunnelRecord,
 } from './api.ts'
 import { EmailTemplates } from './EmailTemplates.tsx'
+import { FunnelChecklist } from './FunnelChecklist.tsx'
+import { FunnelFields } from './FunnelFields.tsx'
+import { FunnelRules } from './FunnelRules.tsx'
 import { funnelsChanged, selectFunnel, useFunnels, useSelectedFunnel } from './FunnelPicker.tsx'
 import { IntakeDetails } from './IntakeDetails.tsx'
 import { Link, navigate } from './router.tsx'
@@ -23,6 +26,9 @@ import { useSessionGuard } from './useResource.ts'
 export const FUNNEL_SECTIONS = {
   general: 'General',
   form: 'Website form',
+  fields: 'Fields',
+  checklist: 'Checklist',
+  rules: 'Rules',
   emails: 'Email templates',
 } as const
 
@@ -93,6 +99,13 @@ export function FunnelSettings({ section = 'general', onSessionExpired }: Funnel
               ))}
             </SettingsSection>
           )}
+          {section === 'fields' && (
+            <FunnelFields key={funnel.id} funnelId={funnel.id} onSessionExpired={onSessionExpired} />
+          )}
+          {section === 'checklist' && (
+            <FunnelChecklist key={funnel.id} funnelId={funnel.id} onSessionExpired={onSessionExpired} />
+          )}
+          {section === 'rules' && <FunnelRules key={funnel.id} funnelId={funnel.id} onSessionExpired={onSessionExpired} />}
           {section === 'emails' && (
             <EmailTemplates key={funnel.id} funnelId={funnel.id} onSessionExpired={onSessionExpired} />
           )}

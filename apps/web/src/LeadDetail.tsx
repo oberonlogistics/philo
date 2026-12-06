@@ -4,17 +4,23 @@ import {
   apiErrorMessage,
   deleteLead,
   downloadAttachment,
+  fetchChecklist,
+  fetchFields,
   fetchLead,
   fetchPeople,
   fetchStages,
   moveLeadStage,
   promoteLead,
   removeAttachment,
+  updateLeadChecklist,
   updateLeadDetails,
+  updateLeadFieldValues,
   uploadAttachment,
+  CONTACT_KINDS,
   MAX_ATTACHMENT_BYTES,
   MAX_DETAIL_KEY_LENGTH,
   MAX_NOTE_LENGTH,
+  type ContactKind,
   type LeadAttachmentRecord,
   type LeadDetail as LeadDetailRecord,
 } from './api.ts'
@@ -24,11 +30,14 @@ import {
   describeEvent,
   formatBytes,
   formatDateTime,
+  formatElapsed,
   formatFieldValue,
   humanizeKey,
   leadTitle,
 } from './format.ts'
 import { useFunnels } from './FunnelPicker.tsx'
+import { LeadChecklistPanel } from './LeadChecklist.tsx'
+import { LeadFieldsPanel } from './LeadFields.tsx'
 import { Link, navigate } from './router.tsx'
 import { useLiveChanges } from './live.ts'
 import { useResource, useSessionGuard } from './useResource.ts'
@@ -53,8 +62,26 @@ function usePeopleNames(): ReadonlyMap<number, string> | undefined {
   )
 }
 
+const CONTACT_KIND_LABELS: Record<ContactKind, string> = {
+  call: 'Call',
+  email: 'Email',
+  text: 'Text',
+  meeting: 'Meeting',
+}
+
+/** `<input type="datetime-local">` speaks the reader's own zone with no offset; the API wants one. */
+function localInputToIso(value: string): string | undefined {
+  if (value === '') return undefined
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString()
+}
+
 export function LeadDetail({ leadId, currentUserId, onSessionExpired }: LeadDetailProps) {
   const [note, setNote] = useState('')
+  /** Empty: a plain note. Set: the note records reaching the lead — ADR-0014. */
+  const [contactKind, setContactKind] = useState<ContactKind | ''>('')
+  /** Empty: it happened now. */
+  const [contactedAt, setContactedAt] = useState('')
   const [actionError, setActionError] = useState<unknown>(undefined)
   const [busy, setBusy] = useState(false)
 
@@ -69,6 +96,16 @@ export function LeadDetail({ leadId, currentUserId, onSessionExpired }: LeadDeta
     [funnelId],
   )
   const stages = useResource(loadStages)
+  const loadFields = useCallback(
+    (signal: AbortSignal) => (funnelId === undefined ? Promise.resolve(undefined) : fetchFields(funnelId, signal)),
+    [funnelId],
+  )
+  const fieldDefinitions = useResource(loadFields)
+  const loadChecklist = useCallback(
+    (signal: AbortSignal) => (funnelId === undefined ? Promise.resolve(undefined) : fetchChecklist(funnelId, signal)),
+    [funnelId],
+  )
+  const checklistItems = useResource(loadChecklist)
   const funnels = useFunnels()
   const people = usePeopleNames()
   const [deletedElsewhere, setDeletedElsewhere] = useState(false)
@@ -82,12 +119,17 @@ export function LeadDetail({ leadId, currentUserId, onSessionExpired }: LeadDeta
     if (events.some((event) => event.type === 'funnel.changed' || event.type === 'lead.stage_changed')) {
       stages.refresh()
       funnels.refresh()
+      fieldDefinitions.refresh()
+      checklistItems.refresh()
     }
+    // The overall checklist result is derived from the funnel's items on the
+    // server, so a change to the items changes the lead as read.
+    if (touched.length === 0 && events.some((event) => event.type === 'funnel.changed')) lead.refresh()
   })
 
   // A 401 anywhere wins over an earlier non-401, so a blip on the funnel
   // request cannot leave the reader stranded on an authenticated screen.
-  const error = firstFailure(lead.error, stages.error, funnels.error, actionError)
+  const error = firstFailure(lead.error, stages.error, funnels.error, fieldDefinitions.error, checklistItems.error, actionError)
   useSessionGuard(error, onSessionExpired)
 
   /** Every mutation answers with the whole lead, so the screen updates from the response. */
@@ -118,8 +160,16 @@ export function LeadDetail({ leadId, currentUserId, onSessionExpired }: LeadDeta
     event.preventDefault()
     const trimmed = note.trim()
     if (busy || trimmed === '') return
+    const input =
+      contactKind === ''
+        ? trimmed
+        : { note: trimmed, contact: contactKind, contactedAt: localInputToIso(contactedAt) }
     // Cleared only on success, so a failed send does not lose what was typed.
-    if (await run(() => addLeadNote(leadId, trimmed))) setNote('')
+    if (await run(() => addLeadNote(leadId, input))) {
+      setNote('')
+      setContactKind('')
+      setContactedAt('')
+    }
   }
 
   const record = lead.data
@@ -241,6 +291,18 @@ export function LeadDetail({ leadId, currentUserId, onSessionExpired }: LeadDeta
             <dd>{record.source ?? '—'}</dd>
             <dt>Received</dt>
             <dd className="numeric">{formatDateTime(record.createdAt)}</dd>
+            {!record.isSpam && (
+              <>
+                <dt>In stage</dt>
+                <dd className="numeric" title={formatDateTime(record.stageEnteredAt)}>
+                  {formatElapsed(record.stageEnteredAt)}
+                </dd>
+                <dt>Last contact</dt>
+                <dd className="numeric" title={record.lastContactAt === null ? undefined : formatDateTime(record.lastContactAt)}>
+                  {record.lastContactAt === null ? 'None logged' : `${formatElapsed(record.lastContactAt)} ago`}
+                </dd>
+              </>
+            )}
             <dt>Updated</dt>
             <dd className="numeric">{formatDateTime(record.updatedAt)}</dd>
           </dl>
@@ -264,6 +326,24 @@ export function LeadDetail({ leadId, currentUserId, onSessionExpired }: LeadDeta
           )}
         </div>
       </div>
+
+      <LeadFieldsPanel
+        fields={fieldDefinitions.data}
+        values={record.fieldValues}
+        issues={record.fieldIssues}
+        busy={busy}
+        onSave={(fieldValues) => run(() => updateLeadFieldValues(leadId, fieldValues))}
+      />
+
+      <LeadChecklistPanel
+        items={checklistItems.data}
+        checklist={record.checklist}
+        status={record.checklistStatus}
+        busy={busy}
+        currentUserId={currentUserId}
+        people={people}
+        onSave={(checklist) => run(() => updateLeadChecklist(leadId, checklist))}
+      />
 
       <div className="panels">
         <DetailsPanel
@@ -301,6 +381,33 @@ export function LeadDetail({ leadId, currentUserId, onSessionExpired }: LeadDeta
               onChange={(event) => setNote(event.target.value)}
             />
           </label>
+          <div className="note-contact">
+            <label className="field">
+              <span className="field-label">Contact</span>
+              <select
+                value={contactKind}
+                onChange={(event) => setContactKind(event.target.value as ContactKind | '')}
+              >
+                <option value="">Not a contact</option>
+                {CONTACT_KINDS.map((kind) => (
+                  <option key={kind} value={kind}>
+                    {CONTACT_KIND_LABELS[kind]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {contactKind !== '' && (
+              <label className="field">
+                <span className="field-label">When (blank for now)</span>
+                <input
+                  type="datetime-local"
+                  value={contactedAt}
+                  max={new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 16)}
+                  onChange={(event) => setContactedAt(event.target.value)}
+                />
+              </label>
+            )}
+          </div>
           <button type="submit" disabled={busy || note.trim() === ''}>
             {busy ? 'Saving…' : 'Add note'}
           </button>

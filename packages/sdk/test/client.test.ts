@@ -99,11 +99,136 @@ describe('PhiloClient', () => {
     expect(calls[1]?.url).toBe('/api/v1/leads')
   })
 
+  it('sends the timer filters and sort — ADR-0014', async () => {
+    const { calls, fetch } = recorder(() => json({ leads: [], total: 0, limit: 50, offset: 0 }))
+    await new PhiloClient({ fetch }).leads.list({ inStageOver: 48, noContactOver: 24, sort: 'lastContact', order: 'asc' })
+    expect(calls[0]?.url).toBe('/api/v1/leads?inStageOver=48&noContactOver=24&sort=lastContact&order=asc')
+  })
+
+  it('pages a lead\'s timeline, narrowed to the types given', async () => {
+    const { calls, fetch } = recorder(() => json({ events: [], total: 0, limit: 10, offset: 0 }))
+    const client = new PhiloClient({ fetch })
+    await client.leads.events(4, { types: ['note_added', 'stage_changed'], limit: 10, offset: 20 })
+    await client.leads.events(4, { types: [] })
+    expect(calls[0]?.url).toBe('/api/v1/leads/4/events?types=note_added%2Cstage_changed&limit=10&offset=20')
+    expect(calls[1]?.url).toBe('/api/v1/leads/4/events')
+  })
+
+  it('adds a plain note from a string, and a contact note with its time', async () => {
+    const { calls, fetch } = recorder(() => json({ lead: { id: 3 } }))
+    const client = new PhiloClient({ fetch })
+    await client.leads.addNote(3, 'Plain.')
+    await client.leads.addNote(3, { note: 'Called.', contact: 'call', contactedAt: new Date(0) })
+    await client.leads.addNote(3, { note: 'Met.', contact: 'meeting', contactedAt: '2026-12-01' })
+    expect(calls.map((call) => JSON.parse(String(call.init?.body)))).toEqual([
+      { note: 'Plain.' },
+      { note: 'Called.', contact: 'call', contactedAt: '1970-01-01T00:00:00.000Z' },
+      { note: 'Met.', contact: 'meeting', contactedAt: '2026-12-01' },
+    ])
+  })
+
+  it('sends typed-field filters, the issue filter and a field sort — ADR-0014', async () => {
+    const { calls, fetch } = recorder(() => json({ leads: [], total: 0, limit: 50, offset: 0 }))
+    await new PhiloClient({ fetch }).leads.list({
+      funnelId: 2,
+      fields: [
+        { key: 'cdl_class', equals: 'A' },
+        { key: 'years', gte: 2 },
+        { key: 'start', lte: '2027-01-01' },
+        { key: 'endorsements', in: ['hazmat', 'tanker'] },
+        { key: 'notes', empty: true },
+      ],
+      fieldIssues: true,
+      sortField: 'years',
+      sort: 'created',
+    })
+    const url = new URL(calls[0]!.url, 'http://x')
+    expect([...url.searchParams]).toEqual([
+      ['funnel', '2'],
+      ['f.cdl_class', 'A'],
+      ['f.years.gte', '2'],
+      ['f.start.lte', '2027-01-01'],
+      ['f.endorsements.in', 'hazmat,tanker'],
+      ['f.notes.empty', 'true'],
+      ['fieldIssues', 'true'],
+      ['sort', 'field:years'],
+    ])
+  })
+
+  it('manages a funnel\'s fields', async () => {
+    const { calls, fetch } = recorder(() => json({ field: { id: 9 }, fields: [], filled: 1, issues: 0 }))
+    const fields = new PhiloClient({ fetch }).funnels.fields
+    await fields.list(2)
+    await fields.create(2, { key: 'cdl_class', label: 'CDL class', type: 'select', options: ['A', 'B'] })
+    await fields.update(2, 9, { label: 'Licence class' })
+    await fields.reorder(2, [9])
+    await fields.delete(2, 9)
+    await expect(fields.fillFromIntake(2, 9)).resolves.toMatchObject({ filled: 1, issues: 0 })
+    expect(calls.map((call) => `${call.init?.method ?? 'GET'} ${call.url}`)).toEqual([
+      'GET /api/v1/funnels/2/fields',
+      'POST /api/v1/funnels/2/fields',
+      'PATCH /api/v1/funnels/2/fields/9',
+      'POST /api/v1/funnels/2/fields/reorder',
+      'DELETE /api/v1/funnels/2/fields/9',
+      'POST /api/v1/funnels/2/fields/9/fill',
+    ])
+  })
+
+  it('sends the checklist filters and manages a funnel\'s checklist — ADR-0014', async () => {
+    const { calls, fetch } = recorder(() => json({ leads: [], total: 0, limit: 50, offset: 0, item: { id: 4 }, items: [] }))
+    const client = new PhiloClient({ fetch })
+    await client.leads.list({ funnelId: 2, checklist: 'flag', checks: [{ key: 'licence', result: 'pass' }] })
+    expect([...new URL(calls[0]!.url, 'http://x').searchParams]).toEqual([
+      ['funnel', '2'],
+      ['checklist', 'flag'],
+      ['check.licence', 'pass'],
+    ])
+    const checklist = client.funnels.checklist
+    await checklist.list(2)
+    await checklist.create(2, { key: 'licence', question: 'Valid licence?' })
+    await checklist.update(2, 4, { question: 'Licence?' })
+    await checklist.reorder(2, [4])
+    await checklist.delete(2, 4)
+    expect(calls.slice(1).map((call) => `${call.init?.method ?? 'GET'} ${call.url}`)).toEqual([
+      'GET /api/v1/funnels/2/checklist',
+      'POST /api/v1/funnels/2/checklist',
+      'PATCH /api/v1/funnels/2/checklist/4',
+      'POST /api/v1/funnels/2/checklist/reorder',
+      'DELETE /api/v1/funnels/2/checklist/4',
+    ])
+  })
+
+  it('manages a funnel\'s stage-timer rules — ADR-0014', async () => {
+    const { calls, fetch } = recorder(() => json({ rule: { id: 3 }, rules: [], total: 0, leads: [] }))
+    const rules = new PhiloClient({ fetch }).funnels.rules
+    await rules.list(2)
+    await rules.create(2, { fromStageId: 1, condition: 'no_contact', hours: 48, toStageId: 5 })
+    await rules.preview(2, 3, { hours: 24 })
+    await rules.enable(2, 3, 7)
+    await rules.update(2, 3, { enabled: false })
+    await rules.delete(2, 3)
+    expect(calls.map((call) => `${call.init?.method ?? 'GET'} ${call.url}`)).toEqual([
+      'GET /api/v1/funnels/2/rules',
+      'POST /api/v1/funnels/2/rules',
+      'POST /api/v1/funnels/2/rules/3/preview',
+      'POST /api/v1/funnels/2/rules/3/enable',
+      'PATCH /api/v1/funnels/2/rules/3',
+      'DELETE /api/v1/funnels/2/rules/3',
+    ])
+    expect(JSON.parse(String(calls[3]!.init?.body))).toEqual({ expectedCount: 7 })
+  })
+
   it('throws ApiError with the code, detail and retry hint the server sent', async () => {
     const { fetch } = recorder(() => json({ error: 'send_failed', detail: '535 nope', retryAfterSeconds: 4 }, 502))
     const failure = await new PhiloClient({ fetch }).emailSettings.sendTest('a@example.com').catch((e) => e)
     expect(failure).toBeInstanceOf(ApiError)
     expect(failure).toMatchObject({ status: 502, code: 'send_failed', detail: '535 nope', retryAfterSeconds: 4 })
+  })
+
+  it('keeps the other fields of an error body on extra', async () => {
+    const { fetch } = recorder(() => json({ error: 'preview_changed', count: 3 }, 409))
+    const failure = await new PhiloClient({ fetch }).funnels.rules.enable(1, 2, 1).catch((e) => e)
+    expect(failure).toMatchObject({ status: 409, code: 'preview_changed', extra: { count: 3 } })
   })
 
   it('leaves the code empty for a non-JSON error body', async () => {
