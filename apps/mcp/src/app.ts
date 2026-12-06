@@ -8,8 +8,7 @@ import {
   type Principal,
   type Role,
 } from '@philo/sdk'
-import { Hono, type MiddlewareHandler } from 'hono'
-import { bodyLimit } from 'hono/body-limit'
+import { Hono, type Context, type MiddlewareHandler } from 'hono'
 import { cors } from 'hono/cors'
 import { createMcpServer } from './tools.ts'
 
@@ -20,6 +19,21 @@ import { createMcpServer } from './tools.ts'
  * read — so an anonymous one cannot make the server buffer it.
  */
 export const MAX_MCP_BODY_BYTES = Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 + 64 * 1024
+
+/**
+ * Large request bodies buffered at once. Any tool call may carry an
+ * attachment, and which one it is is only known once the body has been read,
+ * so a body claims a slot as soon as it is known to be large, and keeps it
+ * until its call is answered.
+ */
+export const MAX_CONCURRENT_MCP_BODIES = 2
+
+/**
+ * Up to this much of a body is read without a slot — the limit the rest of
+ * the API reads every body under, ungated. So an agent's parallel tool calls,
+ * which are small, never refuse each other, however closely they arrive.
+ */
+export const SMALL_MCP_BODY_BYTES = 64 * 1024
 
 export const MCP_PATH = '/mcp'
 
@@ -52,6 +66,87 @@ function bearerToken(header: string | undefined): string | undefined {
   return /^bearer\s+(\S+)$/i.exec(header.trim())?.[1]
 }
 
+/** Content-Length, when it is what frames the body. */
+function declaredLength(c: Context): number | undefined {
+  if (c.req.header('transfer-encoding') !== undefined) return undefined
+  const raw = c.req.header('content-length')
+  return raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : undefined
+}
+
+/**
+ * The whole body, counted as it arrives rather than trusting Content-Length.
+ * Once it passes `SMALL_MCP_BODY_BYTES` it needs a slot from `claim` to go on;
+ * without one, or past `MAX_MCP_BODY_BYTES`, reading stops at that chunk.
+ */
+async function readBody(
+  body: ReadableStream<Uint8Array> | null,
+  claim: () => boolean,
+): Promise<Uint8Array | 'busy' | 'too_large'> {
+  if (body === null) return new Uint8Array(0)
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > MAX_MCP_BODY_BYTES) return 'too_large'
+    if (size > SMALL_MCP_BODY_BYTES && !claim()) return 'busy'
+    chunks.push(value)
+  }
+  return Buffer.concat(chunks, size)
+}
+
+/** Declared larger than may be read without a slot. */
+function declaredLarge(c: Context): boolean {
+  const declared = declaredLength(c)
+  return declared !== undefined && declared > SMALL_MCP_BODY_BYTES
+}
+
+/**
+ * For a refusal sent before the body is read. A socket's body is left for
+ * `@hono/node-server` to drain once the answer is out — cancelling it would
+ * close the connection first — and any other stream is cancelled.
+ */
+function discardUnreadBody(c: Context): void {
+  const env = c.env as { incoming?: unknown } | undefined
+  if (env?.incoming !== undefined) return
+  c.req.raw.body?.cancel().catch(() => {})
+}
+
+class BodySlots {
+  readonly #limit: number
+  #held = 0
+
+  constructor(limit: number) {
+    this.#limit = limit
+  }
+
+  get full(): boolean {
+    return this.#held >= this.#limit
+  }
+
+  tryAcquire(): boolean {
+    if (this.full) return false
+    this.#held += 1
+    return true
+  }
+
+  release(): void {
+    this.#held = Math.max(0, this.#held - 1)
+  }
+}
+
+function busy(c: Context) {
+  discardUnreadBody(c)
+  return c.json({ error: 'attachment_upload_busy' }, 429)
+}
+
+function tooLarge(c: Context) {
+  discardUnreadBody(c)
+  return c.json({ error: 'payload_too_large' }, 413)
+}
+
 /**
  * The agent UI — DESIGN.md (MCP surface), ADR-0006. An MCP server over
  * streamable HTTP that holds no credential and no data of its own: each
@@ -65,6 +160,7 @@ function bearerToken(header: string | undefined): string | undefined {
  */
 export function createMcpApp(options: McpAppOptions): Hono<McpEnv> {
   const app = new Hono<McpEnv>()
+  const bodySlots = new BodySlots(MAX_CONCURRENT_MCP_BODIES)
   const resourceMetadataUrl = `${new URL(options.publicUrl).origin}${PROTECTED_RESOURCE_METADATA_PATH}`
   const client = (token?: string) =>
     createPhiloClient({ baseUrl: options.apiBaseUrl, fetch: options.fetch, accessToken: () => token })
@@ -112,6 +208,10 @@ export function createMcpApp(options: McpAppOptions): Hono<McpEnv> {
       c.header('WWW-Authenticate', challenge(false))
       return c.json({ error: 'unauthorized' }, 401)
     }
+    // A body declared large is refused before the token round trip, the
+    // first thing here that waits, so none of it is taken in while every slot
+    // is held. The slot itself is claimed only once the token checks out.
+    if (bodySlots.full && declaredLarge(c)) return busy(c)
     let principal: Principal
     try {
       principal = await client(token).auth.principal()
@@ -135,22 +235,33 @@ export function createMcpApp(options: McpAppOptions): Hono<McpEnv> {
     return next()
   }
 
-  const limitBody = bodyLimit({
-    maxSize: MAX_MCP_BODY_BYTES,
-    onError: (c) => c.json({ error: 'payload_too_large' }, 413),
-  })
-
-  app.post(MCP_PATH, authenticate, limitBody, async (c) => {
-    const philo = client(bearerToken(c.req.header('authorization')))
-    // The role the API reported for this token: what tools/list shows.
-    const server = createMcpServer(philo, c.get('role'))
-    // No `sessionIdGenerator`, which is what puts the transport in stateless mode.
-    const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true })
-    await server.connect(transport)
+  app.post(MCP_PATH, authenticate, async (c) => {
+    const declared = declaredLength(c)
+    if (declared !== undefined && declared > MAX_MCP_BODY_BYTES) return tooLarge(c)
+    let holding = false
+    const claim = () => {
+      if (!holding) holding = bodySlots.tryAcquire()
+      return holding
+    }
     try {
-      return await transport.handleRequest(c.req.raw)
+      if (declaredLarge(c) && !claim()) return busy(c)
+      const body = await readBody(c.req.raw.body, claim)
+      if (body === 'too_large') return c.json({ error: 'payload_too_large' }, 413)
+      if (body === 'busy') return c.json({ error: 'attachment_upload_busy' }, 429)
+      const request = new Request(c.req.raw, { body, duplex: 'half' } as RequestInit)
+      const philo = client(bearerToken(c.req.header('authorization')))
+      // The role the API reported for this token: what tools/list shows.
+      const server = createMcpServer(philo, c.get('role'))
+      // No `sessionIdGenerator`, which is what puts the transport in stateless mode.
+      const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true })
+      await server.connect(transport)
+      try {
+        return await transport.handleRequest(request)
+      } finally {
+        await server.close()
+      }
     } finally {
-      await server.close()
+      if (holding) bodySlots.release()
     }
   })
 

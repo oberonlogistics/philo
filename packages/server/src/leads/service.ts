@@ -1,9 +1,30 @@
-import { and, asc, desc, eq, gte, lte, sql, type SQL } from 'drizzle-orm'
+import { and, asc, desc, eq, gte, inArray, isNull, lte, or, sql, type SQL } from 'drizzle-orm'
 import { truncateWal, type Db } from '../db/index.ts'
 import { leadAttachments, leadEvents, leads, stages } from '../db/schema.ts'
 import { resolveFunnelId } from '../funnels/service.ts'
 import { isWithinDepthLimit } from '../intake/payload.ts'
-import { err, ok, type Result } from '../result.ts'
+import { err, errKey, ok, type Result } from '../result.ts'
+import {
+  checkValue,
+  fieldsOf,
+  intakeFieldValues,
+  parseFieldIssues,
+  type FieldDefinition,
+  type FieldValue,
+} from '../fields/service.ts'
+import {
+  CHECKLIST_STATUS_SQL,
+  checklistOf,
+  checklistPatch,
+  itemResultCondition,
+  mergeChecklist,
+  parseChecklist,
+  MAX_CHECKLIST_BYTES,
+  type ChecklistChange,
+  type ChecklistEntry,
+  type ChecklistResult,
+  type ChecklistStatus,
+} from '../checklist/service.ts'
 
 /** Leads per page when the caller does not say, and the ceiling on what it may ask for. */
 export const DEFAULT_PAGE_SIZE = 50
@@ -27,6 +48,37 @@ export const MAX_DETAIL_KEY_LENGTH = 100
  */
 export const MAX_DETAILS_BYTES = 32_000
 
+/**
+ * How a note says the business reached the lead — ADR-0014. A note with one is
+ * a contact and moves `lastContactAt`; a note without one is just a note.
+ */
+export const CONTACT_KINDS = ['call', 'email', 'text', 'meeting'] as const
+export type ContactKind = (typeof CONTACT_KINDS)[number]
+
+/**
+ * How far ahead of the server's clock a `contactedAt` may be and still count as
+ * "now": a phone whose clock runs a little fast should not be told its call has
+ * not happened yet. Anything inside it is stored as the server's now.
+ */
+export const CONTACTED_AT_SKEW_MS = 60_000
+
+/** The ceiling on an `inStageOver` / `noContactOver` filter, in hours: a year. */
+export const MAX_TIMER_HOURS = 8_760
+
+/** Every type the timeline holds — mirrors the `lead_events.type` enum. */
+export const LEAD_EVENT_TYPES = leadEvents.type.enumValues
+export type LeadEventType = (typeof LEAD_EVENT_TYPES)[number]
+
+/**
+ * Ceiling on a lead's `fieldValues`, serialized. Each value is bounded by its
+ * definition and a funnel by MAX_FIELDS; this bounds stale extras on top.
+ */
+export const MAX_FIELD_VALUES_BYTES = 256_000
+
+/** How the lead list may be ordered — ADR-0014. `created` is the default. */
+export const LEAD_SORTS = ['created', 'stageEntered', 'lastContact'] as const
+export type LeadSort = (typeof LEAD_SORTS)[number]
+
 /** The note the timeline records when a quarantined lead is promoted. */
 export const NOT_SPAM_NOTE = 'Marked as not spam.'
 
@@ -42,10 +94,16 @@ export type LeadError =
   | 'not_found'
   | 'invalid_stage'
   | 'invalid_note'
+  | 'invalid_contact_kind'
+  | 'invalid_contacted_at'
   | 'invalid_contact'
   | 'invalid_source'
   | 'invalid_fields'
   | 'invalid_details'
+  | 'invalid_field_values'
+  | 'invalid_field_value'
+  | 'invalid_checklist'
+  | 'invalid_checklist_item'
   | 'email_or_phone_required'
   | 'no_stage'
   | 'invalid_funnel'
@@ -66,6 +124,25 @@ export interface LeadRecord {
   fields: Record<string, unknown>
   /** Added after intake by users and agents — ADR-0008. */
   details: Record<string, unknown>
+  /**
+   * Typed values, keyed by field key — ADR-0014. Read against the funnel's
+   * definitions: a key it does not define, or a value that no longer fits (a
+   * removed option), is kept and shown as an extra.
+   */
+  fieldValues: Record<string, unknown>
+  /** Keys whose intake answer did not fit the field. Keys only, never the answer. */
+  fieldIssues: string[]
+  /**
+   * Screening results by item key — ADR-0014. Results for items the funnel no
+   * longer has are kept, and shown apart.
+   */
+  checklist: Record<string, ChecklistEntry>
+  /** Derived from the funnel's current items, never stored: see CHECKLIST_STATUSES. */
+  checklistStatus: ChecklistStatus
+  /** When the lead entered its current stage; time in stage is now minus this — ADR-0014. */
+  stageEnteredAt: string
+  /** The latest logged contact, or null if nobody has logged reaching the lead — ADR-0014. */
+  lastContactAt: string | null
   createdAt: string
   updatedAt: string
 }
@@ -100,6 +177,21 @@ export interface LeadPage {
   offset: number
 }
 
+/** One page of a lead's timeline, newest first — ADR-0014. */
+export interface LeadEventPage {
+  events: LeadEventRecord[]
+  total: number
+  limit: number
+  offset: number
+}
+
+export interface LeadEventQuery {
+  /** Only these types; absent or empty is every type. */
+  types?: readonly LeadEventType[] | undefined
+  limit: number
+  offset: number
+}
+
 export interface ListLeadsFilters {
   /** Absent lists every funnel's leads. */
   funnelId?: number | undefined
@@ -110,6 +202,26 @@ export interface ListLeadsFilters {
   search?: string | undefined
   createdAfter?: Date | undefined
   createdBefore?: Date | undefined
+  /** In the current stage for at least this many hours. */
+  inStageOver?: number | undefined
+  /** No contact logged for at least this many hours; a lead never contacted counts as over. */
+  noContactOver?: number | undefined
+  /** Typed-field conditions, already checked against the funnel's definitions — ADR-0014. */
+  fieldFilters?: readonly FieldFilter[] | undefined
+  /** True: only leads with an intake answer that did not fit; false: only those without. */
+  fieldIssues?: boolean | undefined
+  /** The derived overall checklist result — ADR-0014. */
+  checklistStatus?: ChecklistStatus | undefined
+  /** `check.<key>=` conditions, keys already checked against the funnel's items. */
+  itemFilters?: readonly { key: string; result: ChecklistResult }[] | undefined
+  /** Defaults to `created`. Leads with no value for the sort key come last either way. */
+  sort?: LeadSort | undefined
+  /** With `sortField`, orders by that field's value instead of `sort`. */
+  sortField?: FieldDefinition | undefined
+  /** Defaults to `desc`. */
+  order?: 'asc' | 'desc' | undefined
+  /** The clock the hour filters measure from. Defaults to the real one. */
+  now?: Date | undefined
   limit: number
   offset: number
 }
@@ -124,7 +236,18 @@ export interface ContactPatch {
 /** `details` merges by key: a value sets it, `null` removes it, an absent key is untouched. */
 export interface LeadPatch extends ContactPatch {
   details?: unknown
+  /** Merges like `details`, each value checked against its field's definition — ADR-0014. */
+  fieldValues?: unknown
+  /** `{ key: { result, answer? } | null }`, merged by item key — ADR-0014. */
+  checklist?: unknown
 }
+
+/** One condition on a typed field, from `f.<key>...` — ADR-0014. */
+export type FieldFilter =
+  | { field: FieldDefinition; op: 'eq'; value: string | number | boolean }
+  | { field: FieldDefinition; op: 'gte' | 'lte'; value: string | number }
+  | { field: FieldDefinition; op: 'in'; values: string[] }
+  | { field: FieldDefinition; op: 'empty'; empty: boolean }
 
 /** A lead entered by hand rather than submitted. Same unvalidated contract. */
 export interface CreateLeadInput extends ContactPatch {
@@ -139,6 +262,20 @@ export interface CreateLeadInput extends ContactPatch {
   funnelId?: unknown
   /** Pre-screening answers, the same free-form shape intake stores — see ADR-0003. */
   fields?: unknown
+  /** Typed values to start with, checked like `updateLead`'s. Win over what `fields` maps to. */
+  fieldValues?: unknown
+}
+
+/** A note, and optionally the contact it records — ADR-0014. Same unvalidated contract. */
+export interface NoteInput {
+  note?: unknown
+  /** One of CONTACT_KINDS. Present, the note is a contact. */
+  contact?: unknown
+  /**
+   * When the contact happened, if not now: an ISO timestamp, no later than now
+   * and no earlier than the lead's creation. Only accepted with `contact`.
+   */
+  contactedAt?: unknown
 }
 
 /**
@@ -186,6 +323,12 @@ const LEAD_COLUMNS = {
   isSpam: leads.isSpam,
   fields: leads.fields,
   details: leads.details,
+  fieldValues: leads.fieldValues,
+  fieldIssues: leads.fieldIssues,
+  checklist: leads.checklist,
+  checklistStatus: CHECKLIST_STATUS_SQL,
+  stageEnteredAt: leads.stageEnteredAt,
+  lastContactAt: leads.lastContactAt,
   createdAt: leads.createdAt,
   updatedAt: leads.updatedAt,
 } as const
@@ -203,6 +346,12 @@ function toRecord(row: {
   isSpam: boolean
   fields: string
   details: string
+  fieldValues: string
+  fieldIssues: string
+  checklist: string
+  checklistStatus: ChecklistStatus
+  stageEnteredAt: Date
+  lastContactAt: Date | null
   createdAt: Date
   updatedAt: Date
 }): LeadRecord {
@@ -219,6 +368,12 @@ function toRecord(row: {
     isSpam: row.isSpam,
     fields: parseJsonObject(row.fields),
     details: parseJsonObject(row.details),
+    fieldValues: parseJsonObject(row.fieldValues),
+    fieldIssues: parseFieldIssues(row.fieldIssues),
+    checklist: parseChecklist(row.checklist),
+    checklistStatus: row.checklistStatus,
+    stageEnteredAt: row.stageEnteredAt.toISOString(),
+    lastContactAt: row.lastContactAt?.toISOString() ?? null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   }
@@ -233,6 +388,23 @@ function buildFilters(filters: ListLeadsFilters, match: string | undefined): SQL
   if (filters.formId !== undefined) conditions.push(eq(leads.formId, filters.formId))
   if (filters.createdAfter !== undefined) conditions.push(gte(leads.createdAt, filters.createdAfter))
   if (filters.createdBefore !== undefined) conditions.push(lte(leads.createdAt, filters.createdBefore))
+  const now = (filters.now ?? new Date()).getTime()
+  if (filters.inStageOver !== undefined) {
+    conditions.push(lte(leads.stageEnteredAt, new Date(now - filters.inStageOver * HOUR_MS)))
+  }
+  if (filters.noContactOver !== undefined) {
+    const cutoff = new Date(now - filters.noContactOver * HOUR_MS)
+    // `or` is only undefined when handed nothing; it is handed two conditions.
+    conditions.push(or(isNull(leads.lastContactAt), lte(leads.lastContactAt, cutoff))!)
+  }
+  for (const filter of filters.fieldFilters ?? []) conditions.push(fieldCondition(filter))
+  if (filters.fieldIssues !== undefined) {
+    conditions.push(
+      filters.fieldIssues ? sql`json_array_length(${leads.fieldIssues}) > 0` : sql`json_array_length(${leads.fieldIssues}) = 0`,
+    )
+  }
+  if (filters.checklistStatus !== undefined) conditions.push(sql`${CHECKLIST_STATUS_SQL} = ${filters.checklistStatus}`)
+  for (const filter of filters.itemFilters ?? []) conditions.push(itemResultCondition(filter.key, filter.result))
   if (match !== undefined) {
     // `leads_fts.rowid` mirrors `leads.id` — see drizzle/0001_leads_fts.sql.
     conditions.push(sql`${leads.id} IN (SELECT rowid FROM leads_fts WHERE leads_fts MATCH ${match})`)
@@ -240,11 +412,84 @@ function buildFilters(filters: ListLeadsFilters, match: string | undefined): SQL
   return and(...conditions)
 }
 
+const HOUR_MS = 3_600_000
+
 /**
- * Ordered newest first, with `id` breaking ties so a page boundary cannot show
- * the same lead twice. Relevance ranking is deliberately not used even when
- * searching: recency is the ordering the funnel is read in, and one ordering
- * that never changes underfoot beats two that do.
+ * `field_values -> '$.key'`. Keys are slugs (FIELD_KEY_PATTERN), so the path
+ * needs no escaping, but it is still bound as a parameter, never spliced.
+ */
+function fieldPath(field: FieldDefinition): SQL {
+  return sql`json_extract(${leads.fieldValues}, ${`$.${field.key}`})`
+}
+
+/**
+ * A value bound for comparison with `json_extract`, which hands back a JSON
+ * boolean as 1 or 0. Only a value that fits the field's own type ever gets
+ * here — the route parses it by the field's type first.
+ */
+function bound(value: string | number | boolean): string | number {
+  return typeof value === 'boolean' ? (value ? 1 : 0) : value
+}
+
+function fieldCondition(filter: FieldFilter): SQL {
+  const path = fieldPath(filter.field)
+  const multi = filter.field.type === 'multi_select'
+  const each = sql`json_each(${leads.fieldValues}, ${`$.${filter.field.key}`})`
+  switch (filter.op) {
+    case 'eq':
+      // Equals; for a multi-select, "has this one among its values".
+      return multi
+        ? sql`EXISTS (SELECT 1 FROM ${each} WHERE value = ${bound(filter.value)})`
+        : sql`${path} = ${bound(filter.value)}`
+    case 'gte':
+      return sql`${path} >= ${filter.value}`
+    case 'lte':
+      return sql`${path} <= ${filter.value}`
+    case 'in': {
+      const values = sql.join(
+        filter.values.map((value) => sql`${value}`),
+        sql`, `,
+      )
+      return multi
+        ? sql`EXISTS (SELECT 1 FROM ${each} WHERE value IN (${values}))`
+        : sql`${path} IN (${values})`
+    }
+    case 'empty':
+      return filter.empty ? sql`${path} IS NULL` : sql`${path} IS NOT NULL`
+  }
+}
+
+/**
+ * The ORDER BY for a sort. `id` follows the key in the same direction and
+ * breaks ties, so a page boundary cannot show the same lead twice. Only
+ * `lastContact` can be empty, and empties go last whichever way it runs: a
+ * list sorted by last contact is read for its contacted leads first.
+ */
+function orderFor(sort: LeadSort, order: 'asc' | 'desc'): SQL[] {
+  const dir = order === 'asc' ? asc : desc
+  switch (sort) {
+    case 'created':
+      return [dir(leads.createdAt), dir(leads.id)]
+    case 'stageEntered':
+      return [dir(leads.stageEnteredAt), dir(leads.id)]
+    case 'lastContact':
+      return [sql`${leads.lastContactAt} IS NULL`, dir(leads.lastContactAt), dir(leads.id)]
+  }
+}
+
+/** By a field's value, empties last either way, `id` breaking ties in the same direction. */
+function fieldOrder(field: FieldDefinition, order: 'asc' | 'desc'): SQL[] {
+  const path = fieldPath(field)
+  const dir = order === 'asc' ? sql`ASC` : sql`DESC`
+  return [sql`${path} IS NULL`, sql`${path} ${dir}`, order === 'asc' ? asc(leads.id) : desc(leads.id)]
+}
+
+/**
+ * Ordered newest first by default, with `id` breaking ties so a page boundary
+ * cannot show the same lead twice. Relevance ranking is deliberately not used
+ * even when searching: recency is the ordering the funnel is read in, and one
+ * ordering that never changes underfoot beats two that do. A caller may ask
+ * for another key — ADR-0014 — but never for relevance.
  */
 export function listLeads(db: Db, filters: ListLeadsFilters): LeadPage {
   // An empty or blank `search` is no search at all — a client that clears its
@@ -264,7 +509,11 @@ export function listLeads(db: Db, filters: ListLeadsFilters): LeadPage {
     .from(leads)
     .innerJoin(stages, eq(stages.id, leads.currentStageId))
     .where(where)
-    .orderBy(desc(leads.createdAt), desc(leads.id))
+    .orderBy(
+      ...(filters.sortField === undefined
+        ? orderFor(filters.sort ?? 'created', filters.order ?? 'desc')
+        : fieldOrder(filters.sortField, filters.order ?? 'desc')),
+    )
     .limit(filters.limit)
     .offset(filters.offset)
     .all()
@@ -315,6 +564,47 @@ function timeline(db: Db, leadId: number): LeadEventRecord[] {
       actor: event.actor,
       createdAt: event.createdAt.toISOString(),
     }))
+}
+
+/**
+ * One page of a lead's timeline, newest first, optionally narrowed to some
+ * types — ADR-0014. `getLead` still returns the whole timeline oldest first;
+ * this is for a long-lived lead whose record should not come back whole.
+ * Undefined when there is no such lead, so an empty page always means a lead
+ * with nothing (of those types) on it.
+ */
+export function listLeadEvents(db: Db, leadId: number, query: LeadEventQuery): LeadEventPage | undefined {
+  const [lead] = db.select({ id: leads.id }).from(leads).where(eq(leads.id, leadId)).limit(1).all()
+  if (lead === undefined) return undefined
+
+  const types = query.types ?? []
+  const where = and(
+    eq(leadEvents.leadId, leadId),
+    types.length === 0 ? undefined : inArray(leadEvents.type, [...types]),
+  )
+  const events = db
+    .select({
+      id: leadEvents.id,
+      type: leadEvents.type,
+      payload: leadEvents.payload,
+      actor: leadEvents.actor,
+      createdAt: leadEvents.createdAt,
+    })
+    .from(leadEvents)
+    .where(where)
+    .orderBy(desc(leadEvents.createdAt), desc(leadEvents.id))
+    .limit(query.limit)
+    .offset(query.offset)
+    .all()
+    .map((event) => ({
+      id: event.id,
+      type: event.type,
+      payload: parseJsonObject(event.payload),
+      actor: event.actor,
+      createdAt: event.createdAt.toISOString(),
+    }))
+  const [counted] = db.select({ total: sql<number>`count(*)` }).from(leadEvents).where(where).all()
+  return { events, total: counted?.total ?? 0, limit: query.limit, offset: query.offset }
 }
 
 function attachments(db: Db, leadId: number): LeadAttachmentRecord[] {
@@ -419,6 +709,57 @@ function mergeDetails(current: Record<string, unknown>, patch: DetailsPatch) {
   return { details: Object.fromEntries(merged) as Record<string, unknown>, changed: changed.toSorted() }
 }
 
+type FieldValuesPatch = Map<string, unknown>
+
+/** The patch's `fieldValues` as key → value (`null` meaning clear), or INVALID for a malformed one. */
+function fieldValuesPatch(raw: unknown): FieldValuesPatch | undefined | typeof INVALID {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return INVALID
+  const patch: FieldValuesPatch = new Map()
+  for (const [key, value] of Object.entries(raw)) {
+    if (key.length === 0 || key.length > MAX_DETAIL_KEY_LENGTH || value === undefined) return INVALID
+    patch.set(key, value)
+  }
+  return patch
+}
+
+type FieldMerge =
+  | { ok: true; values: Record<string, unknown>; changed: string[] }
+  | { ok: false; key: string }
+
+/**
+ * Applies a `fieldValues` patch against the definitions of the lead's funnel.
+ * A value must fit its field's type; a key the funnel does not define can only
+ * be cleared (it is an extra left by a deleted definition or another funnel).
+ * Built through a Map, as mergeDetails is, so a `__proto__` key stays data.
+ */
+function mergeFieldValues(
+  current: Record<string, unknown>,
+  patch: FieldValuesPatch,
+  fields: readonly FieldDefinition[],
+): FieldMerge {
+  const merged = new Map(Object.entries(current))
+  const changed: string[] = []
+  for (const [key, raw] of patch) {
+    const field = fields.find((candidate) => candidate.key === key)
+    let value: FieldValue | null
+    if (raw === null) value = null
+    else {
+      if (field === undefined) return { ok: false, key }
+      const checked = checkValue(field, raw)
+      if (checked === undefined) return { ok: false, key }
+      value = checked
+    }
+    if (value === null) {
+      if (merged.delete(key)) changed.push(key)
+      continue
+    }
+    if (!merged.has(key) || JSON.stringify(merged.get(key)) !== JSON.stringify(value)) changed.push(key)
+    merged.set(key, value)
+  }
+  return { ok: true, values: Object.fromEntries(merged) as Record<string, unknown>, changed: changed.toSorted() }
+}
+
 /**
  * A lead entered rather than submitted — an agent writing up a phone screen, a
  * script importing from elsewhere. `formId` stays null (there is no form behind
@@ -450,6 +791,8 @@ export function createLead(
 
   const fields = leadFields(input.fields)
   if (fields === undefined) return err('invalid_fields')
+  const initialValues = fieldValuesPatch(input.fieldValues)
+  if (initialValues === INVALID) return err('invalid_field_values')
 
   // Lowercased for the same reason updateLeadContact does it: the unique lookups
   // intake and auth run against this column are case-sensitive.
@@ -495,6 +838,21 @@ export function createLead(
     if (stage === undefined) return requestedStageId === undefined ? 'no_stage' : 'invalid_stage'
     if (requestedFunnel !== undefined && stage.pipelineId !== funnelId) return 'invalid_stage'
 
+    // `fields` maps onto the funnel's typed fields exactly as intake's answers
+    // do — ADR-0014 — and values given outright win over what it mapped to.
+    const definitions = fieldsOf(tx, stage.pipelineId)
+    const mapped = intakeFieldValues(definitions, JSON.parse(fields) as Record<string, unknown>)
+    let fieldValues: Record<string, unknown> = mapped.values
+    let fieldIssues = mapped.issues
+    if (initialValues !== undefined) {
+      const mergedValues = mergeFieldValues(mapped.values, initialValues, definitions)
+      if (!mergedValues.ok) return { invalidKey: mergedValues.key }
+      fieldValues = mergedValues.values
+      fieldIssues = fieldIssues.filter((key) => !initialValues.has(key))
+    }
+
+    // One instant for both, so a new lead's time in stage is exactly its age.
+    const now = new Date()
     const [lead] = tx
       .insert(leads)
       .values({
@@ -504,6 +862,10 @@ export function createLead(
         source: source ?? null,
         currentStageId: stage.id,
         fields,
+        fieldValues: JSON.stringify(fieldValues),
+        fieldIssues: JSON.stringify(fieldIssues),
+        createdAt: now,
+        stageEnteredAt: now,
       })
       .returning({ id: leads.id })
       .all()
@@ -524,6 +886,7 @@ export function createLead(
   })
 
   if (typeof outcome === 'string') return err(outcome)
+  if (typeof outcome === 'object') return errKey('invalid_field_value', outcome.invalidKey)
   return requireLead(db, outcome)
 }
 
@@ -551,11 +914,26 @@ export function updateLead(
   if (name === INVALID || email === INVALID || phone === INVALID) return err('invalid_contact')
   const details = detailsPatch(patch.details)
   if (details === INVALID) return err('invalid_details')
+  const valuesPatch = fieldValuesPatch(patch.fieldValues)
+  if (valuesPatch === INVALID) return err('invalid_field_values')
+  const resultsPatch = patch.checklist === undefined ? undefined : checklistPatch(patch.checklist)
+  if (patch.checklist !== undefined && resultsPatch === undefined) return err('invalid_checklist')
+  if (resultsPatch !== undefined && !(resultsPatch instanceof Map)) return errKey('invalid_checklist_item', resultsPatch.badKey)
+  const now = new Date()
 
   const outcome = db.transaction((tx) => {
     const [current] = tx
-      .select({ email: leads.email, phone: leads.phone, details: leads.details })
+      .select({
+        email: leads.email,
+        phone: leads.phone,
+        details: leads.details,
+        fieldValues: leads.fieldValues,
+        fieldIssues: leads.fieldIssues,
+        checklist: leads.checklist,
+        funnelId: stages.pipelineId,
+      })
       .from(leads)
+      .innerJoin(stages, eq(stages.id, leads.currentStageId))
       .where(eq(leads.id, id))
       .limit(1)
       .all()
@@ -576,10 +954,63 @@ export function updateLead(
       if (Buffer.byteLength(storedDetails) > MAX_DETAILS_BYTES) return 'invalid_details' as const
     }
 
+    // Typed values, against the lead's own funnel — ADR-0014. A key written
+    // here leaves `field_issues`: someone has now given the field a value, or
+    // decided it has none, and the intake answer stops being the open question.
+    let storedValues: string | undefined
+    let storedIssues: string | undefined
+    let changedValues: string[] = []
+    if (valuesPatch !== undefined) {
+      const mergedValues = mergeFieldValues(
+        parseJsonObject(current.fieldValues),
+        valuesPatch,
+        fieldsOf(tx, current.funnelId),
+      )
+      if (!mergedValues.ok) return { invalidKey: mergedValues.key }
+      changedValues = mergedValues.changed
+      if (changedValues.length > 0) {
+        storedValues = JSON.stringify(mergedValues.values)
+        if (Buffer.byteLength(storedValues) > MAX_FIELD_VALUES_BYTES) return 'invalid_field_values' as const
+      }
+      const issues = parseFieldIssues(current.fieldIssues)
+      const remaining = issues.filter((key) => !valuesPatch.has(key))
+      if (remaining.length !== issues.length) storedIssues = JSON.stringify(remaining)
+    }
+
+    // Screening results, against the funnel's current items — ADR-0014.
+    let storedChecklist: string | undefined
+    let checklistChanges: ChecklistChange[] = []
+    if (resultsPatch !== undefined) {
+      const mergedChecklist = mergeChecklist(
+        parseChecklist(current.checklist),
+        resultsPatch,
+        checklistOf(tx, current.funnelId),
+        actor,
+        now,
+      )
+      if (!mergedChecklist.ok) return { invalidItem: mergedChecklist.key }
+      checklistChanges = mergedChecklist.changes
+      if (checklistChanges.length > 0) {
+        storedChecklist = JSON.stringify(mergedChecklist.checklist)
+        // A patch that only removes results is always let through, so stale
+        // results piled up past the cap can still be cleared.
+        const onlyRemoves = [...resultsPatch.values()].every((entry) => entry === null)
+        if (!onlyRemoves && Buffer.byteLength(storedChecklist) > MAX_CHECKLIST_BYTES) return 'invalid_checklist' as const
+      }
+    }
+
     // A patch that changes nothing is a no-op, not an error: a UI that PATCHes
     // only what changed will send one. Returning early is also what keeps it off
     // drizzle's update builder, which rejects an empty `set`.
-    if (name === undefined && email === undefined && phone === undefined && storedDetails === undefined) {
+    if (
+      name === undefined &&
+      email === undefined &&
+      phone === undefined &&
+      storedDetails === undefined &&
+      storedValues === undefined &&
+      storedIssues === undefined &&
+      storedChecklist === undefined
+    ) {
       return 'updated' as const
     }
 
@@ -589,6 +1020,9 @@ export function updateLead(
         ...(email === undefined ? {} : { email: nextEmail }),
         ...(phone === undefined ? {} : { phone: nextPhone }),
         ...(storedDetails === undefined ? {} : { details: storedDetails }),
+        ...(storedValues === undefined ? {} : { fieldValues: storedValues }),
+        ...(storedIssues === undefined ? {} : { fieldIssues: storedIssues }),
+        ...(storedChecklist === undefined ? {} : { checklist: storedChecklist }),
       })
       .where(eq(leads.id, id))
       .run()
@@ -597,11 +1031,106 @@ export function updateLead(
         .values({ leadId: id, type: 'details_changed', payload: JSON.stringify({ keys: merged.changed }), actor })
         .run()
     }
+    // Keys only, never values — the ADR-0008 rule that the timeline is not a
+    // second copy of the data.
+    if (storedValues !== undefined) {
+      tx.insert(leadEvents)
+        .values({ leadId: id, type: 'fields_changed', payload: JSON.stringify({ keys: changedValues }), actor })
+        .run()
+    }
+    // One per item: its key and the result before and after. The answer stays
+    // off the timeline, as field values do.
+    for (const change of checklistChanges) {
+      tx.insert(leadEvents)
+        .values({ leadId: id, type: 'checklist_updated', payload: JSON.stringify(change), actor, createdAt: now })
+        .run()
+    }
     return 'updated' as const
   })
 
+  if (typeof outcome === 'object') {
+    return 'invalidKey' in outcome
+      ? errKey('invalid_field_value', outcome.invalidKey)
+      : errKey('invalid_checklist_item', outcome.invalidItem)
+  }
   if (outcome !== 'updated') return err(outcome)
   return requireLead(db, id)
+}
+
+type Tx = Parameters<Parameters<Db['transaction']>[0]>[0]
+
+export type MoveOutcome = 'moved' | 'unchanged' | 'not_found' | 'invalid_stage'
+
+/**
+ * The move itself, inside a caller's transaction, so a caller that must check
+ * something first (the stage-rule runner) does the check and the move as one.
+ * `extra` is merged into the `stage_changed` payload — a rule's id, say.
+ */
+export function moveLeadInTx(
+  tx: Tx,
+  id: number,
+  targetId: number,
+  actor: string,
+  extra: Record<string, unknown> = {},
+): MoveOutcome {
+  const [lead] = tx
+    .select({ currentStageId: leads.currentStageId, fieldIssues: leads.fieldIssues })
+    .from(leads)
+    .where(eq(leads.id, id))
+    .limit(1)
+    .all()
+  if (lead === undefined) return 'not_found'
+
+  const [target] = tx
+    .select({ id: stages.id, name: stages.name, pipelineId: stages.pipelineId })
+    .from(stages)
+    .where(eq(stages.id, targetId))
+    .limit(1)
+    .all()
+  if (target === undefined) return 'invalid_stage'
+  if (lead.currentStageId === target.id) return 'unchanged'
+
+  const [from] = tx
+    .select({ id: stages.id, name: stages.name, pipelineId: stages.pipelineId })
+    .from(stages)
+    .where(eq(stages.id, lead.currentStageId))
+    .limit(1)
+    .all()
+
+  // Into another funnel (ADR-0009, still silent): an issue about a key the new
+  // funnel does not define is about nothing, so it goes — ADR-0014. Values
+  // stay; a key the new funnel defines with a type the value fits simply
+  // becomes that field's value.
+  let fieldIssues: string | undefined
+  if (from !== undefined && from.pipelineId !== target.pipelineId) {
+    const defined = new Set(fieldsOf(tx, target.pipelineId).map((field) => field.key))
+    const issues = parseFieldIssues(lead.fieldIssues)
+    const kept = issues.filter((key) => defined.has(key))
+    if (kept.length !== issues.length) fieldIssues = JSON.stringify(kept)
+  }
+
+  // The stage clock restarts with the move, in the same write — ADR-0014 —
+  // at the same instant the event records, so the two never disagree.
+  const movedAt = new Date()
+  tx.update(leads)
+    .set({ currentStageId: target.id, stageEnteredAt: movedAt, ...(fieldIssues === undefined ? {} : { fieldIssues }) })
+    .where(eq(leads.id, id))
+    .run()
+  // Same transaction as the move it records — DESIGN.md (Data model).
+  tx.insert(leadEvents)
+    .values({
+      leadId: id,
+      type: 'stage_changed',
+      payload: JSON.stringify({
+        from: { id: lead.currentStageId, name: from?.name ?? null },
+        to: { id: target.id, name: target.name },
+        ...extra,
+      }),
+      actor,
+      createdAt: movedAt,
+    })
+    .run()
+  return 'moved'
 }
 
 /**
@@ -619,73 +1148,122 @@ export function moveLeadStage(
   // Validated here rather than in the handler, so the MCP surface (#15) does not
   // have to re-implement it to get the same answer.
   if (!Number.isSafeInteger(stageId) || (stageId as number) <= 0) return err('invalid_stage')
-  const targetId = stageId as number
+  const outcome = db.transaction((tx) => moveLeadInTx(tx, id, stageId as number, actor))
+  if (outcome === 'not_found' || outcome === 'invalid_stage') return err(outcome)
+  return requireLead(db, id)
+}
+
+/** A contact's time as given: an instant, or a whole calendar day. */
+type ContactedAt = { at: Date; wholeDay: boolean }
+
+const CONTACTED_AT_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2}))?$/
+
+/** The widest a caller's zone can be ahead of UTC (UTC+14), for a bare date's "today". */
+const MAX_ZONE_AHEAD_MS = 14 * 3_600_000
+const DAY_MS = 86_400_000
+
+/**
+ * `contactedAt` as given, INVALID for anything that is not a real calendar
+ * time, or undefined when absent. ISO 8601 with a time and a zone, or a bare
+ * `YYYY-MM-DD`. A time with no zone is refused rather than read in the
+ * server's zone, which is not the caller's. Each part is range-checked
+ * because `Date` would quietly roll 30 February over into March.
+ */
+function contactedAtInput(raw: unknown): ContactedAt | undefined | typeof INVALID {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'string') return INVALID
+  const match = CONTACTED_AT_PATTERN.exec(raw.trim())
+  if (match === null) return INVALID
+  const [, year, month, day, hour, minute, second] = match.map(Number)
+  const midnight = Date.UTC(year!, month! - 1, day!)
+  const calendar = new Date(midnight)
+  if (calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month! - 1 || calendar.getUTCDate() !== day) {
+    return INVALID
+  }
+  if (match[4] === undefined) return { at: calendar, wholeDay: true }
+  if (hour! > 23 || minute! > 59 || (match[6] !== undefined && second! > 59)) return INVALID
+  const at = new Date(raw.trim())
+  return Number.isNaN(at.getTime()) ? INVALID : { at, wholeDay: false }
+}
+
+/**
+ * The instant a contact is recorded at, or INVALID. An instant must fall
+ * between the lead's creation and now (a minute of clock skew reading as
+ * now). A bare date means some time that day in the caller's own zone, which
+ * the server does not know: it is accepted if any of the day can fall inside
+ * that span, and recorded at its start, pulled forward to the lead's creation
+ * or back to now as needed. So "today" works for a lead that came in this
+ * morning, and for a caller whose today is already tomorrow in UTC.
+ */
+function contactInstant(requested: ContactedAt | undefined, createdAt: Date, now: Date): Date | typeof INVALID {
+  if (requested === undefined) return now
+  const at = requested.at.getTime()
+  if (requested.wholeDay) {
+    if (at > now.getTime() + MAX_ZONE_AHEAD_MS || at + DAY_MS <= createdAt.getTime()) return INVALID
+    return new Date(Math.min(Math.max(at, createdAt.getTime()), now.getTime()))
+  }
+  if (at > now.getTime() + CONTACTED_AT_SKEW_MS || at < createdAt.getTime()) return INVALID
+  return at > now.getTime() ? now : requested.at
+}
+
+/**
+ * Appends a note. With a `contact` kind it is also a contact — ADR-0014: the
+ * business reached the lead, by call, email, text or meeting. A contact note
+ * may be backdated with `contactedAt`, so yesterday's call logged today counts
+ * from yesterday; it may not be dated after now, nor before the lead existed
+ * (see contactInstant for how a bare date is read).
+ *
+ * `lastContactAt` only moves forward: a late entry for an older call is on the
+ * timeline but leaves the clock at the newer contact it already had.
+ */
+export function addLeadNote(
+  db: Db,
+  id: number,
+  input: NoteInput,
+  actor: string,
+): Result<LeadDetail, LeadError> {
+  if (typeof input.note !== 'string') return err('invalid_note')
+  const note = input.note.trim()
+  if (note.length === 0 || note.length > MAX_NOTE_LENGTH) return err('invalid_note')
+
+  const contact = input.contact ?? undefined
+  if (contact !== undefined && !(CONTACT_KINDS as readonly unknown[]).includes(contact)) {
+    return err('invalid_contact_kind')
+  }
+  const requestedAt = contactedAtInput(input.contactedAt)
+  if (requestedAt === INVALID) return err('invalid_contacted_at')
+  // A time without a kind would be a contact nobody said happened.
+  if (requestedAt !== undefined && contact === undefined) return err('invalid_contacted_at')
 
   const outcome = db.transaction((tx) => {
     const [lead] = tx
-      .select({ currentStageId: leads.currentStageId })
+      .select({ createdAt: leads.createdAt, lastContactAt: leads.lastContactAt })
       .from(leads)
       .where(eq(leads.id, id))
       .limit(1)
       .all()
     if (lead === undefined) return 'not_found' as const
+    const contactedAt = contact === undefined ? undefined : contactInstant(requestedAt, lead.createdAt, new Date())
+    if (contactedAt === INVALID) return 'invalid_contacted_at' as const
 
-    const [target] = tx
-      .select({ id: stages.id, name: stages.name })
-      .from(stages)
-      .where(eq(stages.id, targetId))
-      .limit(1)
-      .all()
-    if (target === undefined) return 'invalid_stage' as const
-    if (lead.currentStageId === target.id) return 'unchanged' as const
-
-    const [from] = tx
-      .select({ id: stages.id, name: stages.name })
-      .from(stages)
-      .where(eq(stages.id, lead.currentStageId))
-      .limit(1)
-      .all()
-
-    tx.update(leads).set({ currentStageId: target.id }).where(eq(leads.id, id)).run()
-    // Same transaction as the move it records — DESIGN.md (Data model).
     tx.insert(leadEvents)
       .values({
         leadId: id,
-        type: 'stage_changed',
-        payload: JSON.stringify({
-          from: { id: lead.currentStageId, name: from?.name ?? null },
-          to: { id: target.id, name: target.name },
-        }),
+        type: 'note_added',
+        payload: JSON.stringify(
+          contactedAt === undefined ? { note } : { note, contact, contactedAt: contactedAt.toISOString() },
+        ),
         actor,
       })
       .run()
-    return 'moved' as const
+    if (contactedAt !== undefined && (lead.lastContactAt === null || contactedAt > lead.lastContactAt)) {
+      tx.update(leads).set({ lastContactAt: contactedAt }).where(eq(leads.id, id)).run()
+    }
+    return 'added' as const
   })
 
-  if (outcome === 'not_found' || outcome === 'invalid_stage') return err(outcome)
-  return requireLead(db, id)
-}
-
-export function addLeadNote(
-  db: Db,
-  id: number,
-  rawNote: unknown,
-  actor: string,
-): Result<LeadDetail, LeadError> {
-  if (typeof rawNote !== 'string') return err('invalid_note')
-  const note = rawNote.trim()
-  if (note.length === 0 || note.length > MAX_NOTE_LENGTH) return err('invalid_note')
-
-  const found = db.transaction((tx) => {
-    const [lead] = tx.select({ id: leads.id }).from(leads).where(eq(leads.id, id)).limit(1).all()
-    if (lead === undefined) return false
-    tx.insert(leadEvents)
-      .values({ leadId: id, type: 'note_added', payload: JSON.stringify({ note }), actor })
-      .run()
-    return true
-  })
-
-  if (!found) return err('not_found')
+  if (outcome !== 'added') return err(outcome)
   return requireLead(db, id)
 }
 
@@ -758,7 +1336,10 @@ export function clearLeadSpam(db: Db, id: number, actor: string): Result<SpamPro
     if (lead === undefined) return undefined
     if (!lead.isSpam) return { promoted: false, formId: lead.formId }
 
-    tx.update(leads).set({ isSpam: false }).where(eq(leads.id, id)).run()
+    // The lead reaches the funnel now, as its delayed notifications do, so its
+    // stage clock starts now: a rule must not move it at the next sweep for
+    // days it spent in the quarantine — ADR-0014.
+    tx.update(leads).set({ isSpam: false, stageEnteredAt: new Date() }).where(eq(leads.id, id)).run()
     tx.insert(leadEvents)
       .values({
         leadId: id,

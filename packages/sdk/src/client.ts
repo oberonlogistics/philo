@@ -2,6 +2,12 @@ import { Transport, type TransportOptions } from './http.ts'
 import type {
   Account,
   AccountPatch,
+  ChecklistItem,
+  NewStageRule,
+  StageRule,
+  StageRuleDraft,
+  StageRulePatch,
+  StageRulePreview,
   InviteResult,
   PeopleList,
   Person,
@@ -20,6 +26,13 @@ import type {
   FunnelRecord,
   LeadContactPatch,
   LeadDetail,
+  LeadEventPage,
+  LeadEventQuery,
+  FieldDefinition,
+  FieldFillResult,
+  FieldPatch,
+  NewField,
+  NewNote,
   LeadPatch,
   LiveNotification,
   LeadPage,
@@ -61,6 +74,30 @@ function leadQueryString(query: LeadQuery): string {
   if (search !== '') params.set('search', search)
   if (query.createdAfter !== undefined) params.set('createdAfter', dateParam(query.createdAfter))
   if (query.createdBefore !== undefined) params.set('createdBefore', dateParam(query.createdBefore))
+  if (query.inStageOver !== undefined) params.set('inStageOver', String(query.inStageOver))
+  if (query.noContactOver !== undefined) params.set('noContactOver', String(query.noContactOver))
+  for (const filter of query.fields ?? []) {
+    if ('equals' in filter) params.set(`f.${filter.key}`, String(filter.equals))
+    else if ('gte' in filter) params.set(`f.${filter.key}.gte`, String(filter.gte))
+    else if ('lte' in filter) params.set(`f.${filter.key}.lte`, String(filter.lte))
+    else if ('in' in filter) params.set(`f.${filter.key}.in`, filter.in.join(','))
+    else params.set(`f.${filter.key}.empty`, String(filter.empty))
+  }
+  if (query.fieldIssues !== undefined) params.set('fieldIssues', String(query.fieldIssues))
+  if (query.checklist !== undefined) params.set('checklist', query.checklist)
+  for (const check of query.checks ?? []) params.set(`check.${check.key}`, check.result)
+  if (query.sortField !== undefined) params.set('sort', `field:${query.sortField}`)
+  else if (query.sort !== undefined) params.set('sort', query.sort)
+  if (query.order !== undefined) params.set('order', query.order)
+  if (query.limit !== undefined) params.set('limit', String(query.limit))
+  if (query.offset !== undefined) params.set('offset', String(query.offset))
+  const encoded = params.toString()
+  return encoded === '' ? '' : `?${encoded}`
+}
+
+function eventQueryString(query: LeadEventQuery): string {
+  const params = new URLSearchParams()
+  if (query.types !== undefined && query.types.length > 0) params.set('types', query.types.join(','))
   if (query.limit !== undefined) params.set('limit', String(query.limit))
   if (query.offset !== undefined) params.set('offset', String(query.offset))
   const encoded = params.toString()
@@ -130,7 +167,24 @@ export class PhiloClient {
     moveStage: (id: number, stageId: number): Promise<LeadDetail> =>
       this.#lead('POST', `/${id}/stage`, { stageId }),
 
-    addNote: (id: number, note: string): Promise<LeadDetail> => this.#lead('POST', `/${id}/notes`, { note }),
+    /** The timeline alone, newest first and paged — for a lead whose whole record is long. */
+    events: (id: number, query: LeadEventQuery = {}, signal?: AbortSignal): Promise<LeadEventPage> =>
+      this.#http.request('GET', `${API}/leads/${id}/events${eventQueryString(query)}`, undefined, signal),
+
+    /**
+     * A plain string is a plain note. With `contact` it records reaching the
+     * lead, and moves `lastContactAt` — backdated with `contactedAt`.
+     */
+    addNote: (id: number, note: string | NewNote): Promise<LeadDetail> => {
+      const body = typeof note === 'string' ? { note } : note
+      return this.#lead('POST', `/${id}/notes`, {
+        note: body.note,
+        ...(body.contact === undefined ? {} : { contact: body.contact }),
+        ...(body.contactedAt === undefined
+          ? {}
+          : { contactedAt: body.contactedAt instanceof Date ? body.contactedAt.toISOString() : body.contactedAt }),
+      })
+    },
 
     /** The spam view's "not spam": clears the flag and fires the held-back pipeline. */
     markNotSpam: (id: number): Promise<LeadDetail> => this.#lead('POST', `/${id}/not-spam`),
@@ -193,6 +247,144 @@ export class PhiloClient {
     delete: async (id: number): Promise<FunnelRecord[]> => {
       const body = await this.#http.request<{ funnels: FunnelRecord[] }>('DELETE', `${API}/funnels/${id}`)
       return body.funnels
+    },
+
+    /** A funnel's typed fields — ADR-0014. Reading is open to everyone; the rest needs an admin. */
+    fields: {
+      list: async (funnelId: number, signal?: AbortSignal): Promise<FieldDefinition[]> => {
+        const body = await this.#http.request<{ fields: FieldDefinition[] }>(
+          'GET',
+          `${API}/funnels/${funnelId}/fields`,
+          undefined,
+          signal,
+        )
+        return body.fields
+      },
+
+      create: async (funnelId: number, field: NewField): Promise<FieldDefinition> => {
+        const body = await this.#http.request<{ field: FieldDefinition }>('POST', `${API}/funnels/${funnelId}/fields`, field)
+        return body.field
+      },
+
+      update: async (funnelId: number, fieldId: number, patch: FieldPatch): Promise<FieldDefinition> => {
+        const body = await this.#http.request<{ field: FieldDefinition }>(
+          'PATCH',
+          `${API}/funnels/${funnelId}/fields/${fieldId}`,
+          patch,
+        )
+        return body.field
+      },
+
+      /** The definition only: values already on leads stay. Answers with the remaining fields. */
+      delete: async (funnelId: number, fieldId: number): Promise<FieldDefinition[]> => {
+        const body = await this.#http.request<{ fields: FieldDefinition[] }>(
+          'DELETE',
+          `${API}/funnels/${funnelId}/fields/${fieldId}`,
+        )
+        return body.fields
+      },
+
+      /** Every field of the funnel, in the new order. */
+      reorder: async (funnelId: number, fieldIds: number[]): Promise<FieldDefinition[]> => {
+        const body = await this.#http.request<{ fields: FieldDefinition[] }>(
+          'POST',
+          `${API}/funnels/${funnelId}/fields/reorder`,
+          { fieldIds },
+        )
+        return body.fields
+      },
+
+      /** Fills the field from intake answers on the funnel's leads that have no value for it. */
+      fillFromIntake: (funnelId: number, fieldId: number): Promise<FieldFillResult> =>
+        this.#http.request('POST', `${API}/funnels/${funnelId}/fields/${fieldId}/fill`),
+    },
+
+    /** A funnel's screening checklist — ADR-0014. Reading is open to everyone; the rest needs an admin. */
+    checklist: {
+      list: async (funnelId: number, signal?: AbortSignal): Promise<ChecklistItem[]> => {
+        const body = await this.#http.request<{ items: ChecklistItem[] }>(
+          'GET',
+          `${API}/funnels/${funnelId}/checklist`,
+          undefined,
+          signal,
+        )
+        return body.items
+      },
+
+      create: async (funnelId: number, item: { key: string; question: string }): Promise<ChecklistItem> => {
+        const body = await this.#http.request<{ item: ChecklistItem }>('POST', `${API}/funnels/${funnelId}/checklist`, item)
+        return body.item
+      },
+
+      /** The question only; `key` cannot change. */
+      update: async (funnelId: number, itemId: number, patch: { question: string }): Promise<ChecklistItem> => {
+        const body = await this.#http.request<{ item: ChecklistItem }>(
+          'PATCH',
+          `${API}/funnels/${funnelId}/checklist/${itemId}`,
+          patch,
+        )
+        return body.item
+      },
+
+      /** The item only: results already recorded on leads stay. Answers with the remaining items. */
+      delete: async (funnelId: number, itemId: number): Promise<ChecklistItem[]> => {
+        const body = await this.#http.request<{ items: ChecklistItem[] }>(
+          'DELETE',
+          `${API}/funnels/${funnelId}/checklist/${itemId}`,
+        )
+        return body.items
+      },
+
+      /** Every item of the funnel, in the new order. */
+      reorder: async (funnelId: number, itemIds: number[]): Promise<ChecklistItem[]> => {
+        const body = await this.#http.request<{ items: ChecklistItem[] }>(
+          'POST',
+          `${API}/funnels/${funnelId}/checklist/reorder`,
+          { itemIds },
+        )
+        return body.items
+      },
+    },
+
+    /**
+     * A funnel's stage-timer rules — ADR-0014. Reading is open to everyone; the
+     * rest needs an admin. A rule is created disabled: preview it, show the
+     * person who would move, then enable it with the total they saw. `enable`
+     * fails with `preview_changed` (409, with the new `count`) when more leads
+     * would move than that.
+     */
+    rules: {
+      list: async (funnelId: number, signal?: AbortSignal): Promise<StageRule[]> => {
+        const body = await this.#http.request<{ rules: StageRule[] }>('GET', `${API}/funnels/${funnelId}/rules`, undefined, signal)
+        return body.rules
+      },
+
+      create: async (funnelId: number, rule: NewStageRule): Promise<StageRule> => {
+        const body = await this.#http.request<{ rule: StageRule }>('POST', `${API}/funnels/${funnelId}/rules`, rule)
+        return body.rule
+      },
+
+      update: async (funnelId: number, ruleId: number, patch: StageRulePatch): Promise<StageRule> => {
+        const body = await this.#http.request<{ rule: StageRule }>('PATCH', `${API}/funnels/${funnelId}/rules/${ruleId}`, patch)
+        return body.rule
+      },
+
+      /** The dry run; `draft` previews an unsaved edit of the rule. Changes nothing. */
+      preview: (funnelId: number, ruleId: number, draft: StageRuleDraft = {}): Promise<StageRulePreview> =>
+        this.#http.request('POST', `${API}/funnels/${funnelId}/rules/${ruleId}/preview`, draft),
+
+      enable: async (funnelId: number, ruleId: number, expectedCount: number): Promise<StageRule> => {
+        const body = await this.#http.request<{ rule: StageRule }>('POST', `${API}/funnels/${funnelId}/rules/${ruleId}/enable`, {
+          expectedCount,
+        })
+        return body.rule
+      },
+
+      /** Answers with the remaining rules. */
+      delete: async (funnelId: number, ruleId: number): Promise<StageRule[]> => {
+        const body = await this.#http.request<{ rules: StageRule[] }>('DELETE', `${API}/funnels/${funnelId}/rules/${ruleId}`)
+        return body.rules
+      },
     },
   }
 
