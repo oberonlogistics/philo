@@ -1,9 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { eq, ne } from 'drizzle-orm'
+import { eq } from 'drizzle-orm'
 import { afterEach, describe, expect, it } from 'vitest'
 import { hashPassword, verifyPassword } from '../src/auth/password.ts'
 import type { AuthTuning } from '../src/auth/routes.ts'
-import { accountLinks, authorizationCodes, oauthClients, users } from '../src/db/schema.ts'
+import { accountLinks, authorizationCodes, users } from '../src/db/schema.ts'
 import { FIRST_PARTY_CLIENT_ID } from '../src/oauth/first-party.ts'
 import { issueTokens } from '../src/oauth/tokens.ts'
 import {
@@ -132,14 +132,6 @@ function storedAccount(testApp: TestApp, userId: number): { email: string; passw
 
 function codeCount(testApp: TestApp): number {
   return testApp.db.select({ codeHash: authorizationCodes.codeHash }).from(authorizationCodes).all().length
-}
-
-function registeredClientCount(testApp: TestApp): number {
-  return testApp.db
-    .select({ clientId: oauthClients.clientId })
-    .from(oauthClients)
-    .where(ne(oauthClients.clientId, FIRST_PARTY_CLIENT_ID))
-    .all().length
 }
 
 describe('cancelled delay must not check or change an account password', () => {
@@ -279,22 +271,8 @@ describe('cancelled delay must not check or change an account password', () => {
     })
   }, 20_000)
 
-  it('does not register a client when the caller disconnects during the registration delay', async () => {
-    const testApp = createTestApp({ authTuning: SLOW_THROTTLE })
-
-    await withServer(testApp, async (baseUrl) => {
-      const body = { redirect_uris: ['https://client.example.com/cb'], token_endpoint_auth_method: 'none' }
-      await disconnectDuringDelay(`${baseUrl}/oauth/register`, jsonInit('POST', body))
-      await sleep(WAIT_FOR_LEFTOVER_WORK_MS)
-      expect(registeredClientCount(testApp)).toBe(0)
-
-      const probe = await expectStillDelayed(() =>
-        fetch(`${baseUrl}/oauth/register`, jsonInit('POST', { redirect_uris: ['not a uri'] })),
-      )
-      expect(probe.status).toBe(400)
-      expect(registeredClientCount(testApp)).toBe(0)
-    })
-  }, 20_000)
+  // Registration has no delay to cut short: it refuses over a per-address budget,
+  // and oauth-registration-delay.test.ts covers a hang-up before the insert.
 
   it('does not accept an invite when the caller disconnects during the delay', async () => {
     const testApp = createTestApp({ authTuning: SLOW_THROTTLE })
