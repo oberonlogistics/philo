@@ -58,6 +58,7 @@ function lead(id: number, stageName = STAGE_MARKER) {
     checklistStatus: 'none' as const,
     stageEnteredAt: '2026-11-26T10:00:00.000Z',
     lastContactAt: null,
+    nextStep: null,
     createdAt: '2026-11-26T10:00:00.000Z',
     updatedAt: '2026-11-26T10:00:00.000Z',
   }

@@ -6,11 +6,19 @@ import {
   CHECKLIST_RESULTS,
   CHECKLIST_STATUSES,
   CONTACT_KINDS,
+  CONVERSION_PROVIDERS,
+  MAX_CONVERSION_INTAKE_KEY_LENGTH,
+  MAX_META_EVENT_NAME_LENGTH,
   DEFAULT_PAGE_SIZE,
   FIELD_TYPES,
   LEAD_EVENT_TYPES,
   LEAD_SORTS,
+  MAX_NEXT_STEP_NOTE_LENGTH,
+  NEXT_STEP_FILTERS,
   RULE_CONDITIONS,
+  FIELD_ANSWER_OPS,
+  CHECKLIST_ANSWER_STATUSES,
+  MAX_RULE_ANSWERS,
   MAX_ATTACHMENT_BYTES,
   MAX_AUTH_HEADER_NAME_LENGTH,
   MAX_AUTH_HEADER_VALUE_LENGTH,
@@ -63,8 +71,9 @@ Two things worth knowing before you write anything:
   screening checklist (list_checklist_items): record each item's result (pass,
   flag, unknown) in the lead's \`checklist\` with update_lead; \`checklistStatus\`
   is the overall result. It is a working aid for sorting candidates, not a
-  compliance record. A funnel may also move leads by itself after a time in a
-  stage (list_stage_rules); those moves show actor rule:<id>. Anything else you
+  compliance record. A funnel may also move leads by itself, after a time in a
+  stage or by its typed field values and checklist results
+  (list_stage_rules); those moves show actor rule:<id>. Anything else you
   learn goes in
   \`details\` (update_lead) or as a file (add_lead_attachment).
   Both may hold sensitive personal data when the business needs it; the
@@ -152,6 +161,20 @@ const STAGE_NAME = z.string().min(1).max(MAX_STAGE_NAME_LENGTH).describe('The st
 /** A typed field's value: text, number, `YYYY-MM-DD` date, boolean, option value, or option values. */
 const FIELD_VALUE = z.union([z.string(), z.number(), z.boolean(), z.array(z.string())])
 
+/** A lead's next step — ADR-0017. */
+const NEXT_STEP = z
+  .object({
+    at: z
+      .string()
+      .describe(
+        'YYYY-MM-DD for a day, or YYYY-MM-DDTHH:MM for a time that day, on the business\'s own clock ' +
+          '(its time zone setting). No seconds or offset.',
+      ),
+    note: z.string().max(MAX_NEXT_STEP_NOTE_LENGTH).nullable().optional().describe('What is owed, e.g. "Call back about start date".'),
+  })
+  .nullable()
+  .describe('The next thing promised to the lead, or null to clear it (done, or no longer owed).')
+
 const FIELD_VALUES = z
   .record(z.string().min(1), FIELD_VALUE)
   .describe('Typed values by field key, e.g. {"years": 6, "cdl_class": "a", "endorsements": ["hazmat"]}.')
@@ -227,8 +250,10 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
         'Leads newest first, with a total for paging. Filters combine. `search` is a ' +
         'full-text search over name, email, phone and the values in `fields` and `details`; it matches ' +
         'whole words and word prefixes, and is not a query language — type the words, not operators. ' +
-        'Each lead carries `stageEnteredAt` (time in stage is now minus it) and `lastContactAt` (null ' +
-        'until someone logs a contact note).',
+        'Each lead carries `stageEnteredAt` (time in stage is now minus it), `lastContactAt` (null ' +
+        'until someone logs a contact note) and `nextStep` (what is promised to the lead next, with ' +
+        '`overdue` and `due` worked out in the business\'s time zone). nextStep=due with sort=nextStep ' +
+        'is today\'s follow-up list.',
       inputSchema: {
         funnelId: FUNNEL_ID.optional().describe('Only leads in this funnel. Defaults to every funnel.'),
         stageId: z.number().int().positive().optional().describe('Only leads in this stage.'),
@@ -257,8 +282,15 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
         sort: z
           .enum(LEAD_SORTS)
           .optional()
-          .describe('created (default), stageEntered or lastContact. Leads never contacted sort last either way.'),
-        order: z.enum(['asc', 'desc']).optional().describe('desc (default) or asc.'),
+          .describe(
+            'created (default), stageEntered, lastContact or nextStep. Leads with no value for the sort ' +
+              '(never contacted, no next step) sort last either way.',
+          ),
+        order: z.enum(['asc', 'desc']).optional().describe('desc (default; asc for sort=nextStep) or asc.'),
+        nextStep: z
+          .enum(NEXT_STEP_FILTERS)
+          .optional()
+          .describe('overdue (past due), due (due today or overdue), set (has a next step) or none.'),
         fieldFilters: z
           .array(FIELD_FILTER)
           .optional()
@@ -323,6 +355,7 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
           sortField: args.sortField,
           checklist: args.checklist,
           checks: args.checks,
+          nextStep: args.nextStep,
           limit: args.limit ?? DEFAULT_PAGE_SIZE,
           offset: args.offset ?? 0,
         }),
@@ -424,7 +457,8 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
         'YYYY-MM-DD for a date, an option value for a select — or the call fails with ' +
         'invalid_field_value naming the key. `checklist` records screening results by item key ' +
         '(list_checklist_items): {"result": "pass" | "flag" | "unknown", "answer": "what you found"}, ' +
-        'or null to remove one; an answer left out keeps the one stored. The submitted answers in ' +
+        'or null to remove one; an answer left out keeps the one stored. `nextStep` sets what is promised ' +
+        'to the lead next, or null clears it. The submitted answers in ' +
         '`fields` are not editable — they are the record of what the lead actually sent.',
       inputSchema: {
         leadId: LEAD_ID,
@@ -451,6 +485,7 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
           )
           .optional()
           .describe('Checklist results to record, or null to remove, by item key.'),
+        nextStep: NEXT_STEP.optional(),
       },
       // Destructive by the spec's meaning, which is "not additive": the old
       // name, email, phone and detail values are overwritten in place and no
@@ -484,7 +519,9 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
         'edited or removed afterwards. When the note records reaching the lead — a call, email, ' +
         'text or meeting — set `contact`, which moves the lead\'s `lastContactAt`. For a contact ' +
         'that happened earlier, set `contactedAt` too; it cannot be in the future or before the ' +
-        'lead was created. A plain note is not a contact.',
+        'lead was created. A plain note is not a contact. When the note keeps or moves a promise ' +
+        '("called, call back Thursday"), set `nextStep` in the same call: null if it is done, or the new ' +
+        'one. Philo never clears a next step by itself.',
       inputSchema: {
         leadId: LEAD_ID,
         note: z.string().min(1).max(MAX_NOTE_LENGTH).describe('The note, as plain text.'),
@@ -496,6 +533,7 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
             'When the contact happened, if not now: ISO 8601 with a zone, or YYYY-MM-DD for some time ' +
               'that day (today works). Needs `contact`.',
           ),
+        nextStep: NEXT_STEP.optional(),
       },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
@@ -715,7 +753,8 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
       description:
         'Changes a field\'s label, options or intake keys; a part you leave out is unchanged. Key and ' +
         'type cannot change. Removing an option keeps the values that used it on leads, where they ' +
-        'show as not matching an option.',
+        'show as not matching an option. Removing an option a stage rule names is refused with ' +
+        'field_in_use, naming the rules.',
       inputSchema: {
         funnelId: FUNNEL_ID,
         fieldId: FIELD_ID,
@@ -747,7 +786,8 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
       title: 'Delete a typed field',
       description:
         'Deletes the definition and answers with the fields that remain. Values already on leads are ' +
-        'kept and show as extras that can be cleared; nothing a person entered is deleted.',
+        'kept and show as extras that can be cleared; nothing a person entered is deleted. Refused with ' +
+        'field_in_use, naming the rules, while a stage rule tests the field.',
       inputSchema: { funnelId: FUNNEL_ID, fieldId: FIELD_ID },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
@@ -837,7 +877,8 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
       title: 'Delete a screening checklist item',
       description:
         'Deletes the item and answers with the items that remain. Results already recorded on leads ' +
-        'are kept and shown apart; they no longer count toward checklistStatus.',
+        'are kept and shown apart; they no longer count toward checklistStatus. Refused with ' +
+        'checklist_item_in_use, naming the rules, while a stage rule tests the item.',
       inputSchema: { funnelId: FUNNEL_ID, itemId: CHECKLIST_ITEM_ID },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
@@ -847,32 +888,74 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
   server.registerTool(
     'list_stage_rules',
     {
-      title: 'List a funnel\'s stage-timer rules',
+      title: 'List a funnel\'s stage rules',
       description:
-        'The automatic moves a funnel defines: after `hours` in fromStageId (time_in_stage), or `hours` ' +
-        'without contact counted from the later of the last contact and the stage entry (no_contact), ' +
-        'a lead moves to toStageId. A move made by a rule shows on the timeline with actor rule:<id>.',
+        'The automatic moves a funnel defines. A lead in fromStageId moves to toStageId once every ' +
+        'condition holds: the time condition if there is one (`hours` in the stage for time_in_stage, ' +
+        'or `hours` without contact counted from the later of the last contact and the stage entry for ' +
+        'no_contact), and every one of `answers`, conditions on its typed field values and checklist ' +
+        'results. A rule with no time condition moves a lead within a minute of its answers fitting. ' +
+        'A move made by a rule shows on the timeline with actor rule:<id>.',
       inputSchema: { funnelId: FUNNEL_ID },
       annotations: { readOnlyHint: true },
     },
     (args) => call('rules', () => philo.funnels.rules.list(args.funnelId)),
   )
 
+  const FIELD_ANSWER = z
+    .object({
+      field: z.string().describe('A field key, from list_fields.'),
+      op: z.enum(FIELD_ANSWER_OPS),
+      value: z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]).optional(),
+    })
+    .describe(
+      'A condition on a typed field. Every type takes set and empty (no value). text: eq (exact). ' +
+        'number: eq, gt, gte, lt, lte. date: eq, before, onOrBefore, after, onOrAfter, with a ' +
+        'YYYY-MM-DD value. boolean: eq. select: in, multi_select: includes (any of), both with a list ' +
+        'of option values.',
+    )
+
+  const CHECKLIST_ANSWER = z
+    .object({ checklist: z.enum(CHECKLIST_ANSWER_STATUSES) })
+    .describe('The overall checklist result: pass, flag or pending.')
+  const CHECK_ANSWER = z
+    .object({
+      check: z.string().describe('A checklist item key, from list_checklist_items.'),
+      result: z.enum(CHECKLIST_RESULTS),
+    })
+    .describe('One checklist item\'s result; unknown also matches an item with no result yet.')
+
   const RULE_SHAPE = {
     fromStageId: STAGE_ID.describe('The stage the rule watches.'),
-    condition: z.enum(RULE_CONDITIONS).describe('time_in_stage, or no_contact (no contact logged for `hours`).'),
-    hours: z.number().int().min(1).max(MAX_RULE_HOURS),
+    condition: z
+      .enum(RULE_CONDITIONS)
+      .nullable()
+      .describe('time_in_stage, or no_contact (no contact logged for `hours`). Null, or left out, for a rule that tests only answers.'),
+    hours: z.number().int().min(1).max(MAX_RULE_HOURS).nullable().describe('With condition; null without it.'),
+    answers: z
+      .array(z.union([FIELD_ANSWER, CHECKLIST_ANSWER, CHECK_ANSWER]))
+      .max(MAX_RULE_ANSWERS)
+      .describe(
+        'Conditions on typed field values and checklist results, all of which must hold. A rule needs a time condition, answers, or both.',
+      ),
     toStageId: STAGE_ID.describe('Where the lead moves. Another stage of the same funnel.'),
   }
 
   server.registerTool(
     'create_stage_rule',
     {
-      title: 'Add a stage-timer rule',
+      title: 'Add a stage rule',
       description:
         'Adds a rule, always disabled. It applies to leads already in its stage, so before enabling it ' +
         'call preview_stage_rule and show the person who would move.',
-      inputSchema: { funnelId: FUNNEL_ID, ...RULE_SHAPE },
+      inputSchema: {
+        funnelId: FUNNEL_ID,
+        fromStageId: RULE_SHAPE.fromStageId,
+        condition: RULE_SHAPE.condition.optional(),
+        hours: RULE_SHAPE.hours.optional(),
+        answers: RULE_SHAPE.answers.optional(),
+        toStageId: RULE_SHAPE.toStageId,
+      },
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     ({ funnelId, ...rule }) => call('rule', () => philo.funnels.rules.create(funnelId, rule)),
@@ -881,11 +964,11 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
   server.registerTool(
     'preview_stage_rule',
     {
-      title: 'Preview a stage-timer rule',
+      title: 'Preview a stage rule',
       description:
         'Who the rule would move right now: `total`, and the leads longest in the stage first. Changes ' +
-        'nothing. Pass any of fromStageId, condition, hours or toStageId to preview an edit before ' +
-        'saving it.',
+        'nothing. Pass any of fromStageId, condition, hours, answers or toStageId to preview an edit ' +
+        'before saving it.',
       inputSchema: { funnelId: FUNNEL_ID, ruleId: RULE_ID, ...partialShape() },
       annotations: { readOnlyHint: true },
     },
@@ -895,12 +978,13 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
   server.registerTool(
     'enable_stage_rule',
     {
-      title: 'Turn on a stage-timer rule',
+      title: 'Turn on a stage rule',
       description:
-        'Turns the rule on; it starts moving leads within a minute, including leads already past its ' +
-        'condition. Show the person the preview_stage_rule result first and pass its `total` as ' +
+        'Turns the rule on; it starts moving leads within a minute, including leads already meeting its ' +
+        'conditions. Show the person the preview_stage_rule result first and pass its `total` as ' +
         'expectedCount, once they agree. Refused with preview_changed (and the new count) if more leads ' +
-        'would move now than that: preview again.',
+        'would move now than that: preview again. Refused with rule_cycle (naming the rules) if a rule ' +
+        'with no time condition would close a loop of such rules: give one of them a time condition.',
       inputSchema: { funnelId: FUNNEL_ID, ruleId: RULE_ID, expectedCount: z.number().int().min(0) },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     },
@@ -910,11 +994,11 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
   server.registerTool(
     'update_stage_rule',
     {
-      title: 'Change or turn off a stage-timer rule',
+      title: 'Change or turn off a stage rule',
       description:
-        'Changes stages, condition or hours, or turns the rule off with enabled: false. To turn it on, ' +
-        'use enable_stage_rule. Changing what an enabled rule tests needs expectedCount, the total ' +
-        'preview_stage_rule showed for the edit.',
+        'Changes stages, the time condition (condition: null drops it) or answers (the whole list), or ' +
+        'turns the rule off with enabled: false. To turn it on, use enable_stage_rule. Changing what an ' +
+        'enabled rule tests needs expectedCount, the total preview_stage_rule showed for the edit.',
       inputSchema: {
         funnelId: FUNNEL_ID,
         ruleId: RULE_ID,
@@ -930,7 +1014,7 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
   server.registerTool(
     'delete_stage_rule',
     {
-      title: 'Delete a stage-timer rule',
+      title: 'Delete a stage rule',
       description: 'Deletes the rule and answers with the rules that remain. Moves it already made stay.',
       inputSchema: { funnelId: FUNNEL_ID, ruleId: RULE_ID },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
@@ -943,6 +1027,7 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
       fromStageId: RULE_SHAPE.fromStageId.optional(),
       condition: RULE_SHAPE.condition.optional(),
       hours: RULE_SHAPE.hours.optional(),
+      answers: RULE_SHAPE.answers.optional(),
       toStageId: RULE_SHAPE.toStageId.optional(),
     }
   }
@@ -1021,6 +1106,7 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
 
   registerFunnelTools(server, philo)
   registerWebhookTools(server, philo)
+  registerConversionTools(server, philo)
 
   return server
 }
@@ -1063,6 +1149,10 @@ export const ADMIN_TOOLS: ReadonlySet<string> = new Set([
   'update_webhook',
   'test_webhook',
   'delete_webhook',
+  'create_conversion_connection',
+  'update_conversion_connection',
+  'test_conversion_connection',
+  'delete_conversion_connection',
 ])
 
 /**
@@ -1246,5 +1336,123 @@ function registerWebhookTools(server: McpServer, philo: PhiloClient): void {
       await philo.webhooks.delete(args.webhookId)
       return args.webhookId
     }),
+  )
+}
+
+const CONNECTION_ID = z.number().int().positive().describe('The connection id, from list_conversion_connections.')
+const INTAKE_KEY = z.string().max(MAX_CONVERSION_INTAKE_KEY_LENGTH)
+
+/** The settings every provider shares, all optional: on update a key left out keeps its value. */
+const CONNECTION_SHAPE = {
+  config: z
+    .record(z.string(), z.unknown())
+    .optional()
+    .describe('The platform account. Meta: { datasetId: "<pixel id>", testEventCode?: "<Events Manager test code>" }.'),
+  secret: z
+    .record(z.string(), z.unknown())
+    .nullable()
+    .optional()
+    .describe('Credentials, never answered back. Meta: { accessToken: "<Conversions API token>" }. Null clears them.'),
+  stageEvents: z
+    .array(
+      z.object({
+        stageId: STAGE_ID,
+        eventName: z
+          .string()
+          .max(MAX_META_EVENT_NAME_LENGTH)
+          .optional()
+          .describe('What the platform calls it. Left out: the stage name.'),
+      }),
+    )
+    .optional()
+    .describe('The stages reported when a lead enters them. Replaces the whole list.'),
+  clickIdKeys: z
+    .record(z.string(), INTAKE_KEY)
+    .optional()
+    .describe('Platform id type to the intake key in `fields` that holds it. Meta: lead_id (Instant Forms leadgen id), fbc.'),
+  sendContact: z.boolean().optional().describe('Add SHA-256 hashes of email and phone. Default true.'),
+  requirePlatformId: z
+    .boolean()
+    .optional()
+    .describe('Send only leads carrying an id this platform issued. Default true; turning it off reports every lead.'),
+  consentKey: INTAKE_KEY.optional().describe('Intake key whose answer must be true for a lead to be sent. Empty: not checked.'),
+  phoneCountryCode: z.string().max(5).optional().describe('Calling code for a phone written without +, e.g. "1". Empty: not sent.'),
+}
+
+/**
+ * Conversion tracking — ADR-0015: stage changes reported to an ad platform as
+ * platform ids and hashed email and phone, opt-in per funnel.
+ */
+function registerConversionTools(server: McpServer, philo: PhiloClient): void {
+  server.registerTool(
+    'list_conversion_connections',
+    {
+      title: 'List a funnel\'s ad-platform connections',
+      description:
+        'Which ad platforms this funnel reports stage changes to, which stages, whether each is on, and ' +
+        'how its last call went. Credentials are never listed, only hasSecret.',
+      inputSchema: { funnelId: FUNNEL_ID },
+      annotations: { readOnlyHint: true },
+    },
+    (args) => call('connections', () => philo.funnels.conversions.list(args.funnelId)),
+  )
+
+  server.registerTool(
+    'create_conversion_connection',
+    {
+      title: 'Connect a funnel to an ad platform',
+      description:
+        'Adds a connection, always off. Once on, each lead entering a listed stage is sent to the platform ' +
+        'as its platform ids and SHA-256 hashes of email and phone; names, details and field values never ' +
+        'are. Hashed contact details are still personal data: confirm with the person before turning it on ' +
+        'with update_conversion_connection. Sent events cannot be taken back.',
+      inputSchema: { funnelId: FUNNEL_ID, provider: z.enum(CONVERSION_PROVIDERS), ...CONNECTION_SHAPE },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    ({ funnelId, ...connection }) => call('connection', () => philo.funnels.conversions.create(funnelId, connection)),
+  )
+
+  server.registerTool(
+    'update_conversion_connection',
+    {
+      title: 'Change or turn on an ad-platform connection',
+      description:
+        'Changes settings, or turns it on or off with `enabled`. Turning on needs credentials and at least ' +
+        'one stage, and starts sending from the next stage change: nothing already past is sent. Changing ' +
+        'the account in config clears credentials unless secret comes with it.',
+      inputSchema: {
+        funnelId: FUNNEL_ID,
+        connectionId: CONNECTION_ID,
+        enabled: z.boolean().optional(),
+        ...CONNECTION_SHAPE,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    ({ funnelId, connectionId, ...patch }) =>
+      call('connection', () => philo.funnels.conversions.update(funnelId, connectionId, patch)),
+  )
+
+  server.registerTool(
+    'test_conversion_connection',
+    {
+      title: 'Test an ad-platform connection',
+      description:
+        'One call to the platform now. Meta: with a testEventCode set, sends a test event to Events Manager\'s ' +
+        'Test Events tab; without one, checks the token can read the dataset. Answers with how it went.',
+      inputSchema: { funnelId: FUNNEL_ID, connectionId: CONNECTION_ID },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    },
+    (args) => call('outcome', () => philo.funnels.conversions.test(args.funnelId, args.connectionId)),
+  )
+
+  server.registerTool(
+    'delete_conversion_connection',
+    {
+      title: 'Disconnect an ad platform',
+      description: 'Deletes the connection and drops what is waiting to send. What the platform already received stays there.',
+      inputSchema: { funnelId: FUNNEL_ID, connectionId: CONNECTION_ID },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    },
+    (args) => call('connections', () => philo.funnels.conversions.delete(args.funnelId, args.connectionId)),
   )
 }

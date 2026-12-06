@@ -128,8 +128,14 @@ export const stageRules = sqliteTable(
     fromStageId: integer('from_stage_id')
       .notNull()
       .references(() => stages.id, { onDelete: 'cascade' }),
-    condition: text('condition', { enum: ['time_in_stage', 'no_contact'] }).notNull(),
-    hours: integer('hours').notNull(),
+    /**
+     * The time condition, optional since ADR-0016: `condition` and `hours` are
+     * both set or both null, and a rule with neither tests only its answers.
+     */
+    condition: text('condition', { enum: ['time_in_stage', 'no_contact'] }),
+    hours: integer('hours'),
+    /** Answer conditions, all of which must hold — ADR-0016. A JSON list. */
+    answers: text('answers').notNull().default('[]'),
     toStageId: integer('to_stage_id')
       .notNull()
       .references(() => stages.id, { onDelete: 'cascade' }),
@@ -138,7 +144,12 @@ export const stageRules = sqliteTable(
     /** Who created it, in the timeline's words. */
     actor: text('actor').notNull(),
   },
-  (table) => [index('stage_rules_pipeline_idx').on(table.pipelineId), index('stage_rules_from_stage_idx').on(table.fromStageId)],
+  (table) => [
+    index('stage_rules_pipeline_idx').on(table.pipelineId),
+    index('stage_rules_from_stage_idx').on(table.fromStageId),
+    check('stage_rules_answers_json', sql`json_valid(${table.answers})`),
+    check('stage_rules_time_pair', sql`(${table.condition} IS NULL) = (${table.hours} IS NULL)`),
+  ],
 )
 
 export const intakeForms = sqliteTable('intake_forms', {
@@ -191,6 +202,14 @@ export const leads = sqliteTable(
      */
     lastContactAt: timestamp('last_contact_at'),
     /**
+     * The next thing promised to the lead — ADR-0017: local wall-clock text in
+     * the instance's time zone, `YYYY-MM-DD` (a day) or `YYYY-MM-DDTHH:MM` (a
+     * time that day). Null when nothing is owed. ISO text sorts as stored.
+     */
+    nextStepAt: text('next_step_at'),
+    /** A short note on the next step, up to 200 characters. Null without `next_step_at`. */
+    nextStepNote: text('next_step_note'),
+    /**
      * Typed values for the fields the lead's funnel defines, keyed by field key
      * — ADR-0014. The service checks types; the database only that it is JSON.
      * Its `json_valid` CHECK is on the column itself, written by hand in
@@ -214,6 +233,7 @@ export const leads = sqliteTable(
     index('leads_current_stage_idx').on(table.currentStageId),
     index('leads_stage_entered_at_idx').on(table.stageEnteredAt),
     index('leads_last_contact_at_idx').on(table.lastContactAt),
+    index('leads_next_step_at_idx').on(table.nextStepAt),
     index('leads_created_at_idx').on(table.createdAt),
     index('leads_email_idx').on(table.email),
     index('leads_is_spam_idx').on(table.isSpam),
@@ -246,6 +266,7 @@ export const leadEvents = sqliteTable(
         'attachment_removed',
         'fields_changed',
         'checklist_updated',
+        'next_step_changed',
       ],
     }).notNull(),
     payload: text('payload').notNull().default('{}'),
@@ -523,3 +544,42 @@ export const webhooks = sqliteTable('webhooks', {
   lastStatus: integer('last_status'),
   lastError: text('last_error'),
 })
+
+/**
+ * A funnel's link to one ad platform account — ADR-0015. Off when created. The
+ * provider is code, never configuration: `provider` names an adapter shipped in
+ * this release. `secret` holds the adapter's credentials, kept as-is because
+ * sending needs them, and never listed.
+ */
+export const conversionConnections = sqliteTable(
+  'conversion_connections',
+  {
+    id: id(),
+    pipelineId: integer('pipeline_id')
+      .notNull()
+      .references(() => pipelines.id, { onDelete: 'cascade' }),
+    provider: text('provider').notNull(),
+    enabled: integer('enabled', { mode: 'boolean' }).notNull().default(false),
+    /** JSON object: the adapter's non-secret settings, such as an account id. */
+    config: text('config').notNull().default('{}'),
+    /** JSON object of the adapter's credentials, or null when none are set. */
+    secret: text('secret'),
+    /** JSON array of `{ stageId, eventName }`: the stages reported, and what each is called. */
+    stageEvents: text('stage_events').notNull().default('[]'),
+    /** JSON object: the adapter's id type to the intake key in `fields` that holds it. */
+    clickIdKeys: text('click_id_keys').notNull().default('{}'),
+    sendContact: integer('send_contact', { mode: 'boolean' }).notNull().default(true),
+    requirePlatformId: integer('require_platform_id', { mode: 'boolean' }).notNull().default(true),
+    /** Intake key whose answer must be true for a lead to be sent. Empty: not checked. */
+    consentKey: text('consent_key').notNull().default(''),
+    /** Calling code for a phone written without `+`. Empty: such a number is not sent. */
+    phoneCountryCode: text('phone_country_code').notNull().default(''),
+    actor: text('actor').notNull(),
+    createdAt: createdAt(),
+    lastAttemptAt: timestamp('last_attempt_at'),
+    /** The HTTP status; null when there was none — a timeout or a refused connection. */
+    lastStatus: integer('last_status'),
+    lastError: text('last_error'),
+  },
+  (table) => [uniqueIndex('conversion_connections_pipeline_provider_idx').on(table.pipelineId, table.provider)],
+)

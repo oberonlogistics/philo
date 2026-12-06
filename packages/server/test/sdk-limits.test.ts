@@ -6,12 +6,16 @@ import * as templates from '../src/email/templates.ts'
 import * as funnels from '../src/funnels/service.ts'
 import * as attachments from '../src/leads/attachments.ts'
 import * as leads from '../src/leads/service.ts'
+import * as nextStep from '../src/leads/next-step.ts'
 import * as stages from '../src/stages/service.ts'
 import * as feed from '../src/events/feed.ts'
 import * as fields from '../src/fields/service.ts'
 import * as checklist from '../src/checklist/service.ts'
 import * as rules from '../src/rules/service.ts'
+import * as ruleAnswers from '../src/rules/answers.ts'
 import * as webhooks from '../src/webhooks/service.ts'
+import * as conversions from '../src/conversions/service.ts'
+import * as meta from '../src/conversions/meta.ts'
 import * as intake from '../src/intake/payload.ts'
 import * as people from '../src/users/routes.ts'
 import * as sdk from '../../sdk/src/limits.ts'
@@ -34,6 +38,9 @@ describe('limits mirror the server', () => {
       MAX_TIMER_HOURS: sdk.MAX_TIMER_HOURS,
       LEAD_EVENT_TYPES: sdk.LEAD_EVENT_TYPES,
       LEAD_SORTS: sdk.LEAD_SORTS,
+      MAX_NEXT_STEP_NOTE_LENGTH: sdk.MAX_NEXT_STEP_NOTE_LENGTH,
+      MAX_NEXT_STEP_YEARS: sdk.MAX_NEXT_STEP_YEARS,
+      NEXT_STEP_FILTERS: sdk.NEXT_STEP_FILTERS,
       MAX_FIELD_VALUES_BYTES: sdk.MAX_FIELD_VALUES_BYTES,
       FIELD_TYPES: sdk.FIELD_TYPES,
       MAX_FIELDS: sdk.MAX_FIELDS,
@@ -52,6 +59,9 @@ describe('limits mirror the server', () => {
       MAX_RULES: sdk.MAX_RULES,
       MAX_RULE_HOURS: sdk.MAX_RULE_HOURS,
       RULE_PREVIEW_LIMIT: sdk.RULE_PREVIEW_LIMIT,
+      MAX_RULE_ANSWERS: sdk.MAX_RULE_ANSWERS,
+      FIELD_ANSWER_OPS: sdk.FIELD_ANSWER_OPS,
+      CHECKLIST_ANSWER_STATUSES: sdk.CHECKLIST_ANSWER_STATUSES,
       MAX_ATTACHMENT_BYTES: sdk.MAX_ATTACHMENT_BYTES,
       MAX_ATTACHMENT_FILENAME_LENGTH: sdk.MAX_ATTACHMENT_FILENAME_LENGTH,
       MAX_STAGE_NAME_LENGTH: sdk.MAX_STAGE_NAME_LENGTH,
@@ -68,6 +78,9 @@ describe('limits mirror the server', () => {
       MAX_WEBHOOK_URL_LENGTH: sdk.MAX_WEBHOOK_URL_LENGTH,
       MAX_AUTH_HEADER_NAME_LENGTH: sdk.MAX_AUTH_HEADER_NAME_LENGTH,
       MAX_AUTH_HEADER_VALUE_LENGTH: sdk.MAX_AUTH_HEADER_VALUE_LENGTH,
+      CONVERSION_PROVIDERS: sdk.CONVERSION_PROVIDERS,
+      MAX_CONVERSION_INTAKE_KEY_LENGTH: sdk.MAX_CONVERSION_INTAKE_KEY_LENGTH,
+      MAX_META_EVENT_NAME_LENGTH: sdk.MAX_META_EVENT_NAME_LENGTH,
       CHANGE_TYPES: sdk.CHANGE_TYPES,
       HONEYPOT_FIELD: sdk.HONEYPOT_FIELD,
     }).toEqual({
@@ -84,6 +97,9 @@ describe('limits mirror the server', () => {
       MAX_TIMER_HOURS: leads.MAX_TIMER_HOURS,
       LEAD_EVENT_TYPES: leads.LEAD_EVENT_TYPES,
       LEAD_SORTS: leads.LEAD_SORTS,
+      MAX_NEXT_STEP_NOTE_LENGTH: nextStep.MAX_NEXT_STEP_NOTE_LENGTH,
+      MAX_NEXT_STEP_YEARS: nextStep.MAX_NEXT_STEP_YEARS,
+      NEXT_STEP_FILTERS: nextStep.NEXT_STEP_FILTERS,
       MAX_FIELD_VALUES_BYTES: leads.MAX_FIELD_VALUES_BYTES,
       FIELD_TYPES: fields.FIELD_TYPES,
       MAX_FIELDS: fields.MAX_FIELDS,
@@ -102,6 +118,9 @@ describe('limits mirror the server', () => {
       MAX_RULES: rules.MAX_RULES,
       MAX_RULE_HOURS: rules.MAX_RULE_HOURS,
       RULE_PREVIEW_LIMIT: rules.RULE_PREVIEW_LIMIT,
+      MAX_RULE_ANSWERS: ruleAnswers.MAX_RULE_ANSWERS,
+      FIELD_ANSWER_OPS: ruleAnswers.FIELD_ANSWER_OPS,
+      CHECKLIST_ANSWER_STATUSES: ruleAnswers.CHECKLIST_ANSWER_STATUSES,
       MAX_ATTACHMENT_BYTES: attachments.MAX_ATTACHMENT_BYTES,
       MAX_ATTACHMENT_FILENAME_LENGTH: attachments.MAX_ATTACHMENT_FILENAME_LENGTH,
       MAX_STAGE_NAME_LENGTH: stages.MAX_STAGE_NAME_LENGTH,
@@ -118,6 +137,9 @@ describe('limits mirror the server', () => {
       MAX_WEBHOOK_URL_LENGTH: webhooks.MAX_WEBHOOK_URL_LENGTH,
       MAX_AUTH_HEADER_NAME_LENGTH: webhooks.MAX_AUTH_HEADER_NAME_LENGTH,
       MAX_AUTH_HEADER_VALUE_LENGTH: webhooks.MAX_AUTH_HEADER_VALUE_LENGTH,
+      CONVERSION_PROVIDERS: conversions.PROVIDER_IDS,
+      MAX_CONVERSION_INTAKE_KEY_LENGTH: conversions.MAX_INTAKE_KEY_LENGTH,
+      MAX_META_EVENT_NAME_LENGTH: meta.MAX_EVENT_NAME_LENGTH,
       CHANGE_TYPES: feed.CHANGE_TYPES,
       HONEYPOT_FIELD: intake.HONEYPOT_FIELD,
     })

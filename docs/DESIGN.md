@@ -126,7 +126,13 @@ Full rationale for the generality decision:
   ([ADR-0014](adr/0014-typed-fields-checklists-stage-timers.md)):
   `stage_entered_at`, set with every insert and stage change, and
   `last_contact_at`, moved forward only by a note logged as a contact (`call`,
-  `email`, `text`, `meeting`), which may be backdated.
+  `email`, `text`, `meeting`), which may be backdated. A next step
+  ([ADR-0017](adr/0017-next-step-date.md)): `next_step_at`, local wall-clock
+  text in the instance's time zone (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM`), and
+  `next_step_note` (200 characters), both null when nothing is owed. Any user
+  sets or clears it, also from a contact note in the same write; Philo never
+  clears it by itself. Whether it is due or overdue is computed on read
+  against the `schedule.timezone` setting (default UTC), never stored.
 - **`lead_attachments`** / **`lead_attachment_blobs`** — files on a lead:
   metadata (`id`, `lead_id`, `filename`, `content_type`, `size`, `sha256`,
   `created_at`, `actor`) apart from the bytes, both in SQLite. 10 MB per
@@ -136,7 +142,7 @@ Full rationale for the generality decision:
 - **`lead_events`** — append-only unified timeline: `id`, `lead_id`, `type`
   (`created` | `stage_changed` | `note_added` | `email_sent` |
   `details_changed` | `fields_changed` | `checklist_updated` | `attachment_added` |
-  `attachment_removed`), `payload`
+  `attachment_removed` | `next_step_changed`), `payload`
   (JSON), `actor` (user/API key/OAuth client/form/rule), `created_at`. Written in the same
   transaction as the mutation it records. Events are a log, never the source
   of truth — nothing replays them; on disagreement the lead row wins.
@@ -159,12 +165,18 @@ Full rationale for the generality decision:
   `created_at`. Up to 100 per funnel; none seeded. Deleting one keeps the
   results on leads, shown apart. A working aid, not a compliance record: no
   sign-off, lock or retention rule.
-- **`stage_rules`** — a funnel's stage-timer rules (ADR-0014): `id`,
+- **`stage_rules`** — a funnel's stage rules (ADR-0014, ADR-0016): `id`,
   `pipeline_id`, `from_stage_id`, `condition` (`time_in_stage` |
-  `no_contact`), `hours` (1 to 8,760), `to_stage_id`, `enabled`, `created_at`,
-  `actor`. Up to 20 per funnel. Created disabled and enabled only against a
+  `no_contact`, or null), `hours` (1 to 8,760, null with `condition`),
+  `answers` (JSON list of up to 10 conditions on field values and checklist
+  results), `to_stage_id`,
+  `enabled`, `created_at`, `actor`. Up to 20 per funnel. A rule tests a time
+  condition, answers, or both. Created disabled and enabled only against a
   preview's count; an in-process sweep every minute moves due leads as
-  `rule:<id>`. A stage a rule names will not delete (`409 stage_in_use`).
+  `rule:<id>`. Enabling a rule with no time condition that would close a loop
+  of such rules is refused (`409 rule_cycle`). A stage a rule names will not
+  delete (`409 stage_in_use`), nor will a field or select option it names
+  (`409 field_in_use`), nor a checklist item (`409 checklist_item_in_use`).
 - **`stages`** — `id`, `pipeline_id`, `name`, `position`, `is_terminal`.
   User-definable in the app: create, rename, reorder, delete-if-empty.
   Transitions are unrestricted — any stage to any stage. First boot seeds
@@ -222,7 +234,9 @@ actor only. No soft delete, undo window, bulk delete or retention schedule.
 Copies already sent out are not reached: a webhook receiver (ADR-0010) holds
 whatever lead events it was delivered, details included. Deleting sends
 `lead.deleted` so a receiver can drop its own copy, and a delivery still
-waiting to retry is dropped rather than re-sending the deleted lead.
+waiting to retry is dropped rather than re-sending the deleted lead. The same
+holds for ad platforms (ADR-0015): conversions waiting to send or retry are
+dropped, and what a platform already received, hashed, stays with it.
 
 Gone from the tables is not gone from the file. Three things, all of them
 needed (measured: drop any one and the deleted values can still be read out of
@@ -359,6 +373,45 @@ Full rationale: [ADR-0010](adr/0010-change-feed-and-webhooks.md).
   API.
 - These are an integration surface, not a third notification channel: email
   stays the guaranteed path for a new lead (ADR-0004).
+
+## Conversion tracking
+
+Full rationale: [ADR-0015](adr/0015-conversion-tracking-integrations.md).
+
+- **A third consumer of the change feed**, in `packages/server/src/conversions`.
+  A funnel's admin adds a connection to an ad platform account
+  (`/funnels/{id}/conversions`), lists the stages to report, and turns it on.
+  Each lead entering a listed stage, by any actor including a rule, becomes one
+  conversion, gathered for 5 seconds per connection and sent in a batch.
+- **What may be read is fixed in the core** (`dispatch.ts`), not by adapters or
+  settings: the platform's own ids from the intake keys the connection names,
+  SHA-256 hashes of `leads.email` (trimmed, lowercased) and `leads.phone` (E.164
+  digits; a number without `+` gets the connection's country code, or is not
+  sent), a hash of a per-instance salt and the lead id as the external id, and
+  the consent answer if a consent key is named. Names, `details`, typed field
+  values, checklist answers, attachments, IP addresses and user agents are never
+  sent. By default a lead without an id the platform issued is skipped.
+- **Delivery** follows webhooks: a failure is retried twice (10 s, 60 s) unless
+  the adapter says it is permanent, a retry is dropped once the lead is deleted
+  or the conversion is past the platform's maximum age, and nothing survives a
+  restart. The last outcome and counts since boot are on the connection.
+- **Credentials** are stored as-is in `conversion_connections.secret`, written
+  by admins and never answered back, and cleared when the account in `config`
+  changes.
+- **Providers are code.** Meta (`meta.ts`): `config` is `{ datasetId,
+  testEventCode }`, `secret` is `{ accessToken }`, ids are `lead_id` (15–17
+  digits) and `fbc`. Events go to `graph.facebook.com/<META_GRAPH_VERSION>/<dataset>/events`
+  with `action_source: "system_generated"` and `custom_data: { event_source:
+  "crm", lead_event_source: "Philo" }`, up to 1,000 per batch, at most 7 days
+  old. Test sends a `PhiloTest` event when a test code is set, and otherwise
+  checks the token can read the dataset.
+- **The PWA** puts it under Funnel settings, Ad tracking: connect with a
+  dataset ID and token, tick the stages to report and name their events, set
+  the intake keys for Meta's ids, and turn it on through a confirm that says
+  what will be shared. It shows the last outcome and the counts, and a Test
+  button. The token field never shows the saved value.
+- **Erasure** drops what is waiting for a deleted lead. What a platform already
+  received stays there; none of these APIs can take an event back.
 
 ## Email
 
@@ -549,6 +602,10 @@ MVP tool set:
   `delete_stage_rule` (ADR-0014; all but the list admin-only)
 - **Webhooks:** `list_webhooks`, `create_webhook`, `update_webhook` (the auth
   header only), `test_webhook`, `delete_webhook` (ADR-0010, ADR-0011)
+- **Conversion tracking:** `list_conversion_connections`,
+  `create_conversion_connection`, `update_conversion_connection`,
+  `test_conversion_connection`, `delete_conversion_connection` (ADR-0015; all
+  but the list admin-only)
 - **Stages:** `list_stages`, `create_stage`, `update_stage` (rename,
   terminal flag), `reorder_stages` (whole funnel), `delete_stage` (empty,
   non-last stages only) — scoped by an optional `funnelId`

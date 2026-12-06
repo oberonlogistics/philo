@@ -18,6 +18,7 @@ import type {
   ChangeEvent,
   EmailSettings,
   EmailSettingsPatch,
+  ScheduleSettings,
   EmailTemplate,
   EmailTemplateDraft,
   EmailTemplatePatch,
@@ -37,6 +38,10 @@ import type {
   LiveNotification,
   LeadPage,
   LeadQuery,
+  ConversionConnection,
+  ConversionConnectionInput,
+  ConversionOutcome,
+  NewConversionConnection,
   NewLead,
   NewWebhook,
   NewWebhookResult,
@@ -86,6 +91,7 @@ function leadQueryString(query: LeadQuery): string {
   if (query.fieldIssues !== undefined) params.set('fieldIssues', String(query.fieldIssues))
   if (query.checklist !== undefined) params.set('checklist', query.checklist)
   for (const check of query.checks ?? []) params.set(`check.${check.key}`, check.result)
+  if (query.nextStep !== undefined) params.set('nextStep', query.nextStep)
   if (query.sortField !== undefined) params.set('sort', `field:${query.sortField}`)
   else if (query.sort !== undefined) params.set('sort', query.sort)
   if (query.order !== undefined) params.set('order', query.order)
@@ -183,6 +189,7 @@ export class PhiloClient {
         ...(body.contactedAt === undefined
           ? {}
           : { contactedAt: body.contactedAt instanceof Date ? body.contactedAt.toISOString() : body.contactedAt }),
+        ...(body.nextStep === undefined ? {} : { nextStep: body.nextStep }),
       })
     },
 
@@ -347,11 +354,13 @@ export class PhiloClient {
     },
 
     /**
-     * A funnel's stage-timer rules — ADR-0014. Reading is open to everyone; the
-     * rest needs an admin. A rule is created disabled: preview it, show the
-     * person who would move, then enable it with the total they saw. `enable`
-     * fails with `preview_changed` (409, with the new `count`) when more leads
-     * would move than that.
+     * A funnel's stage rules — ADR-0014 and ADR-0016. Reading is open to
+     * everyone; the rest needs an admin. A rule is created disabled: preview
+     * it, show the person who would move, then enable it with the total they
+     * saw. `enable` fails with `preview_changed` (409, with the new `count`)
+     * when more leads would move than that, and with `rule_cycle` (409, naming
+     * the `rules`) when a rule with no time condition would close a loop of
+     * such rules.
      */
     rules: {
       list: async (funnelId: number, signal?: AbortSignal): Promise<StageRule[]> => {
@@ -384,6 +393,63 @@ export class PhiloClient {
       delete: async (funnelId: number, ruleId: number): Promise<StageRule[]> => {
         const body = await this.#http.request<{ rules: StageRule[] }>('DELETE', `${API}/funnels/${funnelId}/rules/${ruleId}`)
         return body.rules
+      },
+    },
+
+    /**
+     * A funnel's ad-platform conversion tracking — ADR-0015. Reading is open to
+     * everyone, without credentials; the rest needs an admin.
+     */
+    conversions: {
+      list: async (funnelId: number, signal?: AbortSignal): Promise<ConversionConnection[]> => {
+        const body = await this.#http.request<{ connections: ConversionConnection[] }>(
+          'GET',
+          `${API}/funnels/${funnelId}/conversions`,
+          undefined,
+          signal,
+        )
+        return body.connections
+      },
+
+      /** Created off. */
+      create: async (funnelId: number, connection: NewConversionConnection): Promise<ConversionConnection> => {
+        const body = await this.#http.request<{ connection: ConversionConnection }>(
+          'POST',
+          `${API}/funnels/${funnelId}/conversions`,
+          connection,
+        )
+        return body.connection
+      },
+
+      update: async (
+        funnelId: number,
+        connectionId: number,
+        patch: ConversionConnectionInput,
+      ): Promise<ConversionConnection> => {
+        const body = await this.#http.request<{ connection: ConversionConnection }>(
+          'PATCH',
+          `${API}/funnels/${funnelId}/conversions/${connectionId}`,
+          patch,
+        )
+        return body.connection
+      },
+
+      /** One call to the platform now. A refused one still answers, with `ok: false`. */
+      test: async (funnelId: number, connectionId: number): Promise<ConversionOutcome> => {
+        const body = await this.#http.request<{ outcome: ConversionOutcome }>(
+          'POST',
+          `${API}/funnels/${funnelId}/conversions/${connectionId}/test`,
+        )
+        return body.outcome
+      },
+
+      /** Drops whatever is waiting to send. Answers with the remaining connections. */
+      delete: async (funnelId: number, connectionId: number): Promise<ConversionConnection[]> => {
+        const body = await this.#http.request<{ connections: ConversionConnection[] }>(
+          'DELETE',
+          `${API}/funnels/${funnelId}/conversions/${connectionId}`,
+        )
+        return body.connections
       },
     },
   }
@@ -431,6 +497,25 @@ export class PhiloClient {
     delete: async (id: number): Promise<StageRecord[]> => {
       const body = await this.#http.request<{ stages: StageRecord[] }>('DELETE', `${API}/stages/${id}`)
       return body.stages
+    },
+  }
+
+  /** The business's clock — ADR-0017. Admin only. */
+  readonly scheduleSettings = {
+    get: async (signal?: AbortSignal): Promise<ScheduleSettings> => {
+      const body = await this.#http.request<{ settings: ScheduleSettings }>(
+        'GET',
+        `${API}/settings/schedule`,
+        undefined,
+        signal,
+      )
+      return body.settings
+    },
+
+    /** An IANA zone name, such as `America/Chicago`; refused with `invalid_timezone` otherwise. */
+    update: async (patch: Partial<ScheduleSettings>): Promise<ScheduleSettings> => {
+      const body = await this.#http.request<{ settings: ScheduleSettings }>('PATCH', `${API}/settings/schedule`, patch)
+      return body.settings
     },
   }
 

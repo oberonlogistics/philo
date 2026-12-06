@@ -17,6 +17,9 @@ import {
   type ChangeEvent,
   type ChecklistItem,
   type ChecklistPatchEntry,
+  type ConversionConnection,
+  type ConversionConnectionInput,
+  type ConversionOutcome,
   type EmailSettings,
   type EmailSettingsPatch,
   type EmailTemplate,
@@ -37,6 +40,9 @@ import {
   type LeadPage,
   type LeadSort,
   type NewNote,
+  type NextStepFilter,
+  type NextStepPatch,
+  type ScheduleSettings,
   type LeadRecord,
   type LiveNotification,
   type NewLead,
@@ -70,6 +76,8 @@ export type {
   ChecklistPatchEntry,
   ChecklistResult,
   ChecklistStatus,
+  ConversionConnection,
+  ConversionOutcome,
   NewLead,
   NewWebhookResult,
   WebhookDelivery,
@@ -94,8 +102,15 @@ export type {
   LeadSort,
   LiveNotification,
   NewNote,
+  NextStep,
+  NextStepFilter,
+  NextStepPatch,
+  ScheduleSettings,
   ContactKind,
   RuleCondition,
+  AnswerCondition,
+  FieldAnswerOp,
+  NewStageRule,
   StageRecord,
   StageRule,
   StageRulePreview,
@@ -110,6 +125,7 @@ export interface LeadQuery {
   isSpam: boolean
   inStageOver?: number | undefined
   noContactOver?: number | undefined
+  nextStep?: NextStepFilter | undefined
   sort?: LeadSort | undefined
   order?: 'asc' | 'desc' | undefined
   limit: number
@@ -128,7 +144,10 @@ export const BOARD_COLUMN_SIZE = 25
 
 export {
   CHANGE_TYPES,
+  MAX_CONVERSION_INTAKE_KEY_LENGTH,
+  MAX_META_EVENT_NAME_LENGTH,
   MAX_RULE_HOURS,
+  MAX_RULE_ANSWERS,
   RULE_PREVIEW_LIMIT,
   CHECKLIST_RESULTS,
   CONTACT_KINDS,
@@ -145,6 +164,7 @@ export {
   MAX_DETAIL_KEY_LENGTH,
   MAX_FUNNEL_NAME_LENGTH,
   MAX_NOTE_LENGTH,
+  MAX_NEXT_STEP_NOTE_LENGTH,
   MAX_NOTIFY_RECIPIENTS,
   MAX_PERSON_NAME_LENGTH,
   MAX_SETTINGS_NAME_LENGTH,
@@ -166,6 +186,7 @@ const MESSAGES: Record<string, string> = {
   invalid_checklist_item: 'That checklist item is no longer on this funnel\'s checklist. Reload and try again.',
   invalid_checklist: 'Those checklist results could not be saved.',
   invalid_contact: 'Those contact details are not valid.',
+  invalid_next_step: 'A next step needs a real date, within ten years, and a note of 200 characters or fewer.',
   email_or_phone_required: 'A lead needs either an email address or a phone number.',
   invalid_details: 'Those details could not be saved — a name may be too long, or the lead holds too much already.',
   invalid_attachment: 'That file is empty or its name cannot be used.',
@@ -309,6 +330,11 @@ export function updateLeadFieldValues(id: number, fieldValues: Record<string, Fi
   return philo.leads.update(id, { fieldValues })
 }
 
+/** Sets the next step, or clears it with `null` — ADR-0017. */
+export function updateLeadNextStep(id: number, nextStep: NextStepPatch): Promise<LeadDetail> {
+  return philo.leads.update(id, { nextStep })
+}
+
 /** Results by checklist item key; `null` removes one — ADR-0014. */
 export function updateLeadChecklist(id: number, checklist: Record<string, ChecklistPatchEntry | null>): Promise<LeadDetail> {
   return philo.leads.update(id, { checklist })
@@ -331,6 +357,7 @@ export function deleteLead(id: number): Promise<void> {
 }
 
 const SETTINGS_MESSAGES: Record<string, string> = {
+  invalid_timezone: 'Pick a time zone from the list.',
   invalid_smtp_host: 'Enter the SMTP host your provider gave you.',
   invalid_smtp_port: 'A port is a whole number between 1 and 65535.',
   invalid_smtp_secure: 'The server could not read that request.',
@@ -373,6 +400,15 @@ export function settingsErrorMessage(error: unknown): string {
     }
   }
   return apiErrorMessage(error)
+}
+
+/** The business's time zone — ADR-0017. Admin only. */
+export function fetchScheduleSettings(signal?: AbortSignal): Promise<ScheduleSettings> {
+  return philo.scheduleSettings.get(signal)
+}
+
+export function updateScheduleSettings(patch: Partial<ScheduleSettings>): Promise<ScheduleSettings> {
+  return philo.scheduleSettings.update(patch)
 }
 
 export function fetchEmailSettings(signal?: AbortSignal): Promise<EmailSettings> {
@@ -632,6 +668,7 @@ const FIELD_MESSAGES: Record<string, string> = {
   field_fixed: 'A field\'s key and type cannot change. Add a new field instead.',
   too_many_fields: 'That is as many fields as one funnel can hold.',
   invalid_order: 'The fields changed while that was in flight. Reload and try again.',
+  field_in_use: 'A rule tests this field or choice. Change or delete the rule first.',
 }
 
 export function fieldErrorMessage(error: unknown): string {
@@ -673,6 +710,7 @@ const CHECKLIST_MESSAGES: Record<string, string> = {
   item_fixed: 'An item\'s key cannot change. Add a new item instead.',
   too_many_items: 'That is as many items as one checklist can hold.',
   invalid_order: 'The checklist changed while that was in flight. Reload and try again.',
+  checklist_item_in_use: 'A rule tests this item. Change or delete the rule first.',
 }
 
 export function checklistErrorMessage(error: unknown): string {
@@ -710,6 +748,9 @@ const RULE_MESSAGES: Record<string, string> = {
   too_many_rules: 'That is as many rules as one funnel can hold.',
   rule_not_found: 'That rule no longer exists. Reload and try again.',
   preview_changed: 'More leads would move now than the preview showed. Check the new preview before turning it on.',
+  invalid_answers: 'One of the rule\'s conditions does not fit this funnel\'s fields or checklist.',
+  no_conditions: 'A rule needs a wait, a condition on the lead\'s answers, or both.',
+  rule_cycle: 'This rule and another with no wait would move leads back and forth. Give one of them a wait.',
 }
 
 export function ruleErrorMessage(error: unknown): string {
@@ -743,4 +784,48 @@ export function updateRule(funnelId: number, ruleId: number, patch: StageRulePat
 
 export function deleteRule(funnelId: number, ruleId: number): Promise<StageRule[]> {
   return philo.funnels.rules.delete(funnelId, ruleId)
+}
+
+const CONVERSION_MESSAGES: Record<string, string> = {
+  invalid_config: 'Check the dataset ID: digits only. A test event code is letters and digits.',
+  invalid_secret: 'Paste the access token exactly as Events Manager shows it.',
+  invalid_stage_events: 'Each stage needs an event name of up to 100 characters.',
+  invalid_click_id_keys: 'Form field names can be up to 100 characters.',
+  invalid_consent_key: 'The consent field name can be up to 100 characters.',
+  invalid_phone_country_code: 'The country code is digits only, such as 1 or 44.',
+  provider_exists: 'This funnel is already connected to Meta. Reload to see it.',
+  connection_not_found: 'That connection no longer exists. Reload and try again.',
+  incomplete: 'It needs an access token and at least one stage before it can be on.',
+}
+
+export function conversionErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    const message = CONVERSION_MESSAGES[error.code]
+    if (message !== undefined) return message
+  }
+  return apiErrorMessage(error)
+}
+
+export function fetchConversionConnections(funnelId: number, signal?: AbortSignal): Promise<ConversionConnection[]> {
+  return philo.funnels.conversions.list(funnelId, signal)
+}
+
+export function createMetaConnection(funnelId: number, input: ConversionConnectionInput): Promise<ConversionConnection> {
+  return philo.funnels.conversions.create(funnelId, { ...input, provider: 'meta' })
+}
+
+export function updateConversionConnection(
+  funnelId: number,
+  connectionId: number,
+  patch: ConversionConnectionInput,
+): Promise<ConversionConnection> {
+  return philo.funnels.conversions.update(funnelId, connectionId, patch)
+}
+
+export function testConversionConnection(funnelId: number, connectionId: number): Promise<ConversionOutcome> {
+  return philo.funnels.conversions.test(funnelId, connectionId)
+}
+
+export function deleteConversionConnection(funnelId: number, connectionId: number): Promise<ConversionConnection[]> {
+  return philo.funnels.conversions.delete(funnelId, connectionId)
 }

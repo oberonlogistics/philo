@@ -7,6 +7,8 @@ import type {
   ChecklistItem,
   ChecklistResult,
   ChecklistStatus,
+  ConversionConnection,
+  ConversionOutcome,
   StageRule,
   EmailSettings,
   EmailTemplate,
@@ -66,6 +68,12 @@ export interface FakeApi {
   checklistItems: ChecklistItem[]
   /** Stage-timer rules of every funnel — ADR-0014. */
   rules: StageRule[]
+  /** Ad-platform connections of every funnel — ADR-0015. Credentials kept apart, as the server never lists them. */
+  conversions: ConversionConnection[]
+  /** The access token each connection holds, by connection id. */
+  conversionSecrets: Record<number, string>
+  /** What a Test reports. */
+  conversionTestResult: ConversionOutcome
   /** Flip to make every authenticated call answer 401, as an expired session does. */
   expired: boolean
   /** Set to a pending promise to hold every answer until it resolves. */
@@ -119,6 +127,8 @@ export interface FakeApi {
   password: string
   /** Every invite or reset link the fake handed out — the server keeps only their hashes. */
   links: string[]
+  /** The instance's time zone — ADR-0017. */
+  timezone: string
   /** Every request the app made, in order. */
   calls: {
     method: string
@@ -249,6 +259,7 @@ export function makeLead(overrides: Partial<LeadDetail> & { id: number }): LeadD
     attachments: [],
     stageEnteredAt: '2026-07-01T12:00:00.000Z',
     lastContactAt: null,
+    nextStep: null,
     createdAt: '2026-07-01T12:00:00.000Z',
     updatedAt: '2026-07-01T12:00:00.000Z',
     events: [
@@ -294,6 +305,7 @@ function listLeads(api: FakeApi, query: URLSearchParams) {
   const search = query.get('search')?.toLowerCase() ?? ''
   const limit = Number(query.get('limit') ?? '50')
   const offset = Number(query.get('offset') ?? '0')
+  const nextStep = query.get('nextStep')
   const noContactOver = query.get('noContactOver')
   const cutoff = noContactOver === null ? undefined : Date.now() - Number(noContactOver) * 3_600_000
 
@@ -303,7 +315,12 @@ function listLeads(api: FakeApi, query: URLSearchParams) {
       (stage === null || lead.stageId === Number(stage)) &&
       (funnel === null || lead.funnelId === Number(funnel)) &&
       (search === '' || searchable(lead).includes(search)) &&
-      (cutoff === undefined || lead.lastContactAt === null || Date.parse(lead.lastContactAt) <= cutoff),
+      (cutoff === undefined || lead.lastContactAt === null || Date.parse(lead.lastContactAt) <= cutoff) &&
+      (nextStep === null ||
+        (nextStep === 'none' && lead.nextStep === null) ||
+        (nextStep === 'set' && lead.nextStep !== null) ||
+        (nextStep === 'due' && lead.nextStep?.due === true) ||
+        (nextStep === 'overdue' && lead.nextStep?.overdue === true)),
   )
   return {
     leads: matched.slice(offset, offset + limit),
@@ -311,6 +328,28 @@ function listLeads(api: FakeApi, query: URLSearchParams) {
     limit,
     offset,
   }
+}
+
+/** A next step as the server reads it back, against UTC's clock — ADR-0017. */
+export function fakeNextStep(at: string, note: string | null = null) {
+  const now = new Date().toISOString()
+  const today = now.slice(0, 10)
+  const overdue = at.length === 10 ? at < today : at < now.slice(0, 16)
+  return { at, note, overdue, due: overdue || at.slice(0, 10) === today }
+}
+
+/** Applies a `nextStep` write and records it, as the server's one transaction does. */
+function applyNextStep(lead: LeadDetail, raw: unknown) {
+  if (raw === undefined) return
+  const write = raw as { at: string; note?: string | null } | null
+  const next = write === null ? null : fakeNextStep(write.at, write.note ?? null)
+  if (next?.at === lead.nextStep?.at && next?.note === lead.nextStep?.note) return
+  pushEvent(lead, {
+    type: 'next_step_changed',
+    payload: { from: lead.nextStep?.at ?? null, to: next?.at ?? null },
+    actor: `user:${TEST_USER.id}`,
+  })
+  lead.nextStep = next
 }
 
 function defaultFunnel(api: FakeApi): number {
@@ -485,7 +524,7 @@ function handleChecklist(api: FakeApi, method: string, path: string, body: unkno
 
 /** Who a rule would move now, as the server's preview counts them. */
 function ruleDue(api: FakeApi, rule: Pick<StageRule, 'fromStageId' | 'condition' | 'hours'>) {
-  const cutoff = Date.now() - rule.hours * 3_600_000
+  const cutoff = Date.now() - (rule.hours ?? 0) * 3_600_000
   return api.leads
     .filter(
       (lead) =>
@@ -515,8 +554,9 @@ function handleRules(api: FakeApi, method: string, path: string, body: unknown):
       funnelId,
       fromStageId: payload['fromStageId'] as number,
       toStageId: payload['toStageId'] as number,
-      condition: payload['condition'] as StageRule['condition'],
-      hours: payload['hours'] as number,
+      condition: (payload['condition'] ?? null) as StageRule['condition'],
+      hours: (payload['hours'] ?? null) as number | null,
+      answers: (payload['answers'] ?? []) as StageRule['answers'],
       enabled: false,
       createdAt: new Date().toISOString(),
       actor: `user:${api.user?.id ?? 0}`,
@@ -550,6 +590,83 @@ function handleRules(api: FakeApi, method: string, path: string, body: unknown):
     return jsonResponse(200, { rules: ofFunnel() })
   }
   return undefined
+}
+
+/** A funnel's ad-platform connections — ADR-0015: created off, credentials never listed. */
+function handleConversions(api: FakeApi, method: string, path: string, body: unknown): Response | undefined {
+  const match = /^\/api\/v1\/funnels\/(\d+)\/conversions(?:\/(\d+))?(\/test)?$/.exec(path)
+  if (match === null) return undefined
+  const funnelId = Number(match[1])
+  if (!api.funnels.some((funnel) => funnel.id === funnelId)) return jsonResponse(404, { error: 'funnel_not_found' })
+  const payload = (body ?? {}) as Record<string, unknown>
+  const ofFunnel = () => api.conversions.filter((row) => row.funnelId === funnelId)
+  const stageEvents = (raw: unknown) =>
+    (raw as Array<{ stageId: number; eventName?: string }>).map((entry) => ({
+      stageId: entry.stageId,
+      eventName: entry.eventName || (api.stages.find((stage) => stage.id === entry.stageId)?.name ?? ''),
+    }))
+
+  if (match[2] === undefined) {
+    if (method === 'GET') return jsonResponse(200, { connections: ofFunnel() })
+    if (method !== 'POST') return undefined
+    if (ofFunnel().some((row) => row.provider === payload['provider'])) return jsonResponse(409, { error: 'provider_exists' })
+    const config = (payload['config'] ?? {}) as { datasetId?: string; testEventCode?: string }
+    if (!/^\d+$/.test(config.datasetId ?? '')) return jsonResponse(400, { error: 'invalid_config' })
+    const id = api.conversions.reduce((next, row) => Math.max(next, row.id + 1), 1)
+    const token = (payload['secret'] as { accessToken?: string } | undefined)?.accessToken
+    if (token !== undefined) api.conversionSecrets[id] = token
+    const connection: ConversionConnection = {
+      id,
+      funnelId,
+      provider: 'meta',
+      enabled: false,
+      config: { datasetId: config.datasetId, testEventCode: config.testEventCode ?? '' },
+      hasSecret: token !== undefined,
+      stageEvents: payload['stageEvents'] === undefined ? [] : stageEvents(payload['stageEvents']),
+      clickIdKeys: {},
+      sendContact: true,
+      requirePlatformId: true,
+      consentKey: '',
+      phoneCountryCode: '',
+      actor: `user:${api.user?.id ?? 0}`,
+      createdAt: new Date().toISOString(),
+      lastOutcome: null,
+      sentSinceBoot: 0,
+      skippedSinceBoot: 0,
+    }
+    api.conversions.push(connection)
+    return jsonResponse(201, { connection })
+  }
+  const connection = ofFunnel().find((row) => row.id === Number(match[2]))
+  if (connection === undefined) return jsonResponse(404, { error: 'connection_not_found' })
+  if (match[3] === '/test') {
+    if (method !== 'POST') return undefined
+    connection.lastOutcome = api.conversionTestResult
+    return jsonResponse(200, { outcome: api.conversionTestResult })
+  }
+  if (method === 'DELETE') {
+    api.conversions = api.conversions.filter((row) => row !== connection)
+    delete api.conversionSecrets[connection.id]
+    return jsonResponse(200, { connections: ofFunnel() })
+  }
+  if (method !== 'PATCH') return undefined
+  const next = structuredClone(connection)
+  if (payload['config'] !== undefined) {
+    const config = { ...next.config, ...(payload['config'] as Record<string, unknown>) }
+    if (config['datasetId'] !== next.config['datasetId']) next.hasSecret = false
+    next.config = config
+  }
+  const secret = payload['secret'] as { accessToken?: string } | null | undefined
+  if (secret === null) next.hasSecret = false
+  else if (secret !== undefined) next.hasSecret = true
+  if (payload['stageEvents'] !== undefined) next.stageEvents = stageEvents(payload['stageEvents'])
+  for (const key of ['clickIdKeys', 'sendContact', 'requirePlatformId', 'consentKey', 'phoneCountryCode', 'enabled'] as const) {
+    if (payload[key] !== undefined) (next as unknown as Record<string, unknown>)[key] = payload[key]
+  }
+  if (next.enabled && (!next.hasSecret || next.stageEvents.length === 0)) return jsonResponse(422, { error: 'incomplete' })
+  if (secret?.accessToken !== undefined) api.conversionSecrets[connection.id] = secret.accessToken
+  Object.assign(connection, next)
+  return jsonResponse(200, { connection })
 }
 
 /** Options as the server takes them: a bare string is both value and label. */
@@ -709,6 +826,16 @@ function toSettingsResponse(stored: StoredEmailSettings): EmailSettings {
  */
 function handleEmailSettings(api: FakeApi, method: string, path: string, body: unknown): Response | undefined {
   const payload = (body ?? {}) as Record<string, unknown>
+
+  if (path === '/api/v1/settings/schedule' && method === 'GET') {
+    return jsonResponse(200, { settings: { timezone: api.timezone } })
+  }
+  if (path === '/api/v1/settings/schedule' && method === 'PATCH') {
+    const timezone = payload['timezone']
+    if (typeof timezone !== 'string' || timezone === '') return jsonResponse(400, { error: 'invalid_timezone' })
+    api.timezone = timezone
+    return jsonResponse(200, { settings: { timezone } })
+  }
 
   if (path === '/api/v1/settings/email' && method === 'GET') {
     return jsonResponse(200, { settings: toSettingsResponse(api.emailSettings) })
@@ -1357,6 +1484,8 @@ function handle(
   if (keyAnswer !== undefined) return keyAnswer
   const checklistAnswer = handleChecklist(api, method, path, body)
   if (checklistAnswer !== undefined) return checklistAnswer
+  const conversionAnswer = handleConversions(api, method, path, body)
+  if (conversionAnswer !== undefined) return conversionAnswer
   const ruleAnswer = handleRules(api, method, path, body)
   if (ruleAnswer !== undefined) return ruleAnswer
   const fieldAnswer = handleFields(api, method, path, body)
@@ -1443,6 +1572,7 @@ function handle(
     }
     lead.checklist = Object.fromEntries(results)
     lead.checklistStatus = checklistStatusOf(api, lead)
+    applyNextStep(lead, payload['nextStep'])
     return jsonResponse(200, { lead })
   }
   if (method === 'POST' && action === '/notes') {
@@ -1458,6 +1588,7 @@ function handle(
     if (Date.parse(contactedAt) > Date.now() + 60_000) return jsonResponse(400, { error: 'invalid_contacted_at' })
     pushEvent(lead, { type: 'note_added', payload: { note, contact, contactedAt }, actor: `user:${TEST_USER.id}` })
     if (lead.lastContactAt === null || contactedAt > lead.lastContactAt) lead.lastContactAt = contactedAt
+    applyNextStep(lead, payload['nextStep'])
     return jsonResponse(200, { lead })
   }
   if (method === 'POST' && action === '/stage') {
@@ -1580,6 +1711,9 @@ export function installFakeApi(overrides: Partial<FakeApi> & { signedIn?: boolea
     fields: [],
     checklistItems: [],
     rules: [],
+    conversions: [],
+    conversionSecrets: {},
+    conversionTestResult: { at: '2026-07-01T12:00:00.000Z', status: 200, ok: true, error: null },
     expired: false,
     hold: undefined,
     offline: undefined,
@@ -1602,6 +1736,7 @@ export function installFakeApi(overrides: Partial<FakeApi> & { signedIn?: boolea
     rolesManagedByIdp: false,
     password: TEST_PASSWORD,
     links: [],
+    timezone: 'UTC',
     calls: [],
     ...rest,
   }
