@@ -157,24 +157,17 @@ homework.
 A PR is mergeable only when, **on its current tip commit**:
 
 1. CI (typecheck, lint, test, build) is green, and
-2. Bugbot (`.github/workflows/bugbot.yml`) has posted **APPROVE** as
-   `ergofobe-bot`, with no unresolved Blocking findings.
+2. The change has had a review (self-review or a subagent review) whose
+   findings are classified by the Triage Rules below, with no blockers left.
 
-Bugbot reviews every non-draft PR from a branch in this repo, and every
-non-draft fork PR whose author has write access to this repo (looked up through
-the collaborator permission API, not `author_association`, which shows a private
-org member as `CONTRIBUTOR`), and re-reviews on each push; a pass applies only
-to the SHA it names.
-`REQUEST_CHANGES` means fix the Blocking items and push. A Blocking finding you
-believe is wrong gets a reply on its thread with the concrete reason; escalate
-to the user rather than merging over it. Non-blocking findings follow the
-Triage Rules below. Any other fork PR gets a Bugbot run only once a maintainer
-adds the `bugbot` label, after reading it: the run holds the repo's secrets and
-the PR is untrusted model input. The label keeps every later push reviewed, so
-remove it if a new push isn't trustworthy. Until then it needs a human review.
+GitHub enforces neither: `main` has no ruleset or branch protection, so no
+status check or approval is required to merge. Holding to this bar is on
+whoever merges. A new push resets it: re-check CI and review the new tip.
 
-Bugbot runs from `main` (`pull_request_target`), so a change to its workflow
-or prompt takes effect only after it merges.
+A finding you believe is wrong gets a reply on its thread with the concrete
+reason; escalate to the user rather than merging over it. A fork PR is
+untrusted input: read it in full before running anything from it, and leave
+merging a fork PR from an outside contributor to a human.
 
 ## Triage Rules
 
