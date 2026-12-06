@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { and, asc, desc, eq, isNull, lt, lte, or } from 'drizzle-orm'
 import type { Db } from '../db/index.ts'
 import { leadEvents, leadMessages, leads } from '../db/schema.ts'
-import { ackReplyTo } from '../email/service.ts'
+import { replyToFor } from '../inbound/tokens.ts'
 import { maxAttempts, retryDelayMs, type RetryTuning } from '../email/retry.ts'
 import {
   isEmailConfigured,
@@ -36,12 +36,13 @@ export const MAX_MESSAGE_PAGE = 100
 /** How often queued sends are looked at again. */
 export const MESSAGE_SWEEP_MS = 60_000
 
-export type MessageKind = 'composed' | 'stage_email'
-export type MessageStatus = 'queued' | 'sent' | 'failed'
+export type MessageKind = 'composed' | 'stage_email' | 'reply'
+export type MessageStatus = 'queued' | 'sent' | 'failed' | 'received' | 'unmatched'
 
 export interface MessageRecord {
   id: number
-  leadId: number
+  /** Null while an inbound message waits in the review queue. */
+  leadId: number | null
   direction: 'out' | 'in'
   status: MessageStatus
   kind: MessageKind
@@ -54,6 +55,10 @@ export interface MessageRecord {
   bodyHtml: string | null
   attempts: number
   lastError: string | null
+  /** Inbound: an auto-reply or bulk mail. */
+  auto: boolean
+  /** Labels such as `unverified` (failed DMARC) — ADR-0020. */
+  flags: string[]
   actor: string
   createdAt: string
   sentAt: string | null
@@ -82,10 +87,19 @@ export interface MessageDeps {
 
 type Row = typeof leadMessages.$inferSelect
 
-function toRecord(row: Row): MessageRecord {
+function parseFlags(raw: string): string[] {
+  try {
+    const value: unknown = JSON.parse(raw)
+    return Array.isArray(value) ? value.filter((flag): flag is string => typeof flag === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+export function toRecord(row: Row): MessageRecord {
   return {
     id: row.id,
-    leadId: row.leadId ?? 0,
+    leadId: row.leadId,
     direction: row.direction,
     status: row.status,
     kind: row.kind,
@@ -96,6 +110,8 @@ function toRecord(row: Row): MessageRecord {
     bodyHtml: row.bodyHtml,
     attempts: row.attempts,
     lastError: row.lastError,
+    auto: row.auto,
+    flags: parseFlags(row.flags),
     actor: row.actor,
     createdAt: row.createdAt.toISOString(),
     sentAt: row.sentAt === null ? null : row.sentAt.toISOString(),
@@ -147,6 +163,9 @@ const BREAK_TAGS = new Set(['br', 'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'
 export function textOfHtml(html: string): string {
   let text = ''
   let i = 0
+  // Once, not per element: lowercasing inside the loop would cost the length
+  // of the whole message for every script tag in it.
+  const lower = html.toLowerCase()
   while (i < html.length) {
     const open = html.indexOf('<', i)
     if (open === -1) {
@@ -160,7 +179,7 @@ export function textOfHtml(html: string): string {
     const closing = html[open + 1] === '/'
     i = close + 1
     if (!closing && (tag === 'script' || tag === 'style')) {
-      const end = html.toLowerCase().indexOf(`</${tag}`, i)
+      const end = lower.indexOf(`</${tag}`, i)
       if (end === -1) break
       const after = html.indexOf('>', end)
       i = after === -1 ? html.length : after + 1
@@ -353,7 +372,7 @@ export async function sendMessage(deps: MessageDeps, id: number, now = new Date(
         subject: row.subject,
         html: row.bodyHtml ?? htmlOfText(row.bodyText),
         text: row.bodyText,
-        replyTo: ackReplyTo(config),
+        replyTo: replyToFor(deps.db, row.leadId, config),
         messageId: row.messageId,
       })
       if (accepted.length === 0) throw new Error('the server refused the recipient')
