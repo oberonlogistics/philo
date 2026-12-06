@@ -1240,6 +1240,12 @@ main {
   min-width: min(100%, 32rem);
 }
 
+.note-contact {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
 .timeline {
   list-style: none;
   margin: 0;
@@ -1640,6 +1646,54 @@ main {
   display: flex;
   gap: 0.375rem;
   flex-wrap: wrap;
+}
+
+/* A funnel's typed field definitions — ADR-0014. */
+.fielddef-list {
+  list-style: none;
+  margin: 0 0 0.875rem;
+  padding: 0;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.fielddef-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.fielddef-title {
+  margin: 0 0 0.2rem;
+}
+
+/* A lead's screening checklist — ADR-0014. */
+.checklist {
+  display: grid;
+  gap: 0.875rem;
+}
+
+.checklist-item input:not([type='radio']) {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.tag.checklist-pass {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.tag.checklist-flag {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+/* An intake answer that did not fit its field: worth a second look, not an error. */
+.field-issue {
+  color: var(--warn);
 }
 
 fieldset.field {

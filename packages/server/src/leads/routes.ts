@@ -1,17 +1,20 @@
 import { Hono, type Context } from 'hono'
-import { bodyLimit } from 'hono/body-limit'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import { actorOf, type AuthEnv } from '../auth/middleware.ts'
+import type { ConcurrencyGate } from '../auth/rate-limit.ts'
 import type { Db } from '../db/index.ts'
 import type { ChangeFeed } from '../events/feed.ts'
 import { readJsonBody } from '../json-body.ts'
 import { notifyLeadCreated, type LeadCreatedHook } from '../notify.ts'
+import { declaredLength, discardUnreadBody, readCapped } from '../request-body.ts'
 import {
   addAttachment,
+  attachmentRoom,
   getAttachmentFile,
   removeAttachment,
   MAX_ATTACHMENT_BYTES,
   type AttachmentError,
+  type AttachmentQuota,
 } from './attachments.ts'
 import {
   addLeadNote,
@@ -20,16 +23,32 @@ import {
   deleteLead,
   findLead,
   getLead,
+  listLeadEvents,
   listLeads,
   moveLeadStage,
   updateLead,
   DEFAULT_PAGE_SIZE,
   MAX_PAGE_SIZE,
+  MAX_TIMER_HOURS,
+  LEAD_EVENT_TYPES,
+  LEAD_SORTS,
+  type FieldFilter,
   type LeadDetail,
+  type LeadEventType,
+  type LeadSort,
   type LeadError,
   type ListLeadsFilters,
 } from './service.ts'
-import { err, ok, type Result } from '../result.ts'
+import { err, errKey, ok, type Result } from '../result.ts'
+import { fieldsOf, type FieldDefinition } from '../fields/service.ts'
+import {
+  checklistOf,
+  CHECKLIST_RESULTS,
+  CHECKLIST_STATUSES,
+  type ChecklistResult,
+  type ChecklistStatus,
+} from '../checklist/service.ts'
+import { resolveFunnelId } from '../funnels/service.ts'
 
 export interface LeadRoutesDeps {
   db: Db
@@ -37,6 +56,9 @@ export interface LeadRoutesDeps {
   onLeadCreated?: LeadCreatedHook | undefined
   /** Told about every committed change — ADR-0010. */
   changes: ChangeFeed
+  attachmentQuota: AttachmentQuota
+  /** One slot per upload body being buffered. app.ts refuses early when it is full. */
+  attachmentUploads: ConcurrencyGate
 }
 
 /**
@@ -48,10 +70,19 @@ const LEAD_STATUS: Record<LeadError, ContentfulStatusCode> = {
   not_found: 404,
   invalid_stage: 422,
   invalid_note: 400,
+  invalid_contact_kind: 400,
+  invalid_contacted_at: 400,
   invalid_contact: 400,
   invalid_source: 400,
   invalid_fields: 400,
   invalid_details: 400,
+  invalid_field_values: 400,
+  // Well-formed, and refused by the funnel's definitions: the same family as
+  // an unknown stage. The answer names the key.
+  invalid_field_value: 422,
+  invalid_checklist: 400,
+  // As invalid_field_value: refused by the funnel's items, and named.
+  invalid_checklist_item: 422,
   email_or_phone_required: 422,
   // Only reachable if an operator deleted every stage. Same answer intake gives.
   no_stage: 503,
@@ -63,10 +94,18 @@ const ATTACHMENT_STATUS: Record<AttachmentError, ContentfulStatusCode> = {
   attachment_not_found: 404,
   invalid_attachment: 400,
   attachment_too_large: 413,
+  attachment_quota_exceeded: 413,
 }
 
-function fail(c: Context, error: LeadError) {
-  return c.json({ error }, LEAD_STATUS[error])
+function fail(c: Context, error: LeadError, key?: string) {
+  if (key === undefined) return c.json({ error }, LEAD_STATUS[error])
+  // `detail` too, so a client that shows only the error's message (the SDK's
+  // ApiError, an MCP error result) still says which field.
+  const detail =
+    error === 'invalid_checklist_item'
+      ? `the checklist has no item "${key}", or its result is not pass, flag or unknown`
+      : `the value for "${key}" does not fit that field`
+  return c.json({ error, key, detail }, LEAD_STATUS[error])
 }
 
 /**
@@ -112,12 +151,124 @@ function parseBoundedInt(raw: string | undefined, fallback: number, min: number,
   return value
 }
 
+function parseOneOf<T extends string>(raw: string | undefined, allowed: readonly T[]): T | undefined | 'invalid' {
+  if (raw === undefined) return undefined
+  return (allowed as readonly string[]).includes(raw) ? (raw as T) : 'invalid'
+}
+
 /**
  * Every query parameter, validated together. A filter whose value does not
  * parse is a 400 rather than a filter silently dropped — a list that quietly
  * widened itself is how a quarantined lead ends up in the funnel view.
  */
-function parseListQuery(c: Context): Result<ListLeadsFilters, 'invalid_request'> {
+const FIELD_PARAM = /^f\.([a-z][a-z0-9_]{0,63})(?:\.(gte|lte|in|empty))?$/
+
+/** A filter value read by the field's type; undefined when it is not one. */
+function fieldOperand(field: FieldDefinition, raw: string): string | number | boolean | undefined {
+  switch (field.type) {
+    case 'number': {
+      if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(raw)) return undefined
+      return Number(raw)
+    }
+    case 'boolean':
+      return raw === 'true' ? true : raw === 'false' ? false : undefined
+    case 'date':
+      return /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : undefined
+    default:
+      return raw
+  }
+}
+
+/**
+ * `f.<key>` filters and `sort=field:<key>` — ADR-0014. A key means something
+ * only within one funnel, so they act on the funnel named, or the default, and
+ * narrow the list to it. A key the funnel does not define, or an operator the
+ * field's type does not take, is a 400 rather than a list that quietly matches
+ * nothing.
+ */
+function parseFieldQuery(
+  db: Db,
+  query: Record<string, string>,
+  funnelId: number | undefined,
+): Result<Pick<ListLeadsFilters, 'funnelId' | 'fieldFilters' | 'sortField'>, 'invalid_request' | 'unknown_field'> {
+  const keys = Object.keys(query).filter((name) => name.startsWith('f.'))
+  const sort = query['sort']
+  const sortKey = sort?.startsWith('field:') === true ? sort.slice('field:'.length) : undefined
+  if (keys.length === 0 && sortKey === undefined) return ok({})
+
+  const scoped = resolveFunnelId(db, funnelId)
+  if (scoped === undefined) return err('invalid_request')
+  const definitions = fieldsOf(db, scoped)
+  const find = (key: string) => definitions.find((field) => field.key === key)
+
+  const fieldFilters: FieldFilter[] = []
+  for (const name of keys) {
+    const match = FIELD_PARAM.exec(name)
+    if (match === null) return err('invalid_request')
+    const field = find(match[1]!)
+    if (field === undefined) return errKey('unknown_field', match[1]!)
+    const raw = query[name]!
+    const op = match[2]
+    if (op === 'empty') {
+      if (raw !== 'true' && raw !== 'false') return err('invalid_request')
+      fieldFilters.push({ field, op: 'empty', empty: raw === 'true' })
+    } else if (op === 'gte' || op === 'lte') {
+      if (field.type !== 'number' && field.type !== 'date') return err('invalid_request')
+      const value = fieldOperand(field, raw)
+      if (value === undefined || typeof value === 'boolean') return err('invalid_request')
+      fieldFilters.push({ field, op, value })
+    } else if (op === 'in') {
+      if (field.type !== 'select' && field.type !== 'multi_select') return err('invalid_request')
+      const values = raw.split(',').map((value) => value.trim()).filter((value) => value !== '')
+      if (values.length === 0) return err('invalid_request')
+      fieldFilters.push({ field, op: 'in', values })
+    } else {
+      const value = fieldOperand(field, raw)
+      if (value === undefined) return err('invalid_request')
+      fieldFilters.push({ field, op: 'eq', value })
+    }
+  }
+
+  let sortField: FieldDefinition | undefined
+  if (sortKey !== undefined) {
+    sortField = find(sortKey)
+    if (sortField === undefined) return errKey('unknown_field', sortKey)
+  }
+  return ok({ funnelId: scoped, fieldFilters, sortField })
+}
+
+const CHECK_PARAM = /^check\.([a-z][a-z0-9_]{0,63})$/
+
+/**
+ * `check.<key>=pass|flag|unknown` — ADR-0014. Like a field key, an item key
+ * means something only within one funnel, so these scope the list to the
+ * funnel named, or the default. A key the funnel's checklist lacks is a 400.
+ */
+function parseCheckQuery(
+  db: Db,
+  query: Record<string, string>,
+  funnelId: number | undefined,
+): Result<Pick<ListLeadsFilters, 'funnelId' | 'itemFilters'>, 'invalid_request' | 'unknown_checklist_item'> {
+  const names = Object.keys(query).filter((name) => name.startsWith('check.'))
+  if (names.length === 0) return ok({})
+  const scoped = resolveFunnelId(db, funnelId)
+  if (scoped === undefined) return err('invalid_request')
+  const items = checklistOf(db, scoped)
+  const itemFilters: { key: string; result: ChecklistResult }[] = []
+  for (const name of names) {
+    const match = CHECK_PARAM.exec(name)
+    if (match === null) return err('invalid_request')
+    if (!items.some((item) => item.key === match[1])) return errKey('unknown_checklist_item', match[1]!)
+    const result = parseOneOf<ChecklistResult>(query[name], CHECKLIST_RESULTS)
+    if (result === undefined || result === 'invalid') return err('invalid_request')
+    itemFilters.push({ key: match[1]!, result })
+  }
+  return ok({ funnelId: scoped, itemFilters })
+}
+
+type ListQueryError = 'invalid_request' | 'unknown_field' | 'unknown_checklist_item'
+
+function parseListQuery(c: Context, db: Db): Result<ListLeadsFilters, ListQueryError> {
   const query = c.req.query()
   const funnelId = parsePositiveInt(query['funnel'])
   const stageId = parsePositiveInt(query['stage'])
@@ -125,10 +276,23 @@ function parseListQuery(c: Context): Result<ListLeadsFilters, 'invalid_request'>
   const isSpam = parseBoolean(query['spam'])
   const createdAfter = parseDate(query['createdAfter'])
   const createdBefore = parseDate(query['createdBefore'])
+  const inStageOver = query['inStageOver'] === undefined ? undefined : parseBoundedInt(query['inStageOver'], 0, 1, MAX_TIMER_HOURS)
+  const noContactOver =
+    query['noContactOver'] === undefined ? undefined : parseBoundedInt(query['noContactOver'], 0, 1, MAX_TIMER_HOURS)
+  const sort = query['sort']?.startsWith('field:') === true ? undefined : parseOneOf<LeadSort>(query['sort'], LEAD_SORTS)
+  const fieldIssues = parseBoolean(query['fieldIssues'])
+  const checklistStatus = parseOneOf<ChecklistStatus>(query['checklist'], CHECKLIST_STATUSES)
+  const order = parseOneOf(query['order'], ['asc', 'desc'] as const)
   const limit = parseBoundedInt(query['limit'], DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE)
   const offset = parseBoundedInt(query['offset'], 0, 0, Number.MAX_SAFE_INTEGER)
 
   if (
+    inStageOver === 'invalid' ||
+    noContactOver === 'invalid' ||
+    sort === 'invalid' ||
+    order === 'invalid' ||
+    fieldIssues === 'invalid' ||
+    checklistStatus === 'invalid' ||
     funnelId === 'invalid' ||
     stageId === 'invalid' ||
     formId === 'invalid' ||
@@ -141,6 +305,11 @@ function parseListQuery(c: Context): Result<ListLeadsFilters, 'invalid_request'>
     return err('invalid_request')
   }
 
+  const typed = parseFieldQuery(db, query, funnelId)
+  if (!typed.ok) return typed
+  const checks = parseCheckQuery(db, query, funnelId)
+  if (!checks.ok) return checks
+
   return ok({
     funnelId,
     stageId,
@@ -149,9 +318,33 @@ function parseListQuery(c: Context): Result<ListLeadsFilters, 'invalid_request'>
     search: query['search'],
     createdAfter,
     createdBefore,
+    inStageOver,
+    noContactOver,
+    sort,
+    order,
+    fieldIssues,
+    checklistStatus,
     limit,
     offset,
+    // Last: a typed filter scopes the list to its funnel.
+    ...typed.value,
+    ...checks.value,
   })
+}
+
+/**
+ * `types` is a comma-separated list; an unknown type is a 400, not a filter
+ * that quietly matches nothing.
+ */
+function parseTypes(raw: string | undefined): LeadEventType[] | 'invalid' {
+  if (raw === undefined || raw.trim() === '') return []
+  const types: LeadEventType[] = []
+  for (const part of raw.split(',')) {
+    const type = parseOneOf<LeadEventType>(part.trim(), LEAD_EVENT_TYPES)
+    if (type === undefined || type === 'invalid') return 'invalid'
+    if (!types.includes(type)) types.push(type)
+  }
+  return types
 }
 
 export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
@@ -159,14 +352,28 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
 
   /** Answers with the lead, and tells the feed it changed. */
   function updated(c: Context<AuthEnv>, result: Result<LeadDetail, LeadError>) {
-    if (!result.ok) return fail(c, result.error)
+    if (!result.ok) return fail(c, result.error, result.key)
     deps.changes.publishLead(deps.db, 'lead.updated', result.value.id, actorOf(c))
     return c.json({ lead: result.value })
   }
 
   routes.get('/', (c) => {
-    const filters = parseListQuery(c)
-    if (!filters.ok) return c.json({ error: filters.error }, 400)
+    const filters = parseListQuery(c, deps.db)
+    if (!filters.ok) {
+      return c.json(
+        filters.key === undefined
+          ? { error: filters.error }
+          : {
+              error: filters.error,
+              key: filters.key,
+              detail:
+                filters.error === 'unknown_checklist_item'
+                  ? `the funnel's checklist has no item "${filters.key}"`
+                  : `the funnel defines no field "${filters.key}"`,
+            },
+        400,
+      )
+    }
     return c.json(listLeads(deps.db, filters.value))
   })
 
@@ -178,7 +385,7 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
     const body = await readJsonBody(c)
     if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
     const result = createLead(deps.db, body, actorOf(c))
-    if (!result.ok) return fail(c, result.error)
+    if (!result.ok) return fail(c, result.error, result.key)
     deps.changes.publishLead(deps.db, 'lead.created', result.value.id, actorOf(c))
     return c.json({ lead: result.value }, 201)
   })
@@ -189,6 +396,20 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
     const lead = getLead(deps.db, id)
     if (lead === undefined) return fail(c, 'not_found')
     return c.json({ lead })
+  })
+
+  /** The timeline alone, newest first and paged — ADR-0014. */
+  routes.get('/:id/events', (c) => {
+    const id = parseId(c.req.param('id'))
+    const types = parseTypes(c.req.query('types'))
+    const limit = parseBoundedInt(c.req.query('limit'), DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE)
+    const offset = parseBoundedInt(c.req.query('offset'), 0, 0, Number.MAX_SAFE_INTEGER)
+    if (id === undefined || types === 'invalid' || limit === 'invalid' || offset === 'invalid') {
+      return c.json({ error: 'invalid_request' }, 400)
+    }
+    const page = listLeadEvents(deps.db, id, { types, limit, offset })
+    if (page === undefined) return fail(c, 'not_found')
+    return c.json(page)
   })
 
   routes.patch('/:id', async (c) => {
@@ -234,7 +455,10 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
     if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
     const body = await readJsonBody(c)
     if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
-    return updated(c, addLeadNote(deps.db, id, body['note'], actorOf(c)))
+    return updated(
+      c,
+      addLeadNote(deps.db, id, { note: body['note'], contact: body['contact'], contactedAt: body['contactedAt'] }, actorOf(c)),
+    )
   })
 
   /**
@@ -259,31 +483,49 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
 
   /**
    * The file is the raw request body, typed by its own Content-Type, named by
-   * `?filename=` — no multipart parsing. The limit here replaces the API-wide
-   * one, which app.ts skips for this path; it runs after authentication, so an
+   * `?filename=` — no multipart parsing. The limits here replace the API-wide
+   * one, which app.ts skips for this path; they run after authentication, so an
    * anonymous caller is turned away before any of the body is read.
+   *
+   * Everything decidable from the headers is refused unread: a declared size
+   * over the per-file cap or over what the lead and instance have left, or no
+   * free upload slot. A body without a declared size is read no further than
+   * what is left, and the store decides again in its own transaction.
    */
-  routes.post(
-    '/:id/attachments',
-    bodyLimit({
-      maxSize: MAX_ATTACHMENT_BYTES,
-      onError: (c) => c.json({ error: 'attachment_too_large' }, 413),
-    }),
-    async (c) => {
-      const id = parseId(c.req.param('id'))
-      if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
-      const data = new Uint8Array(await c.req.arrayBuffer())
+  routes.post('/:id/attachments', async (c) => {
+    const refuse = (error: AttachmentError | 'invalid_request' | 'attachment_upload_busy', status: ContentfulStatusCode) => {
+      discardUnreadBody(c)
+      return c.json({ error }, status)
+    }
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return refuse('invalid_request', 400)
+    const declared = declaredLength(c)
+    if (declared !== undefined && declared > MAX_ATTACHMENT_BYTES) return refuse('attachment_too_large', 413)
+    const room = attachmentRoom(deps.db, id, deps.attachmentQuota)
+    if (room === undefined) return refuse('not_found', 404)
+    if (room === 0 || (declared !== undefined && declared > room)) return refuse('attachment_quota_exceeded', 413)
+    if (!deps.attachmentUploads.tryAcquire()) return refuse('attachment_upload_busy', 429)
+    try {
+      const cap = Math.min(MAX_ATTACHMENT_BYTES, room)
+      const data = await readCapped(c.req.raw.body, cap)
+      if (data === undefined) {
+        const error = cap === MAX_ATTACHMENT_BYTES ? 'attachment_too_large' : 'attachment_quota_exceeded'
+        return c.json({ error }, 413)
+      }
       const result = addAttachment(
         deps.db,
         id,
         { filename: c.req.query('filename'), contentType: c.req.header('content-type'), data },
         actorOf(c),
+        deps.attachmentQuota,
       )
       if (!result.ok) return c.json({ error: result.error }, ATTACHMENT_STATUS[result.error])
       deps.changes.publishLead(deps.db, 'lead.updated', id, actorOf(c))
       return c.json({ lead: result.value }, 201)
-    },
-  )
+    } finally {
+      deps.attachmentUploads.release()
+    }
+  })
 
   /**
    * Always a download, never a page: an uploaded HTML or SVG file served inline

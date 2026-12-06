@@ -5,6 +5,7 @@ import {
   MAX_FUNNEL_NAME_LENGTH,
   MAX_NOTIFY_RECIPIENTS,
   MAX_PERSON_NAME_LENGTH,
+  MAX_RULE_HOURS,
   MAX_SETTINGS_NAME_LENGTH,
   MAX_STAGE_NAME_LENGTH,
   MAX_TEMPLATE_BODY_LENGTH,
@@ -14,15 +15,28 @@ import {
   type AccountPatch,
   type ApiKeyRecord,
   type ChangeEvent,
+  type ChecklistItem,
+  type ChecklistPatchEntry,
   type EmailSettings,
   type EmailSettingsPatch,
   type EmailTemplate,
   type EmailTemplateDraft,
   type EmailTemplatePreview,
+  type FieldDefinition,
+  type FieldFillResult,
+  type FieldPatch,
+  type FieldValue,
   type FunnelPatch,
   type FunnelRecord,
+  type NewField,
+  type NewStageRule,
+  type StageRule,
+  type StageRulePatch,
+  type StageRulePreview,
   type LeadDetail,
   type LeadPage,
+  type LeadSort,
+  type NewNote,
   type LeadRecord,
   type LiveNotification,
   type NewLead,
@@ -51,6 +65,11 @@ export type {
   Role,
   ChangeEvent,
   ChangeType,
+  ChecklistEntry,
+  ChecklistItem,
+  ChecklistPatchEntry,
+  ChecklistResult,
+  ChecklistStatus,
   NewLead,
   NewWebhookResult,
   WebhookDelivery,
@@ -60,6 +79,10 @@ export type {
   EmailTemplate,
   EmailTemplateDraft,
   EmailTemplatePreview,
+  FieldDefinition,
+  FieldOption,
+  FieldType,
+  FieldValue,
   FunnelForm,
   FunnelPatch,
   FunnelRecord,
@@ -68,8 +91,14 @@ export type {
   LeadEventRecord,
   LeadPage,
   LeadRecord,
+  LeadSort,
   LiveNotification,
+  NewNote,
+  ContactKind,
+  RuleCondition,
   StageRecord,
+  StageRule,
+  StageRulePreview,
 } from '@philo/sdk'
 
 /** The screens always say which view they want and page explicitly. */
@@ -79,6 +108,10 @@ export interface LeadQuery {
   stageId?: number | undefined
   search?: string | undefined
   isSpam: boolean
+  inStageOver?: number | undefined
+  noContactOver?: number | undefined
+  sort?: LeadSort | undefined
+  order?: 'asc' | 'desc' | undefined
   limit: number
   offset: number
 }
@@ -95,6 +128,15 @@ export const BOARD_COLUMN_SIZE = 25
 
 export {
   CHANGE_TYPES,
+  MAX_RULE_HOURS,
+  RULE_PREVIEW_LIMIT,
+  CHECKLIST_RESULTS,
+  CONTACT_KINDS,
+  FIELD_KEY_PATTERN,
+  MAX_CHECKLIST_TEXT_LENGTH,
+  FIELD_TYPES,
+  MAX_FIELD_TEXT_LENGTH,
+  MAX_OPTION_LENGTH,
   HONEYPOT_FIELD,
   MAX_API_KEY_NAME_LENGTH,
   MAX_ATTACHMENT_BYTES,
@@ -117,11 +159,19 @@ const MESSAGES: Record<string, string> = {
   not_found: 'That lead no longer exists.',
   invalid_stage: 'That stage no longer exists. Reload and try again.',
   invalid_note: 'A note has to have text, and fit within 5,000 characters.',
+  invalid_contact_kind: 'Pick how you reached the lead: call, email, text or meeting.',
+  invalid_contacted_at: 'A contact cannot be dated in the future, or before the lead came in.',
+  invalid_field_value: 'That value does not fit the field. Check the highlighted field and try again.',
+  invalid_field_values: 'Those field values could not be saved.',
+  invalid_checklist_item: 'That checklist item is no longer on this funnel\'s checklist. Reload and try again.',
+  invalid_checklist: 'Those checklist results could not be saved.',
   invalid_contact: 'Those contact details are not valid.',
   email_or_phone_required: 'A lead needs either an email address or a phone number.',
   invalid_details: 'Those details could not be saved — a name may be too long, or the lead holds too much already.',
   invalid_attachment: 'That file is empty or its name cannot be used.',
   attachment_too_large: `A file can be at most ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB.`,
+  attachment_quota_exceeded: 'There is no room left for that file. Remove files from this lead, or ask an admin to raise the limit.',
+  attachment_upload_busy: 'Other uploads are in progress. Try again in a moment.',
   attachment_not_found: 'That file has already been removed. Reload to see the current list.',
   invalid_request: 'The server could not read that request.',
   unauthorized: 'Your session has expired. Sign in again.',
@@ -139,6 +189,7 @@ const STAGE_MESSAGES: Record<string, string> = {
   invalid_order: 'The funnel changed while that reorder was in flight. Reload and try again.',
   stage_not_empty: 'Move its leads to another stage before deleting this one.',
   last_stage: 'A funnel has to keep at least one stage.',
+  stage_in_use: 'An automatic rule uses this stage. Delete that rule under Funnel settings, Rules, first.',
   too_many_stages: 'That is as many stages as one funnel can hold.',
   no_pipeline: 'The funnel is unavailable. Reload and try again.',
   funnel_not_found: 'That funnel no longer exists. Reload and try again.',
@@ -239,7 +290,7 @@ export function moveLeadStage(id: number, stageId: number): Promise<LeadDetail> 
   return philo.leads.moveStage(id, stageId)
 }
 
-export function addLeadNote(id: number, note: string): Promise<LeadDetail> {
+export function addLeadNote(id: number, note: string | NewNote): Promise<LeadDetail> {
   return philo.leads.addNote(id, note)
 }
 
@@ -251,6 +302,16 @@ export function promoteLead(id: number): Promise<LeadDetail> {
 /** Sets each key given; a null value removes that key. Other keys are untouched. */
 export function updateLeadDetails(id: number, details: Record<string, unknown>): Promise<LeadDetail> {
   return philo.leads.update(id, { details })
+}
+
+/** Typed values by key; `null` clears one — ADR-0014. */
+export function updateLeadFieldValues(id: number, fieldValues: Record<string, FieldValue | null>): Promise<LeadDetail> {
+  return philo.leads.update(id, { fieldValues })
+}
+
+/** Results by checklist item key; `null` removes one — ADR-0014. */
+export function updateLeadChecklist(id: number, checklist: Record<string, ChecklistPatchEntry | null>): Promise<LeadDetail> {
+  return philo.leads.update(id, { checklist })
 }
 
 export function uploadAttachment(id: number, file: File): Promise<LeadDetail> {
@@ -295,6 +356,8 @@ const SETTINGS_MESSAGES: Record<string, string> = {
   // bytes and the box counts characters, which differ for anything non-ASCII.
   payload_too_large: 'That is larger than the server will accept. Shorten the body.',
   invalid_subscription: 'This browser gave out a push subscription the server could not use.',
+  too_many_subscriptions:
+    'That is as many devices as Philo will send notifications to. Turn notifications off on one you no longer use first.',
 }
 
 /**
@@ -554,4 +617,130 @@ export function updateAccount(patch: AccountPatch): Promise<Account> {
 
 export function changePassword(currentPassword: string, newPassword: string): Promise<void> {
   return philo.account.changePassword(currentPassword, newPassword)
+}
+
+
+const FIELD_MESSAGES: Record<string, string> = {
+  funnel_not_found: 'That funnel no longer exists. Reload to see the current list.',
+  field_not_found: 'That field no longer exists. Reload to see the current list.',
+  invalid_key: 'A key starts with a lowercase letter and uses only lowercase letters, digits and underscores, up to 64 characters.',
+  key_taken: 'This funnel already has a field with that key.',
+  invalid_label: 'A field needs a label.',
+  invalid_type: 'Pick a type for the field.',
+  invalid_options: 'Each choice needs a name of up to 100 characters, and no two can be the same.',
+  invalid_intake_keys: 'List up to 20 form keys, separated by commas.',
+  field_fixed: 'A field\'s key and type cannot change. Add a new field instead.',
+  too_many_fields: 'That is as many fields as one funnel can hold.',
+  invalid_order: 'The fields changed while that was in flight. Reload and try again.',
+}
+
+export function fieldErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    const message = FIELD_MESSAGES[error.code]
+    if (message !== undefined) return message
+  }
+  return apiErrorMessage(error)
+}
+
+export function fetchFields(funnelId: number, signal?: AbortSignal): Promise<FieldDefinition[]> {
+  return philo.funnels.fields.list(funnelId, signal)
+}
+
+export function createField(funnelId: number, field: NewField): Promise<FieldDefinition> {
+  return philo.funnels.fields.create(funnelId, field)
+}
+
+export function updateField(funnelId: number, fieldId: number, patch: FieldPatch): Promise<FieldDefinition> {
+  return philo.funnels.fields.update(funnelId, fieldId, patch)
+}
+
+export function deleteField(funnelId: number, fieldId: number): Promise<FieldDefinition[]> {
+  return philo.funnels.fields.delete(funnelId, fieldId)
+}
+
+export function reorderFields(funnelId: number, fieldIds: number[]): Promise<FieldDefinition[]> {
+  return philo.funnels.fields.reorder(funnelId, fieldIds)
+}
+
+export function fillFieldFromIntake(funnelId: number, fieldId: number): Promise<FieldFillResult> {
+  return philo.funnels.fields.fillFromIntake(funnelId, fieldId)
+}
+
+const CHECKLIST_MESSAGES: Record<string, string> = {
+  invalid_key: 'A key starts with a lowercase letter and uses only lowercase letters, digits and underscores.',
+  key_taken: 'This checklist already has an item with that key.',
+  invalid_question: 'An item needs a question of up to 2,000 characters.',
+  item_fixed: 'An item\'s key cannot change. Add a new item instead.',
+  too_many_items: 'That is as many items as one checklist can hold.',
+  invalid_order: 'The checklist changed while that was in flight. Reload and try again.',
+}
+
+export function checklistErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    const message = CHECKLIST_MESSAGES[error.code]
+    if (message !== undefined) return message
+  }
+  return apiErrorMessage(error)
+}
+
+export function fetchChecklist(funnelId: number, signal?: AbortSignal): Promise<ChecklistItem[]> {
+  return philo.funnels.checklist.list(funnelId, signal)
+}
+
+export function createChecklistItem(funnelId: number, item: { key: string; question: string }): Promise<ChecklistItem> {
+  return philo.funnels.checklist.create(funnelId, item)
+}
+
+export function updateChecklistItem(funnelId: number, itemId: number, question: string): Promise<ChecklistItem> {
+  return philo.funnels.checklist.update(funnelId, itemId, { question })
+}
+
+export function deleteChecklistItem(funnelId: number, itemId: number): Promise<ChecklistItem[]> {
+  return philo.funnels.checklist.delete(funnelId, itemId)
+}
+
+export function reorderChecklistItems(funnelId: number, itemIds: number[]): Promise<ChecklistItem[]> {
+  return philo.funnels.checklist.reorder(funnelId, itemIds)
+}
+
+const RULE_MESSAGES: Record<string, string> = {
+  invalid_stage: 'Pick two different stages of this funnel.',
+  invalid_condition: 'Pick when the rule applies.',
+  invalid_hours: `Hours must be a whole number from 1 to ${MAX_RULE_HOURS.toLocaleString('en-US')}.`,
+  too_many_rules: 'That is as many rules as one funnel can hold.',
+  rule_not_found: 'That rule no longer exists. Reload and try again.',
+  preview_changed: 'More leads would move now than the preview showed. Check the new preview before turning it on.',
+}
+
+export function ruleErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    const message = RULE_MESSAGES[error.code]
+    if (message !== undefined) return message
+  }
+  return apiErrorMessage(error)
+}
+
+export function fetchRules(funnelId: number, signal?: AbortSignal): Promise<StageRule[]> {
+  return philo.funnels.rules.list(funnelId, signal)
+}
+
+export function createRule(funnelId: number, rule: NewStageRule): Promise<StageRule> {
+  return philo.funnels.rules.create(funnelId, rule)
+}
+
+export function previewRule(funnelId: number, ruleId: number): Promise<StageRulePreview> {
+  return philo.funnels.rules.preview(funnelId, ruleId)
+}
+
+/** `expectedCount` is the total the person was shown. */
+export function enableRule(funnelId: number, ruleId: number, expectedCount: number): Promise<StageRule> {
+  return philo.funnels.rules.enable(funnelId, ruleId, expectedCount)
+}
+
+export function updateRule(funnelId: number, ruleId: number, patch: StageRulePatch): Promise<StageRule> {
+  return philo.funnels.rules.update(funnelId, ruleId, patch)
+}
+
+export function deleteRule(funnelId: number, ruleId: number): Promise<StageRule[]> {
+  return philo.funnels.rules.delete(funnelId, ruleId)
 }

@@ -3,8 +3,16 @@ import { vi } from 'vitest'
 import type {
   ApiKeyRecord,
   ChangeEvent,
+  ChecklistEntry,
+  ChecklistItem,
+  ChecklistResult,
+  ChecklistStatus,
+  StageRule,
   EmailSettings,
   EmailTemplate,
+  FieldDefinition,
+  FieldOption,
+  FieldType,
   FunnelRecord,
   LeadDetail,
   LeadEventRecord,
@@ -52,6 +60,12 @@ export interface FakeApi {
   funnels: FunnelRecord[]
   /** Templates of every funnel but the default, whose are `emailTemplates`. */
   funnelTemplates: Record<number, EmailTemplate[]>
+  /** Typed field definitions of every funnel — ADR-0014. */
+  fields: FieldDefinition[]
+  /** Screening checklist items of every funnel — ADR-0014. */
+  checklistItems: ChecklistItem[]
+  /** Stage-timer rules of every funnel — ADR-0014. */
+  rules: StageRule[]
   /** Flip to make every authenticated call answer 401, as an expired session does. */
   expired: boolean
   /** Set to a pending promise to hold every answer until it resolves. */
@@ -228,7 +242,13 @@ export function makeLead(overrides: Partial<LeadDetail> & { id: number }): LeadD
     isSpam: false,
     fields: {},
     details: {},
+    fieldValues: {},
+    fieldIssues: [],
+    checklist: {},
+    checklistStatus: 'none',
     attachments: [],
+    stageEnteredAt: '2026-07-01T12:00:00.000Z',
+    lastContactAt: null,
     createdAt: '2026-07-01T12:00:00.000Z',
     updatedAt: '2026-07-01T12:00:00.000Z',
     events: [
@@ -274,13 +294,16 @@ function listLeads(api: FakeApi, query: URLSearchParams) {
   const search = query.get('search')?.toLowerCase() ?? ''
   const limit = Number(query.get('limit') ?? '50')
   const offset = Number(query.get('offset') ?? '0')
+  const noContactOver = query.get('noContactOver')
+  const cutoff = noContactOver === null ? undefined : Date.now() - Number(noContactOver) * 3_600_000
 
   const matched = api.leads.filter(
     (lead) =>
       lead.isSpam === isSpam &&
       (stage === null || lead.stageId === Number(stage)) &&
       (funnel === null || lead.funnelId === Number(funnel)) &&
-      (search === '' || searchable(lead).includes(search)),
+      (search === '' || searchable(lead).includes(search)) &&
+      (cutoff === undefined || lead.lastContactAt === null || Date.parse(lead.lastContactAt) <= cutoff),
   )
   return {
     leads: matched.slice(offset, offset + limit),
@@ -400,6 +423,217 @@ function funnelsWithCounts(api: FakeApi): FunnelRecord[] {
       leadCount: api.leads.filter((lead) => lead.funnelId === funnel.id).length,
     }))
     .toSorted((a, b) => a.id - b.id)
+}
+
+/** The overall result, derived from the funnel's current items as the server derives it. */
+function checklistStatusOf(api: FakeApi, lead: { funnelId: number; checklist: Record<string, ChecklistEntry> }): ChecklistStatus {
+  const items = api.checklistItems.filter((item) => item.funnelId === lead.funnelId)
+  if (items.length === 0) return 'none'
+  const results = items.map((item) => lead.checklist[item.key]?.result)
+  if (results.includes('flag')) return 'flag'
+  return results.every((result) => result === 'pass') ? 'pass' : 'pending'
+}
+
+/** A funnel's screening checklist, with the server's key refusals — ADR-0014. */
+function handleChecklist(api: FakeApi, method: string, path: string, body: unknown): Response | undefined {
+  const match = /^\/api\/v1\/funnels\/(\d+)\/checklist(?:\/(reorder|\d+))?$/.exec(path)
+  if (match === null) return undefined
+  const funnelId = Number(match[1])
+  if (!api.funnels.some((funnel) => funnel.id === funnelId)) return jsonResponse(404, { error: 'funnel_not_found' })
+  const payload = (body ?? {}) as Record<string, unknown>
+  const ofFunnel = () =>
+    api.checklistItems.filter((item) => item.funnelId === funnelId).toSorted((a, b) => a.position - b.position)
+
+  if (match[2] === undefined) {
+    if (method === 'GET') return jsonResponse(200, { items: ofFunnel() })
+    if (method !== 'POST') return undefined
+    const key = payload['key']
+    if (typeof key !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(key)) return jsonResponse(400, { error: 'invalid_key' })
+    if (ofFunnel().some((item) => item.key === key)) return jsonResponse(409, { error: 'key_taken' })
+    const question = typeof payload['question'] === 'string' ? payload['question'].trim() : ''
+    if (question === '') return jsonResponse(400, { error: 'invalid_question' })
+    const item: ChecklistItem = {
+      id: api.checklistItems.reduce((next, row) => Math.max(next, row.id + 1), 1),
+      funnelId,
+      key,
+      question,
+      position: ofFunnel().length,
+      createdAt: new Date().toISOString(),
+    }
+    api.checklistItems.push(item)
+    return jsonResponse(201, { item })
+  }
+  if (match[2] === 'reorder' && method === 'POST') {
+    for (const [position, id] of (payload['itemIds'] as number[]).entries()) {
+      const item = api.checklistItems.find((row) => row.id === id)
+      if (item !== undefined) item.position = position
+    }
+    return jsonResponse(200, { items: ofFunnel() })
+  }
+  const item = ofFunnel().find((row) => row.id === Number(match[2]))
+  if (item === undefined) return jsonResponse(404, { error: 'item_not_found' })
+  if (method === 'PATCH') {
+    if (typeof payload['question'] === 'string') item.question = payload['question'].trim()
+    return jsonResponse(200, { item })
+  }
+  if (method === 'DELETE') {
+    api.checklistItems = api.checklistItems.filter((row) => row.id !== item.id)
+    return jsonResponse(200, { items: ofFunnel() })
+  }
+  return undefined
+}
+
+/** Who a rule would move now, as the server's preview counts them. */
+function ruleDue(api: FakeApi, rule: Pick<StageRule, 'fromStageId' | 'condition' | 'hours'>) {
+  const cutoff = Date.now() - rule.hours * 3_600_000
+  return api.leads
+    .filter(
+      (lead) =>
+        lead.stageId === rule.fromStageId &&
+        !lead.isSpam &&
+        Date.parse(lead.stageEnteredAt) <= cutoff &&
+        (rule.condition === 'time_in_stage' || lead.lastContactAt === null || Date.parse(lead.lastContactAt) <= cutoff),
+    )
+    .toSorted((a, b) => Date.parse(a.stageEnteredAt) - Date.parse(b.stageEnteredAt))
+}
+
+/** A funnel's stage-timer rules: created off, enabled against a preview's count — ADR-0014. */
+function handleRules(api: FakeApi, method: string, path: string, body: unknown): Response | undefined {
+  const match = /^\/api\/v1\/funnels\/(\d+)\/rules(?:\/(\d+))?(\/preview|\/enable)?$/.exec(path)
+  if (match === null) return undefined
+  const funnelId = Number(match[1])
+  if (!api.funnels.some((funnel) => funnel.id === funnelId)) return jsonResponse(404, { error: 'funnel_not_found' })
+  const payload = (body ?? {}) as Record<string, unknown>
+  const ofFunnel = () => api.rules.filter((rule) => rule.funnelId === funnelId).toSorted((a, b) => a.id - b.id)
+
+  if (match[2] === undefined) {
+    if (method === 'GET') return jsonResponse(200, { rules: ofFunnel() })
+    if (method !== 'POST') return undefined
+    if (payload['fromStageId'] === payload['toStageId']) return jsonResponse(400, { error: 'invalid_stage' })
+    const rule: StageRule = {
+      id: api.rules.reduce((next, row) => Math.max(next, row.id + 1), 1),
+      funnelId,
+      fromStageId: payload['fromStageId'] as number,
+      toStageId: payload['toStageId'] as number,
+      condition: payload['condition'] as StageRule['condition'],
+      hours: payload['hours'] as number,
+      enabled: false,
+      createdAt: new Date().toISOString(),
+      actor: `user:${api.user?.id ?? 0}`,
+    }
+    api.rules.push(rule)
+    return jsonResponse(201, { rule })
+  }
+  const rule = ofFunnel().find((row) => row.id === Number(match[2]))
+  if (rule === undefined) return jsonResponse(404, { error: 'rule_not_found' })
+  if (match[3] === '/preview' && method === 'POST') {
+    const due = ruleDue(api, { ...rule, ...(payload as Partial<StageRule>) })
+    return jsonResponse(200, {
+      total: due.length,
+      leads: due.slice(0, 200).map((lead) => ({ id: lead.id, name: lead.name, stageEnteredAt: lead.stageEnteredAt, lastContactAt: lead.lastContactAt })),
+    })
+  }
+  if (match[3] === '/enable' && method === 'POST') {
+    const count = ruleDue(api, rule).length
+    if (typeof payload['expectedCount'] !== 'number') return jsonResponse(400, { error: 'expected_count_required' })
+    if (count > payload['expectedCount']) return jsonResponse(409, { error: 'preview_changed', count })
+    rule.enabled = true
+    return jsonResponse(200, { rule })
+  }
+  if (match[3] !== undefined) return undefined
+  if (method === 'PATCH') {
+    if (payload['enabled'] === false) rule.enabled = false
+    return jsonResponse(200, { rule })
+  }
+  if (method === 'DELETE') {
+    api.rules = api.rules.filter((row) => row.id !== rule.id)
+    return jsonResponse(200, { rules: ofFunnel() })
+  }
+  return undefined
+}
+
+/** Options as the server takes them: a bare string is both value and label. */
+function toOptions(raw: unknown): FieldOption[] {
+  return Array.isArray(raw)
+    ? raw.map((option: unknown) => (typeof option === 'string' ? { value: option, label: option } : (option as FieldOption)))
+    : []
+}
+
+/** A funnel's typed fields, with the server's key and limit refusals — ADR-0014. */
+function handleFields(api: FakeApi, method: string, path: string, body: unknown): Response | undefined {
+  const match = /^\/api\/v1\/funnels\/(\d+)\/fields(?:\/(reorder|\d+))?(\/fill)?$/.exec(path)
+  if (match === null) return undefined
+  const funnelId = Number(match[1])
+  if (!api.funnels.some((funnel) => funnel.id === funnelId)) return jsonResponse(404, { error: 'funnel_not_found' })
+  const payload = (body ?? {}) as Record<string, unknown>
+  const ofFunnel = () =>
+    api.fields.filter((field) => field.funnelId === funnelId).toSorted((a, b) => a.position - b.position)
+
+  if (match[2] === undefined) {
+    if (method === 'GET') return jsonResponse(200, { fields: ofFunnel() })
+    if (method !== 'POST') return undefined
+    const key = payload['key']
+    if (typeof key !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(key)) return jsonResponse(400, { error: 'invalid_key' })
+    if (ofFunnel().some((field) => field.key === key)) return jsonResponse(409, { error: 'key_taken' })
+    const label = typeof payload['label'] === 'string' ? payload['label'].trim() : ''
+    if (label === '') return jsonResponse(400, { error: 'invalid_label' })
+    const id = api.fields.reduce((next, field) => Math.max(next, field.id + 1), 1)
+    const field: FieldDefinition = {
+      id,
+      funnelId,
+      key,
+      label,
+      type: payload['type'] as FieldType,
+      options: toOptions(payload['options']),
+      intakeKeys: (payload['intakeKeys'] as string[] | undefined) ?? [],
+      position: ofFunnel().length,
+      createdAt: new Date().toISOString(),
+    }
+    api.fields.push(field)
+    return jsonResponse(201, { field })
+  }
+  if (match[2] === 'reorder' && method === 'POST') {
+    const ids = payload['fieldIds'] as number[]
+    for (const [position, id] of ids.entries()) {
+      const field = api.fields.find((row) => row.id === id)
+      if (field !== undefined) field.position = position
+    }
+    return jsonResponse(200, { fields: ofFunnel() })
+  }
+  const field = ofFunnel().find((row) => row.id === Number(match[2]))
+  if (field === undefined) return jsonResponse(404, { error: 'field_not_found' })
+  if (match[3] === '/fill' && method === 'POST') {
+    let filled = 0
+    let issues = 0
+    for (const lead of api.leads.filter((row) => row.funnelId === funnelId)) {
+      if (lead.fieldValues[field.key] !== undefined) continue
+      const answer = field.intakeKeys.map((key) => lead.fields[key]).find((value) => value !== undefined && value !== '')
+      if (answer === undefined) continue
+      if (field.type === 'number' && !Number.isFinite(Number(answer))) {
+        issues += 1
+        continue
+      }
+      lead.fieldValues = { ...lead.fieldValues, [field.key]: field.type === 'number' ? Number(answer) : answer }
+      filled += 1
+    }
+    return jsonResponse(200, { filled, issues })
+  }
+  if (match[3] !== undefined) return undefined
+  if (method === 'PATCH') {
+    if (payload['key'] !== undefined && payload['key'] !== field.key) return jsonResponse(400, { error: 'field_fixed' })
+    if (typeof payload['label'] === 'string') field.label = payload['label'].trim()
+    if (payload['options'] !== undefined) field.options = toOptions(payload['options'])
+    if (Array.isArray(payload['intakeKeys'])) field.intakeKeys = payload['intakeKeys'] as string[]
+    return jsonResponse(200, { field })
+  }
+  if (method === 'DELETE') {
+    api.fields = api.fields.filter((row) => row.id !== field.id)
+    for (const lead of api.leads) {
+      if (lead.funnelId === funnelId) lead.fieldIssues = lead.fieldIssues.filter((key) => key !== field.key)
+    }
+    return jsonResponse(200, { fields: ofFunnel() })
+  }
+  return undefined
 }
 
 /** Funnels with the server's refusals — ADR-0009. */
@@ -1121,6 +1355,12 @@ function handle(
   if (pushAnswer !== undefined) return pushAnswer
   const keyAnswer = handleApiKeys(api, method, path, body)
   if (keyAnswer !== undefined) return keyAnswer
+  const checklistAnswer = handleChecklist(api, method, path, body)
+  if (checklistAnswer !== undefined) return checklistAnswer
+  const ruleAnswer = handleRules(api, method, path, body)
+  if (ruleAnswer !== undefined) return ruleAnswer
+  const fieldAnswer = handleFields(api, method, path, body)
+  if (fieldAnswer !== undefined) return fieldAnswer
   const funnelAnswer = handleFunnels(api, method, path, body)
   if (funnelAnswer !== undefined) return funnelAnswer
   const stageAnswer = handleStages(api, method, path, query, body)
@@ -1139,6 +1379,7 @@ function handle(
   if (lead === undefined) return jsonResponse(404, { error: 'not_found' })
 
   const action = match[2]
+  lead.checklistStatus = checklistStatusOf(api, lead)
   if (method === 'GET' && action === undefined) return jsonResponse(200, { lead })
   if (method === 'DELETE' && action === undefined) {
     api.leads = api.leads.filter((row) => row !== lead)
@@ -1147,6 +1388,14 @@ function handle(
 
   const payload = (body ?? {}) as Record<string, unknown>
   if (method === 'PATCH' && action === undefined) {
+    // Refused before anything is written, as the server's one transaction is.
+    const checklistPatch = (payload['checklist'] ?? {}) as Record<string, { result: ChecklistResult; answer?: string | null } | null>
+    const items = api.checklistItems.filter((item) => item.funnelId === lead.funnelId)
+    for (const [key, entry] of Object.entries(checklistPatch)) {
+      if (entry !== null && !items.some((item) => item.key === key)) {
+        return jsonResponse(422, { error: 'invalid_checklist_item', key })
+      }
+    }
     const patch = (payload['details'] ?? {}) as Record<string, unknown>
     const details = new Map(Object.entries(lead.details))
     for (const [key, value] of Object.entries(patch)) {
@@ -1156,12 +1405,59 @@ function handle(
     lead.details = Object.fromEntries(details)
     const keys = Object.keys(patch).toSorted()
     if (keys.length > 0) pushEvent(lead, { type: 'details_changed', payload: { keys }, actor: `user:${TEST_USER.id}` })
+    const valuePatch = (payload['fieldValues'] ?? {}) as Record<string, unknown>
+    const defined = api.fields.filter((field) => field.funnelId === lead.funnelId)
+    for (const [key, value] of Object.entries(valuePatch)) {
+      if (value !== null && !defined.some((field) => field.key === key)) {
+        return jsonResponse(422, { error: 'invalid_field_value', key })
+      }
+    }
+    const values = new Map(Object.entries(lead.fieldValues))
+    for (const [key, value] of Object.entries(valuePatch)) {
+      if (value === null) values.delete(key)
+      else values.set(key, value)
+    }
+    lead.fieldValues = Object.fromEntries(values)
+    const valueKeys = Object.keys(valuePatch).toSorted()
+    lead.fieldIssues = lead.fieldIssues.filter((key) => !valueKeys.includes(key))
+    if (valueKeys.length > 0) {
+      pushEvent(lead, { type: 'fields_changed', payload: { keys: valueKeys }, actor: `user:${TEST_USER.id}` })
+    }
+    const results = new Map(Object.entries(lead.checklist))
+    for (const [key, entry] of Object.entries(checklistPatch).toSorted(([a], [b]) => a.localeCompare(b))) {
+      const before = results.get(key)
+      if (entry === null) {
+        if (before === undefined) continue
+        results.delete(key)
+        pushEvent(lead, { type: 'checklist_updated', payload: { key, from: before.result, to: null }, actor: `user:${TEST_USER.id}` })
+        continue
+      }
+      const answer = entry.answer === undefined ? (before?.answer ?? null) : entry.answer?.trim() || null
+      if (before?.result === entry.result && before.answer === answer) continue
+      results.set(key, { result: entry.result, answer, at: new Date().toISOString(), by: `user:${TEST_USER.id}` })
+      pushEvent(lead, {
+        type: 'checklist_updated',
+        payload: { key, from: before?.result ?? null, to: entry.result },
+        actor: `user:${TEST_USER.id}`,
+      })
+    }
+    lead.checklist = Object.fromEntries(results)
+    lead.checklistStatus = checklistStatusOf(api, lead)
     return jsonResponse(200, { lead })
   }
   if (method === 'POST' && action === '/notes') {
     const note = payload['note']
     if (typeof note !== 'string' || note.trim() === '') return jsonResponse(400, { error: 'invalid_note' })
-    pushEvent(lead, { type: 'note_added', payload: { note }, actor: `user:${TEST_USER.id}` })
+    const contact = payload['contact']
+    if (contact === undefined) {
+      pushEvent(lead, { type: 'note_added', payload: { note }, actor: `user:${TEST_USER.id}` })
+      return jsonResponse(200, { lead })
+    }
+    const requested = payload['contactedAt']
+    const contactedAt = typeof requested === 'string' ? new Date(requested).toISOString() : new Date().toISOString()
+    if (Date.parse(contactedAt) > Date.now() + 60_000) return jsonResponse(400, { error: 'invalid_contacted_at' })
+    pushEvent(lead, { type: 'note_added', payload: { note, contact, contactedAt }, actor: `user:${TEST_USER.id}` })
+    if (lead.lastContactAt === null || contactedAt > lead.lastContactAt) lead.lastContactAt = contactedAt
     return jsonResponse(200, { lead })
   }
   if (method === 'POST' && action === '/stage') {
@@ -1281,6 +1577,9 @@ export function installFakeApi(overrides: Partial<FakeApi> & { signedIn?: boolea
     leads: [],
     funnels: TEST_FUNNELS,
     funnelTemplates: {},
+    fields: [],
+    checklistItems: [],
+    rules: [],
     expired: false,
     hold: undefined,
     offline: undefined,
@@ -1311,6 +1610,8 @@ export function installFakeApi(overrides: Partial<FakeApi> & { signedIn?: boolea
   api.stages = structuredClone(api.stages)
   api.funnels = structuredClone(api.funnels)
   api.funnelTemplates = structuredClone(api.funnelTemplates)
+  api.fields = structuredClone(api.fields)
+  api.checklistItems = structuredClone(api.checklistItems)
   api.emailSettings = structuredClone(api.emailSettings)
   api.emailTemplates = structuredClone(api.emailTemplates)
   api.apiKeys = structuredClone(api.apiKeys)

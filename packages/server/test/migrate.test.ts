@@ -297,3 +297,107 @@ describe('roles (ADR-0012)', () => {
     expect(principal).toMatchObject({ role: 'admin', actor: 'api_key:1' })
   })
 })
+
+describe('stage timers (ADR-0014)', () => {
+  const migration = journal.entries.find((entry) => entry.tag.endsWith('_stage_timers'))!
+
+  it('adds the columns in place, never rebuilding leads', () => {
+    // A rebuild of `leads` drops the FTS triggers — CONTRIBUTING.md.
+    const sql = readFileSync(join(MIGRATIONS_DIR, `${migration.tag}.sql`), 'utf8')
+    expect(sql).not.toMatch(/DROP TABLE|CREATE TABLE|RENAME/i)
+  })
+
+  it('backfills time in stage from the latest stage change, else creation, and no contact', () => {
+    const dataDir = tempDir('philo-timers-')
+    const sqlite = new Database(join(dataDir, DB_FILENAME))
+    sqlite.pragma('foreign_keys = ON')
+    migrate(drizzle(sqlite), { migrationsFolder: partialMigrationsDir(migration.idx) })
+    const pipelineId = sqlite.prepare("INSERT INTO pipelines (name, created_at) VALUES ('Default', 0)").run().lastInsertRowid
+    const stage = sqlite.prepare("INSERT INTO stages (pipeline_id, name, position) VALUES (?, 'New', 0)").run(pipelineId).lastInsertRowid
+    const insertLead = sqlite.prepare(
+      "INSERT INTO leads (email, current_stage_id, fields, details, is_spam, created_at, updated_at) VALUES (?, ?, '{}', '{}', 0, ?, ?)",
+    )
+    const moved = insertLead.run('moved@example.com', stage, 1_000, 1_000).lastInsertRowid
+    const never = insertLead.run('never@example.com', stage, 2_000, 2_000).lastInsertRowid
+    const event = sqlite.prepare("INSERT INTO lead_events (lead_id, type, payload, actor, created_at) VALUES (?, ?, '{}', 'system', ?)")
+    event.run(moved, 'created', 1_000)
+    event.run(moved, 'stage_changed', 5_000)
+    event.run(moved, 'stage_changed', 9_000)
+    event.run(moved, 'note_added', 12_000)
+    event.run(never, 'created', 2_000)
+    sqlite.close()
+
+    const db = openTracked(dataDir)
+    const rows = db
+      .select({ email: leads.email, entered: leads.stageEnteredAt, contact: leads.lastContactAt })
+      .from(leads)
+      .all()
+      .map((row) => ({ email: row.email, entered: row.entered.getTime(), contact: row.contact }))
+    expect(rows).toEqual([
+      { email: 'moved@example.com', entered: 9_000, contact: null },
+      { email: 'never@example.com', entered: 2_000, contact: null },
+    ])
+  })
+})
+
+describe('typed fields (ADR-0014)', () => {
+  const migration = journal.entries.find((entry) => entry.tag.endsWith('_typed_fields'))!
+
+  it('adds the lead columns in place, never rebuilding leads', () => {
+    const sql = readFileSync(join(MIGRATIONS_DIR, `${migration.tag}.sql`), 'utf8')
+    expect(sql).not.toMatch(/DROP TABLE `leads`|CREATE TABLE `leads`|RENAME/i)
+  })
+
+  it('keeps existing leads searchable, with empty values and no issues', () => {
+    const dataDir = tempDir('philo-fields-')
+    const sqlite = new Database(join(dataDir, DB_FILENAME))
+    sqlite.pragma('foreign_keys = ON')
+    migrate(drizzle(sqlite), { migrationsFolder: partialMigrationsDir(migration.idx) })
+    const pipelineId = sqlite.prepare("INSERT INTO pipelines (name, created_at) VALUES ('Default', 0)").run().lastInsertRowid
+    const stage = sqlite.prepare("INSERT INTO stages (pipeline_id, name, position) VALUES (?, 'New', 0)").run(pipelineId).lastInsertRowid
+    sqlite
+      .prepare(
+        "INSERT INTO leads (name, email, current_stage_id, fields, details, is_spam, created_at, updated_at) VALUES ('Quincy Old', 'q@example.com', ?, '{\"answer\":\"zebra\"}', '{}', 0, 0, 0)",
+      )
+      .run(stage)
+    sqlite.close()
+
+    const db = openTracked(dataDir)
+    const [lead] = db.select({ values: leads.fieldValues, issues: leads.fieldIssues }).from(leads).all()
+    expect(lead).toEqual({ values: '{}', issues: '[]' })
+    const hits = db.$client.prepare("SELECT rowid FROM leads_fts WHERE leads_fts MATCH 'zebra'").all()
+    expect(hits).toHaveLength(1)
+    // A malformed write is refused by the column's own CHECK.
+    expect(() => db.$client.prepare("UPDATE leads SET field_values = 'nope'").run()).toThrow(/CHECK/)
+  })
+})
+
+describe('screening checklists (ADR-0014)', () => {
+  const migration = journal.entries.find((entry) => entry.tag.endsWith('_screening_checklists'))!
+
+  it('adds the lead column in place, never rebuilding leads', () => {
+    const sql = readFileSync(join(MIGRATIONS_DIR, `${migration.tag}.sql`), 'utf8')
+    expect(sql).not.toMatch(/DROP TABLE `leads`|CREATE TABLE `leads`|RENAME|leads_fts/i)
+  })
+
+  it('gives existing leads an empty checklist and keeps them searchable', () => {
+    const dataDir = tempDir('philo-checklist-')
+    const sqlite = new Database(join(dataDir, DB_FILENAME))
+    sqlite.pragma('foreign_keys = ON')
+    migrate(drizzle(sqlite), { migrationsFolder: partialMigrationsDir(migration.idx) })
+    const pipelineId = sqlite.prepare("INSERT INTO pipelines (name, created_at) VALUES ('Default', 0)").run().lastInsertRowid
+    const stage = sqlite.prepare("INSERT INTO stages (pipeline_id, name, position) VALUES (?, 'New', 0)").run(pipelineId).lastInsertRowid
+    sqlite
+      .prepare(
+        "INSERT INTO leads (name, email, current_stage_id, fields, details, is_spam, created_at, updated_at) VALUES ('Quincy Old', 'q@example.com', ?, '{\"answer\":\"zebra\"}', '{}', 0, 0, 0)",
+      )
+      .run(stage)
+    sqlite.close()
+
+    const db = openTracked(dataDir)
+    const [lead] = db.select({ checklist: leads.checklist }).from(leads).all()
+    expect(lead).toEqual({ checklist: '{}' })
+    expect(db.$client.prepare("SELECT rowid FROM leads_fts WHERE leads_fts MATCH 'zebra'").all()).toHaveLength(1)
+    expect(() => db.$client.prepare("UPDATE leads SET checklist = 'nope'").run()).toThrow(/CHECK/)
+  })
+})
