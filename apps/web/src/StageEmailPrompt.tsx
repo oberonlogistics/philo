@@ -1,0 +1,108 @@
+import { useState, type ReactNode } from 'react'
+import {
+  fetchStageEmail,
+  moveLeadAndEmail,
+  moveLeadStage,
+  STAGE_EMAIL_SKIPPED,
+  type LeadDetail,
+  type StageEmailPreview,
+} from './api.ts'
+import { PreviewFrame } from './EmailTemplates.tsx'
+
+type Choice = 'send' | 'skip' | 'cancel'
+
+interface Pending {
+  email: StageEmailPreview
+  stageName: string
+  resolve: (choice: Choice) => void
+}
+
+export interface StageEmailMover {
+  /**
+   * Moves the lead, first asking whether to send the stage's email when it
+   * has one for this lead — ADR-0019. Resolves to the moved lead, or
+   * undefined when the person cancelled and nothing moved.
+   */
+  move: (leadId: number, stageId: number, stageName: string) => Promise<LeadDetail | undefined>
+  /** The confirm step and any note about the send. Render it once, anywhere. */
+  prompt: ReactNode
+}
+
+/**
+ * The PWA's half of "the person moving the lead confirms the send". Asked
+ * before the move, so cancelling leaves the lead where it was, and the
+ * default answer is not to send: an email cannot be taken back.
+ */
+export function useStageEmailMover(): StageEmailMover {
+  const [pending, setPending] = useState<Pending | undefined>(undefined)
+  const [notice, setNotice] = useState<{ text: string; ok: boolean } | undefined>(undefined)
+
+  async function move(leadId: number, stageId: number, stageName: string): Promise<LeadDetail | undefined> {
+    setNotice(undefined)
+    const offered = await fetchStageEmail(leadId, stageId)
+    if (offered.email === null) return moveLeadStage(leadId, stageId)
+
+    const email = offered.email
+    const choice = await new Promise<Choice>((resolve) => setPending({ email, stageName, resolve }))
+    setPending(undefined)
+    if (choice === 'cancel') return undefined
+    if (choice === 'skip') return moveLeadStage(leadId, stageId)
+
+    // Refused with 409 stage_email_changed if the email is no longer the one
+    // just read; the caller shows that, and nothing has moved.
+    const moved = await moveLeadAndEmail(leadId, stageId, email.hash)
+    const outcome = moved.stageEmail
+    setNotice(
+      outcome.status === 'sending'
+        ? { text: `Sending the ${stageName} email to ${outcome.to}.`, ok: true }
+        : outcome.status === 'draft'
+          ? { text: `The ${stageName} email to ${outcome.to} is waiting for approval in the lead's emails.`, ok: true }
+          : { text: STAGE_EMAIL_SKIPPED[outcome.reason], ok: false },
+    )
+    return moved.lead
+  }
+
+  const prompt = (
+    <>
+      {notice !== undefined && (
+        <p className={notice.ok ? 'notice notice-ok' : 'notice notice-warn'} role="status">
+          {notice.text}
+        </p>
+      )}
+      {pending !== undefined && (
+        <div className="modal-backdrop">
+          <div
+            className="panel modal stage-email-prompt"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="stage-email-title"
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') pending.resolve('cancel')
+            }}
+          >
+            <h2 id="stage-email-title">Send the {pending.stageName} email?</h2>
+            <p className="hint">
+              To <strong>{pending.email.to}</strong>. Once sent it cannot be taken back.
+            </p>
+            <p className="field-label">Subject</p>
+            <p className="preview-subject">{pending.email.subject}</p>
+            <PreviewFrame html={pending.email.body} title={`${pending.stageName} email preview`} />
+            <div className="settings-actions">
+              <button type="button" autoFocus onClick={() => pending.resolve('skip')}>
+                Move without sending
+              </button>
+              <button type="button" onClick={() => pending.resolve('send')}>
+                Move and send
+              </button>
+              <button type="button" className="link-button" onClick={() => pending.resolve('cancel')}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  )
+
+  return { move, prompt }
+}

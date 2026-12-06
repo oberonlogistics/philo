@@ -53,6 +53,13 @@ import type {
   WebhookDelivery,
   WebhookPatch,
   WebhookRecord,
+  LeadMessage,
+  LeadMessagePage,
+  UnmatchedMessagePage,
+  EmailImportResult,
+  StageEmailPreview,
+  StageEmailSkip,
+  StageMove,
 } from './types.ts'
 
 export type PhiloClientOptions = TransportOptions
@@ -81,6 +88,7 @@ function leadQueryString(query: LeadQuery): string {
   if (query.createdBefore !== undefined) params.set('createdBefore', dateParam(query.createdBefore))
   if (query.inStageOver !== undefined) params.set('inStageOver', String(query.inStageOver))
   if (query.noContactOver !== undefined) params.set('noContactOver', String(query.noContactOver))
+  if (query.noReplyOver !== undefined) params.set('noReplyOver', String(query.noReplyOver))
   for (const filter of query.fields ?? []) {
     if ('equals' in filter) params.set(`f.${filter.key}`, String(filter.equals))
     else if ('gte' in filter) params.set(`f.${filter.key}.gte`, String(filter.gte))
@@ -90,6 +98,10 @@ function leadQueryString(query: LeadQuery): string {
   }
   if (query.fieldIssues !== undefined) params.set('fieldIssues', String(query.fieldIssues))
   if (query.checklist !== undefined) params.set('checklist', query.checklist)
+  for (const key of ['utmSource', 'utmMedium', 'utmCampaign'] as const) {
+    const value = query[key]?.trim() ?? ''
+    if (value !== '') params.set(key, value)
+  }
   for (const check of query.checks ?? []) params.set(`check.${check.key}`, check.result)
   if (query.nextStep !== undefined) params.set('nextStep', query.nextStep)
   if (query.sortField !== undefined) params.set('sort', `field:${query.sortField}`)
@@ -172,6 +184,63 @@ export class PhiloClient {
 
     moveStage: (id: number, stageId: number): Promise<LeadDetail> =>
       this.#lead('POST', `/${id}/stage`, { stageId }),
+
+    /**
+     * A move that may send the stage's email — ADR-0019. Nothing is sent
+     * unless `sendEmail` is true; the answer says whether it is going out.
+     * With `emailHash` from `stageEmail`, the move is refused (409
+     * `stage_email_changed`) unless that exact email would still be sent.
+     */
+    move: (id: number, stageId: number, options: { sendEmail?: boolean; emailHash?: string } = {}): Promise<StageMove> =>
+      this.#http.request('POST', `${API}/leads/${id}/stage`, { stageId, ...options }),
+
+    /** The lead's thread, newest first — ADR-0019. */
+    messages: (
+      id: number,
+      query: { limit?: number | undefined; before?: number | undefined } = {},
+      signal?: AbortSignal,
+    ): Promise<LeadMessagePage> => {
+      const params = new URLSearchParams()
+      if (query.limit !== undefined) params.set('limit', String(query.limit))
+      if (query.before !== undefined) params.set('before', String(query.before))
+      const qs = params.size === 0 ? '' : `?${params.toString()}`
+      return this.#http.request('GET', `${API}/leads/${id}/messages${qs}`, undefined, signal)
+    },
+
+    /**
+     * Writes to the lead in plain text. Answers with the message: `queued` (sent
+     * right after) or, with `draft: true` or where the funnel holds this
+     * caller's email for approval, a `draft` a person approves — ADR-0019.
+     */
+    sendMessage: async (
+      id: number,
+      message: { subject: string; body: string; draft?: boolean | undefined },
+    ): Promise<LeadMessage> => {
+      const answer = await this.#http.request<{ message: LeadMessage }>('POST', `${API}/leads/${id}/messages`, message)
+      return answer.message
+    },
+
+    /**
+     * Files a .eml on the lead as imported mail — 5.5: its own date and
+     * direction stand, and a forward from the business is split into its
+     * messages. Uploading the same message twice stores it once.
+     */
+    importEmail: async (id: number, eml: Blob | Uint8Array<ArrayBuffer> | string): Promise<EmailImportResult> => {
+      const data = typeof eml === 'string' ? new TextEncoder().encode(eml) : eml
+      const res = await this.#http.send('POST', `${API}/leads/${id}/messages/import`, {
+        data,
+        contentType: 'message/rfc822',
+      })
+      return (await res.json()) as EmailImportResult
+    },
+
+    /** What moving into `stageId` would offer to send this lead, or null and why not. */
+    stageEmail: (
+      id: number,
+      stageId: number,
+      signal?: AbortSignal,
+    ): Promise<{ email: StageEmailPreview; reason: null } | { email: null; reason: StageEmailSkip }> =>
+      this.#http.request('GET', `${API}/leads/${id}/stage-email/${stageId}`, undefined, signal),
 
     /** The timeline alone, newest first and paged — for a lead whose whole record is long. */
     events: (id: number, query: LeadEventQuery = {}, signal?: AbortSignal): Promise<LeadEventPage> =>
@@ -573,6 +642,14 @@ export class PhiloClient {
       return body.template
     },
 
+    /** A stage's email only — ADR-0019. Saving one with `update` creates it. */
+    delete: async (trigger: string, funnelId?: number): Promise<void> => {
+      await this.#http.request(
+        'DELETE',
+        `${API}/settings/email/templates/${encodeURIComponent(trigger)}${funnelParam(funnelId)}`,
+      )
+    },
+
     /** Renders and saves nothing. */
     preview: async (
       trigger: string,
@@ -605,6 +682,53 @@ export class PhiloClient {
         draft,
       )
       return body.to
+    },
+  }
+
+  /** The review queue: inbound mail that named no lead — ADR-0019. Any user. */
+  readonly messages = {
+    unmatched: (
+      query: { limit?: number | undefined; before?: number | undefined } = {},
+      signal?: AbortSignal,
+    ): Promise<UnmatchedMessagePage> => {
+      const params = new URLSearchParams()
+      if (query.limit !== undefined) params.set('limit', String(query.limit))
+      if (query.before !== undefined) params.set('before', String(query.before))
+      const qs = params.size === 0 ? '' : `?${params.toString()}`
+      return this.#http.request('GET', `${API}/messages/unmatched${qs}`, undefined, signal)
+    },
+
+    /** Files a queued message on a lead; its timers move as if it had come in with the token. */
+    assign: async (id: number, leadId: number): Promise<LeadMessage> => {
+      const answer = await this.#http.request<{ message: LeadMessage }>('POST', `${API}/messages/${id}/assign`, { leadId })
+      return answer.message
+    },
+
+    /** A file held with a review-queue message. */
+    downloadAttachment: async (id: number, attachmentId: number, signal?: AbortSignal): Promise<Blob> => {
+      const res = await this.#http.send('GET', `${API}/messages/${id}/attachments/${attachmentId}`, undefined, signal)
+      return res.blob()
+    },
+
+    /** Deletes a message waiting in the review queue, or a draft, for good. */
+    discard: async (id: number): Promise<void> => {
+      await this.#http.request('DELETE', `${API}/messages/${id}`)
+    },
+
+    /** Drafts waiting for a person's approval, across funnels, oldest first — ADR-0019. */
+    drafts: (signal?: AbortSignal): Promise<LeadMessagePage> =>
+      this.#http.request('GET', `${API}/messages/drafts`, undefined, signal),
+
+    /** Edits a draft. */
+    updateDraft: async (id: number, patch: { subject?: string | undefined; body?: string | undefined }): Promise<LeadMessage> => {
+      const answer = await this.#http.request<{ message: LeadMessage }>('PATCH', `${API}/messages/${id}`, patch)
+      return answer.message
+    },
+
+    /** Approves and sends a draft. A person's own credential only: an API key or connector gets 403. */
+    approve: async (id: number): Promise<LeadMessage> => {
+      const answer = await this.#http.request<{ message: LeadMessage }>('POST', `${API}/messages/${id}/approve`, {})
+      return answer.message
     },
   }
 

@@ -1,6 +1,7 @@
 import { pkceChallenge, type Account, type Person, type WebConfig } from '@philo/sdk'
 import { vi } from 'vitest'
 import type {
+  HeldAttachment,
   ApiKeyRecord,
   ChangeEvent,
   ChecklistEntry,
@@ -12,6 +13,7 @@ import type {
   StageRule,
   EmailSettings,
   EmailTemplate,
+  LeadMessage,
   FieldDefinition,
   FieldOption,
   FieldType,
@@ -93,6 +95,12 @@ export interface FakeApi {
   emailTemplates: EmailTemplate[]
   /** Every template test-send that went out, rendered as the server would have. */
   templateEmailsSent: { trigger: string; subject: string; body: string }[]
+  /** Every stage email a move asked for — ADR-0019. */
+  stageEmailsSent: { leadId: number; stageId: number; to: string }[]
+  /** Rows in `lead_messages` — ADR-0019. Composed ones are stored as already sent. */
+  messages: LeadMessage[]
+  /** Rows in `held_attachments`: files kept with review-queue mail (5.5). */
+  heldAttachments: (HeldAttachment & { messageId: number; data: Blob })[]
   /** Rows in `api_keys`, as the server would hold them — no secret among them. */
   apiKeys: ApiKeyRecord[]
   /**
@@ -129,6 +137,10 @@ export interface FakeApi {
   links: string[]
   /** The instance's time zone — ADR-0017. */
   timezone: string
+  /** The local hour the daily digest goes out. */
+  digestHour: number
+  /** The signed-in user's own digest switch. */
+  followUpDigest: boolean
   /** Every request the app made, in order. */
   calls: {
     method: string
@@ -153,7 +165,7 @@ export const TEST_PEOPLE: Person[] = [
 export const TEST_PASSWORD = 'correct horse battery'
 
 /** What the server stores. `smtpPasswordSet` is derived on the way out, never held. */
-export type StoredEmailSettings = Omit<EmailSettings, 'smtpPasswordSet'> & { smtpPassword: string }
+export type StoredEmailSettings = Omit<EmailSettings, 'smtpPasswordSet' | 'receiving'> & { smtpPassword: string }
 
 export const TEST_EMAIL_SETTINGS: StoredEmailSettings = {
   smtpHost: 'smtp.example.com',
@@ -164,6 +176,7 @@ export const TEST_EMAIL_SETTINGS: StoredEmailSettings = {
   fromName: 'Example Co',
   fromAddress: 'no-reply@example.com',
   replyTo: 'hello@example.com',
+  replyDomain: '',
   businessName: 'Example Co',
 }
 
@@ -225,6 +238,7 @@ export const TEST_FUNNELS: FunnelRecord[] = [
     fromName: '',
     replyTo: '',
     notifyRecipients: [],
+    approval: 'off',
     leadCount: 0,
     forms: [{ id: 1, name: 'Default', formKey: 'form-one', intakeUrl: 'http://localhost:3000/api/intake/form-one' }],
     createdAt: '2026-07-01T12:00:00.000Z',
@@ -254,11 +268,13 @@ export function makeLead(overrides: Partial<LeadDetail> & { id: number }): LeadD
     details: {},
     fieldValues: {},
     fieldIssues: [],
+    attribution: {},
     checklist: {},
     checklistStatus: 'none',
     attachments: [],
     stageEnteredAt: '2026-07-01T12:00:00.000Z',
     lastContactAt: null,
+    lastReplyAt: null,
     nextStep: null,
     createdAt: '2026-07-01T12:00:00.000Z',
     updatedAt: '2026-07-01T12:00:00.000Z',
@@ -298,6 +314,11 @@ function pushEvent(lead: LeadDetail, event: Omit<LeadEventRecord, 'id' | 'create
   lead.events.push({ ...event, id: nextEventId, createdAt: new Date().toISOString() })
 }
 
+/** Exact and ignoring case, as the server matches attribution — ADR-0018. */
+function matchesUtm(value: string | undefined, wanted: string | null): boolean {
+  return wanted === null || value?.toLowerCase() === wanted.toLowerCase()
+}
+
 function listLeads(api: FakeApi, query: URLSearchParams) {
   const isSpam = query.get('spam') === 'true'
   const stage = query.get('stage')
@@ -308,6 +329,8 @@ function listLeads(api: FakeApi, query: URLSearchParams) {
   const nextStep = query.get('nextStep')
   const noContactOver = query.get('noContactOver')
   const cutoff = noContactOver === null ? undefined : Date.now() - Number(noContactOver) * 3_600_000
+  const noReplyOver = query.get('noReplyOver')
+  const replyCutoff = noReplyOver === null ? undefined : Date.now() - Number(noReplyOver) * 3_600_000
 
   const matched = api.leads.filter(
     (lead) =>
@@ -316,11 +339,15 @@ function listLeads(api: FakeApi, query: URLSearchParams) {
       (funnel === null || lead.funnelId === Number(funnel)) &&
       (search === '' || searchable(lead).includes(search)) &&
       (cutoff === undefined || lead.lastContactAt === null || Date.parse(lead.lastContactAt) <= cutoff) &&
+      (replyCutoff === undefined || lead.lastReplyAt === null || Date.parse(lead.lastReplyAt) <= replyCutoff) &&
       (nextStep === null ||
         (nextStep === 'none' && lead.nextStep === null) ||
         (nextStep === 'set' && lead.nextStep !== null) ||
         (nextStep === 'due' && lead.nextStep?.due === true) ||
-        (nextStep === 'overdue' && lead.nextStep?.overdue === true)),
+        (nextStep === 'overdue' && lead.nextStep?.overdue === true)) &&
+      matchesUtm(lead.attribution.utmSource, query.get('utmSource')) &&
+      matchesUtm(lead.attribution.utmMedium, query.get('utmMedium')) &&
+      matchesUtm(lead.attribution.utmCampaign, query.get('utmCampaign')),
   )
   return {
     leads: matched.slice(offset, offset + limit),
@@ -800,6 +827,12 @@ function handleFunnels(api: FakeApi, method: string, path: string, body: unknown
       }
       funnel.notifyRecipients = recipients.map((r: string) => r.toLowerCase())
     }
+    if (payload['approval'] !== undefined) {
+      if (!['off', 'agents', 'everyone'].includes(payload['approval'] as string)) {
+        return jsonResponse(400, { error: 'invalid_approval' })
+      }
+      funnel.approval = payload['approval'] as FunnelRecord['approval']
+    }
     return jsonResponse(200, { funnel: funnelsWithCounts(api).find((row) => row.id === funnel.id) })
   }
   if (method === 'DELETE') {
@@ -816,7 +849,7 @@ function handleFunnels(api: FakeApi, method: string, path: string, body: unknown
 
 function toSettingsResponse(stored: StoredEmailSettings): EmailSettings {
   const { smtpPassword, ...rest } = stored
-  return { ...rest, smtpPasswordSet: smtpPassword !== '' }
+  return { ...rest, smtpPasswordSet: smtpPassword !== '', receiving: false }
 }
 
 /**
@@ -828,13 +861,20 @@ function handleEmailSettings(api: FakeApi, method: string, path: string, body: u
   const payload = (body ?? {}) as Record<string, unknown>
 
   if (path === '/api/v1/settings/schedule' && method === 'GET') {
-    return jsonResponse(200, { settings: { timezone: api.timezone } })
+    return jsonResponse(200, { settings: { timezone: api.timezone, digestHour: api.digestHour } })
   }
   if (path === '/api/v1/settings/schedule' && method === 'PATCH') {
     const timezone = payload['timezone']
-    if (typeof timezone !== 'string' || timezone === '') return jsonResponse(400, { error: 'invalid_timezone' })
-    api.timezone = timezone
-    return jsonResponse(200, { settings: { timezone } })
+    const digestHour = payload['digestHour']
+    if (timezone !== undefined && (typeof timezone !== 'string' || timezone === '')) {
+      return jsonResponse(400, { error: 'invalid_timezone' })
+    }
+    if (digestHour !== undefined && (!Number.isInteger(digestHour) || (digestHour as number) < 0 || (digestHour as number) > 23)) {
+      return jsonResponse(400, { error: 'invalid_digest_hour' })
+    }
+    if (typeof timezone === 'string') api.timezone = timezone
+    if (typeof digestHour === 'number') api.digestHour = digestHour
+    return jsonResponse(200, { settings: { timezone: api.timezone, digestHour: api.digestHour } })
   }
 
   if (path === '/api/v1/settings/email' && method === 'GET') {
@@ -859,7 +899,7 @@ function handleEmailSettings(api: FakeApi, method: string, path: string, body: u
     for (const key of Object.keys(stored) as (keyof StoredEmailSettings)[]) {
       if (!(key in payload)) continue
       const value = payload[key]
-      if (key === 'fromAddress' || key === 'replyTo') {
+      if (key === 'fromAddress' || key === 'replyTo' || key === 'replyDomain') {
         stored[key] = String(value).trim().toLowerCase()
       } else if (key === 'smtpPort') {
         stored.smtpPort = value as number
@@ -910,9 +950,28 @@ function handleEmailTemplates(
       : (api.funnelTemplates[funnelId] ??= structuredClone(TEST_EMAIL_TEMPLATES))
   if (method === 'GET' && path === base) return jsonResponse(200, { templates })
 
-  const match = new RegExp(`^${base}/([a-z_]+)(/preview|/test)?$`).exec(path)
+  // The SDK encodes the trigger, so a stage email's colon arrives as %3A.
+  const match = new RegExp(`^${base}/([a-z_]+(?::[0-9]+)?)(/preview|/test)?$`).exec(decodeURIComponent(path))
   if (match === null) return undefined
-  const template = templates.find((row) => row.trigger === match[1])
+  const trigger = match[1]!
+  const isStage = trigger.startsWith('stage_changed:')
+  if (method === 'DELETE' && match[2] === undefined) {
+    if (!isStage) return jsonResponse(409, { error: 'not_deletable' })
+    const index = templates.findIndex((row) => row.trigger === trigger)
+    if (index === -1) return jsonResponse(404, { error: 'not_found' })
+    templates.splice(index, 1)
+    return new Response(null, { status: 204 })
+  }
+  let template = templates.find((row) => row.trigger === trigger)
+  const stageOfFunnel =
+    isStage && api.stages.some((stage) => `stage_changed:${stage.id}` === trigger && funnelOfStage(stage) === funnelId)
+  if (template === undefined && stageOfFunnel) {
+    template = { trigger, subject: '', body: '', enabled: true, updatedAt: '' }
+    if (method === 'PATCH' && match[2] === undefined) {
+      const payload = (body ?? {}) as Record<string, unknown>
+      if (typeof payload['subject'] === 'string' && typeof payload['body'] === 'string') templates.push(template)
+    }
+  }
   if (template === undefined) return jsonResponse(404, { error: 'not_found' })
 
   const payload = (body ?? {}) as Record<string, unknown>
@@ -960,6 +1019,22 @@ function handleEmailTemplates(
     return jsonResponse(200, { ok: true, to: TEMPLATE_TEST_RECIPIENT })
   }
   return undefined
+}
+
+/** The fake's half of GET /leads/:id/stage-email/:stageId — ADR-0019. */
+function stageEmailOffer(
+  api: FakeApi,
+  lead: FakeApi['leads'][number],
+  stageId: number,
+): { email: { to: string; subject: string; body: string; hash: string }; reason: null } | { email: null; reason: 'no_template' | 'no_email' } {
+  const templates =
+    lead.funnelId === defaultFunnel(api) ? api.emailTemplates : (api.funnelTemplates[lead.funnelId] ?? [])
+  const template = templates.find((row) => row.trigger === `stage_changed:${stageId}`)
+  if (template === undefined || !template.enabled) return { email: null, reason: 'no_template' }
+  if (lead.email === null) return { email: null, reason: 'no_email' }
+  const subject = renderFake(template.subject) ?? ''
+  const body = renderFake(template.body) ?? ''
+  return { email: { to: lead.email, subject, body, hash: `${lead.email}|${subject}|${body}` }, reason: null }
 }
 
 /**
@@ -1412,7 +1487,16 @@ function handlePeople(api: FakeApi, method: string, path: string, body: unknown)
 
   const account = (): { account: Account } => {
     const user = api.user!
-    return { account: { id: user.id, name: user.name, email: user.email, role: user.role, managedByIdp: !api.builtInIdp } }
+    return {
+      account: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        managedByIdp: !api.builtInIdp,
+        followUpDigest: api.followUpDigest,
+      },
+    }
   }
   if (path === '/api/v1/account' && method === 'GET') return jsonResponse(200, account())
   if (path === '/api/v1/account' && method === 'PATCH') {
@@ -1430,6 +1514,9 @@ function handlePeople(api: FakeApi, method: string, path: string, body: unknown)
         return jsonResponse(409, { error: 'email_taken' })
       }
     }
+    const digest = payload['followUpDigest']
+    if (digest !== undefined && typeof digest !== 'boolean') return jsonResponse(400, { error: 'invalid_follow_up_digest' })
+    if (typeof digest === 'boolean') api.followUpDigest = digest
     const name = rawName === undefined ? me.name : typeof rawName === 'string' && rawName.trim() !== '' ? rawName.trim() : null
     api.user = { ...me, name, email: email ?? me.email }
     const row = api.people.find((person) => person.id === me.id)
@@ -1501,6 +1588,156 @@ function handle(
 
   const attachmentAnswer = handleAttachments(api, method, path, query, body)
   if (attachmentAnswer !== undefined) return attachmentAnswer
+
+  const heldFile = /^\/api\/v1\/messages\/(\d+)\/attachments\/(\d+)$/.exec(path)
+  if (heldFile !== null && method === 'GET') {
+    const file = api.heldAttachments.find((row) => row.messageId === Number(heldFile[1]) && row.id === Number(heldFile[2]))
+    return file === undefined ? jsonResponse(404, { error: 'attachment_not_found' }) : new Response(file.data, { status: 200 })
+  }
+  const imported = /^\/api\/v1\/leads\/(\d+)\/messages\/import$/.exec(path)
+  if (imported !== null && method === 'POST') {
+    const owner = api.leads.find((row) => row.id === Number(imported[1]))
+    if (owner === undefined) return jsonResponse(404, { error: 'not_found' })
+    return (body as Blob).text().then((raw) => {
+      const emlHeader = (name: string) => new RegExp(`^${name}:\\s*(.*)$`, 'im').exec(raw)?.[1]?.trim() ?? ''
+      const from = emlHeader('From').replace(/^.*<([^>]+)>.*$/, '$1').toLowerCase()
+      if (from === '') return jsonResponse(400, { error: 'invalid_email' })
+      const at = new Date().toISOString()
+      const message: LeadMessage = {
+        id: api.messages.length + 1,
+        leadId: owner.id,
+        direction: from === owner.email ? 'in' : 'out',
+        status: from === owner.email ? 'received' : 'sent',
+        kind: 'imported',
+        from,
+        to: '',
+        subject: emlHeader('Subject'),
+        bodyText: raw.split(/\r?\n\r?\n/).slice(1).join('\n\n').trim(),
+        bodyHtml: null,
+        attempts: 0,
+        lastError: null,
+        auto: false,
+        flags: [],
+        actor: `user:${TEST_USER.id}`,
+        approvedBy: null,
+        approvedAt: null,
+        createdAt: at,
+        sentAt: at,
+      }
+      api.messages.push(message)
+      return jsonResponse(201, { messages: [message], duplicates: 0, dropped: [] })
+    })
+  }
+  if (path === '/api/v1/messages/unmatched' && method === 'GET') {
+    const messages = api.messages
+      .filter((message) => message.status === 'unmatched')
+      .toReversed()
+      .map((message) => ({
+        ...message,
+        suggestedLeadIds: api.leads.filter((lead) => lead.email === message.from).map((lead) => lead.id),
+        attachments: api.heldAttachments
+          .filter((file) => file.messageId === message.id)
+          .map((file) => ({ id: file.id, filename: file.filename, contentType: file.contentType, size: file.size })),
+      }))
+    return jsonResponse(200, { messages, nextBefore: null })
+  }
+  if (path === '/api/v1/messages/drafts' && method === 'GET') {
+    return jsonResponse(200, { messages: api.messages.filter((message) => message.status === 'draft'), nextBefore: null })
+  }
+  const draftPath = /^\/api\/v1\/messages\/(\d+)(\/approve)?$/.exec(path)
+  const draft = draftPath === null ? undefined : api.messages.find((row) => row.id === Number(draftPath[1]) && row.status === 'draft')
+  if (draftPath !== null && draft !== undefined) {
+    if (draftPath[2] !== undefined && method === 'POST') {
+      draft.status = 'sent'
+      draft.approvedBy = `user:${TEST_USER.id}`
+      return jsonResponse(200, { message: draft })
+    }
+    if (draftPath[2] === undefined && method === 'PATCH') {
+      const patch = (body ?? {}) as { subject?: string; body?: string }
+      if (patch.subject !== undefined) draft.subject = patch.subject
+      if (patch.body !== undefined) draft.bodyText = patch.body
+      draft.bodyHtml = null
+      return jsonResponse(200, { message: draft })
+    }
+    if (draftPath[2] === undefined && method === 'DELETE') {
+      api.messages = api.messages.filter((row) => row !== draft)
+      return new Response(null, { status: 204 })
+    }
+  }
+  const queued = /^\/api\/v1\/messages\/(\d+)(\/assign)?$/.exec(path)
+  if (queued !== null) {
+    const message = api.messages.find((row) => row.id === Number(queued[1]) && row.status === 'unmatched')
+    if (message === undefined) return jsonResponse(404, { error: 'message_not_found' })
+    if (queued[2] !== undefined && method === 'POST') {
+      const leadId = (body as { leadId?: unknown } | undefined)?.leadId
+      if (!api.leads.some((lead) => lead.id === leadId)) return jsonResponse(404, { error: 'lead_not_found' })
+      message.leadId = leadId as number
+      message.status = 'received'
+      return jsonResponse(200, { message })
+    }
+    if (queued[2] === undefined && method === 'DELETE') {
+      api.messages = api.messages.filter((row) => row !== message)
+      return new Response(null, { status: 204 })
+    }
+  }
+
+  const thread = /^\/api\/v1\/leads\/(\d+)\/messages$/.exec(path)
+  if (thread !== null) {
+    const owner = api.leads.find((row) => row.id === Number(thread[1]))
+    if (owner === undefined) return jsonResponse(404, { error: 'not_found' })
+    if (method === 'GET') {
+      const messages = api.messages.filter((message) => message.leadId === owner.id).toReversed()
+      return jsonResponse(200, { messages, nextBefore: null })
+    }
+    if (method === 'POST') {
+      const payload = (body ?? {}) as Record<string, unknown>
+      const subject = typeof payload['subject'] === 'string' ? payload['subject'].trim() : ''
+      const text = typeof payload['body'] === 'string' ? payload['body'] : ''
+      if (subject === '') return jsonResponse(400, { error: 'invalid_subject' })
+      if (text.trim() === '') return jsonResponse(400, { error: 'invalid_body' })
+      if (owner.email === null) return jsonResponse(422, { error: 'no_email' })
+      const now = new Date().toISOString()
+      const message: LeadMessage = {
+        id: api.messages.length + 1,
+        leadId: owner.id,
+        direction: 'out',
+        status: 'sent',
+        kind: 'composed',
+        from: 'no-reply@example.com',
+        to: owner.email,
+        subject,
+        bodyText: text,
+        bodyHtml: null,
+        attempts: 1,
+        lastError: null,
+        auto: false,
+        flags: [],
+        actor: `user:${TEST_USER.id}`,
+        approvedBy: null,
+        approvedAt: null,
+        createdAt: now,
+        sentAt: now,
+      }
+      // Approve before send — ADR-0019: the PWA is a person, so only `everyone` holds its mail.
+      const held = payload['draft'] === true || api.funnels.find((funnel) => funnel.id === owner.funnelId)?.approval === 'everyone'
+      if (held) {
+        const saved: LeadMessage = { ...message, status: 'draft', attempts: 0, sentAt: null }
+        api.messages.push(saved)
+        pushEvent(owner, { type: 'message_drafted', payload: { messageId: saved.id, direction: 'out', kind: 'composed' }, actor: saved.actor })
+        return jsonResponse(201, { message: saved })
+      }
+      api.messages.push(message)
+      pushEvent(owner, { type: 'message_sent', payload: { messageId: message.id, direction: 'out', kind: 'composed' }, actor: message.actor })
+      return jsonResponse(201, { message: { ...message, status: 'queued', sentAt: null } })
+    }
+  }
+
+  const offer = /^\/api\/v1\/leads\/(\d+)\/stage-email\/(\d+)$/.exec(path)
+  if (method === 'GET' && offer !== null) {
+    const offered = api.leads.find((row) => row.id === Number(offer[1]))
+    if (offered === undefined) return jsonResponse(404, { error: 'not_found' })
+    return jsonResponse(200, stageEmailOffer(api, offered, Number(offer[2])))
+  }
 
   const match = /^\/api\/v1\/leads\/(\d+)(\/[a-z-]+)?$/.exec(path)
   const lead = match?.[1] === undefined ? undefined : api.leads.find((row) => row.id === Number(match[1]))
@@ -1594,6 +1831,11 @@ function handle(
   if (method === 'POST' && action === '/stage') {
     const stage = api.stages.find((row) => row.id === payload['stageId'])
     if (stage === undefined) return jsonResponse(422, { error: 'invalid_stage' })
+    if (payload['sendEmail'] === true && typeof payload['emailHash'] === 'string') {
+      const offered = stageEmailOffer(api, lead, stage.id)
+      if (offered.email?.hash !== payload['emailHash']) return jsonResponse(409, { error: 'stage_email_changed' })
+    }
+    const moved = lead.stageId !== stage.id
     pushEvent(lead, {
       type: 'stage_changed',
       payload: { from: { id: lead.stageId, name: lead.stageName }, to: { id: stage.id, name: stage.name } },
@@ -1602,7 +1844,16 @@ function handle(
     lead.stageId = stage.id
     lead.stageName = stage.name
     lead.funnelId = funnelOfStage(stage)
-    return jsonResponse(200, { lead })
+    if (payload['sendEmail'] !== true) {
+      return jsonResponse(200, { lead, stageEmail: { status: 'not_sent', reason: 'not_requested' } })
+    }
+    if (!moved) return jsonResponse(200, { lead, stageEmail: { status: 'not_sent', reason: 'unchanged' } })
+    const offered = stageEmailOffer(api, lead, stage.id)
+    if (offered.email === null) {
+      return jsonResponse(200, { lead, stageEmail: { status: 'not_sent', reason: offered.reason } })
+    }
+    api.stageEmailsSent.push({ leadId: lead.id, stageId: stage.id, to: offered.email.to })
+    return jsonResponse(200, { lead, stageEmail: { status: 'sending', to: offered.email.to } })
   }
   if (method === 'POST' && action === '/not-spam') {
     if (lead.isSpam) {
@@ -1722,6 +1973,9 @@ export function installFakeApi(overrides: Partial<FakeApi> & { signedIn?: boolea
     testEmailsSent: [],
     emailTemplates: TEST_EMAIL_TEMPLATES,
     templateEmailsSent: [],
+    stageEmailsSent: [],
+    messages: [],
+    heldAttachments: [],
     apiKeys: TEST_API_KEYS,
     apiKeySecrets: [],
     vapidPublicKey: TEST_VAPID_PUBLIC_KEY,
@@ -1737,6 +1991,8 @@ export function installFakeApi(overrides: Partial<FakeApi> & { signedIn?: boolea
     password: TEST_PASSWORD,
     links: [],
     timezone: 'UTC',
+    digestHour: 8,
+    followUpDigest: true,
     calls: [],
     ...rest,
   }

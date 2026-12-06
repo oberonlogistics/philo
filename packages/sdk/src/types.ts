@@ -28,6 +28,8 @@ export interface LeadRecord {
   fieldValues: Record<string, unknown>
   /** Keys whose intake answer did not fit the field's type. */
   fieldIssues: string[]
+  /** Where the lead came from, filled once at intake and never changed — ADR-0018. `{}` when nothing was captured. */
+  attribution: Attribution
   /**
    * Screening results by checklist item key — ADR-0014. A key the funnel's
    * checklist no longer has is a result kept from a removed item.
@@ -39,10 +41,34 @@ export interface LeadRecord {
   stageEnteredAt: string
   /** The latest logged contact, or null if nobody has logged reaching the lead — ADR-0014. */
   lastContactAt: string | null
+  /** The lead's latest email reply, or null — ADR-0019. Auto-replies do not count. */
+  lastReplyAt: string | null
   /** What is promised to the lead next, or null — ADR-0017. */
   nextStep: NextStep | null
   createdAt: string
   updatedAt: string
+}
+
+/**
+ * A lead's first touch — ADR-0018. Each key is present only when intake
+ * captured a value for it; the same values are in `fields` as the site sent them.
+ */
+export interface Attribution {
+  utmSource?: string
+  utmMedium?: string
+  utmCampaign?: string
+  utmTerm?: string
+  utmContent?: string
+  /** The referring site's hostname only. */
+  referrerHost?: string
+  /** The landing page's path, without query. */
+  landingPath?: string
+  fbclid?: string
+  gclid?: string
+  gbraid?: string
+  wbraid?: string
+  ttclid?: string
+  liFatId?: string
 }
 
 /**
@@ -139,12 +165,18 @@ export interface LeadQuery {
   inStageOver?: number | undefined
   /** No contact logged for at least this many whole hours; never contacted counts as over. */
   noContactOver?: number | undefined
+  /** No email reply for at least this many whole hours; never replied counts as over — ADR-0019. */
+  noReplyOver?: number | undefined
   /** Typed-field conditions — ADR-0014. A key the funnel does not define is a 400. */
   fields?: readonly FieldFilter[] | undefined
   /** True: only leads with an intake answer that did not fit a field. */
   fieldIssues?: boolean | undefined
   /** The overall checklist result. */
   checklist?: ChecklistStatus | undefined
+  /** Exact attribution matches, ignoring case — ADR-0018. At most 200 characters each. */
+  utmSource?: string | undefined
+  utmMedium?: string | undefined
+  utmCampaign?: string | undefined
   /** One item's result; `unknown` also matches an item not yet answered. Narrows to the funnel like `fields`. */
   checks?: readonly { key: string; result: ChecklistResult }[] | undefined
   /** By next step — ADR-0017; read against the instance's time zone. */
@@ -402,6 +434,11 @@ export interface FunnelRecord {
   replyTo: string
   /** Empty: everyone who can sign in gets the new-lead notification. */
   notifyRecipients: string[]
+  /**
+   * Approve before send — ADR-0019: `off`; `agents`, where email an API key or
+   * connector writes waits for a person; or `everyone`.
+   */
+  approval: 'off' | 'agents' | 'everyone'
   leadCount: number
   forms: FunnelForm[]
   createdAt: string
@@ -413,6 +450,7 @@ export interface FunnelPatch {
   fromName?: string | undefined
   replyTo?: string | undefined
   notifyRecipients?: string[] | undefined
+  approval?: 'off' | 'agents' | 'everyone' | undefined
 }
 
 /**
@@ -428,16 +466,125 @@ export interface EmailSettings {
   fromName: string
   fromAddress: string
   replyTo: string
+  /** The reply subdomain whose MX points at Philo — ADR-0020. Empty when unset. */
+  replyDomain: string
   businessName: string
+  /** Whether this instance's SMTP receiver is listening (`PHILO_SMTP_LISTEN`). Read only. */
+  receiving: boolean
 }
 
 /** Patch semantics: a key left out keeps its stored value. */
 export type EmailSettingsPatch = Partial<
-  Omit<EmailSettings, 'smtpPasswordSet'> & { smtpPassword: string }
+  Omit<EmailSettings, 'smtpPasswordSet' | 'receiving'> & { smtpPassword: string }
 >
+
+/**
+ * Why a requested stage email is not going out — ADR-0019. Mirrors
+ * packages/server/src/email/stage.ts.
+ */
+export type StageEmailSkip = 'not_requested' | 'unchanged' | 'no_template' | 'no_email' | 'not_configured' | 'spam'
+
+/** What a move says about its stage email. */
+export type StageEmailOutcome =
+  | { status: 'sending'; to: string }
+  /** Saved for a person to approve, where the funnel holds this caller's email — ADR-0019. */
+  | { status: 'draft'; to: string }
+  | { status: 'not_sent'; reason: StageEmailSkip }
+
+/** A stage's email rendered for one lead, for the mover to read before sending. */
+export interface StageEmailPreview {
+  to: string
+  subject: string
+  /** HTML, as the template renders it. Frame it like a template preview. */
+  body: string
+  /** Pass back as `emailHash` on the move, so only this exact email is sent. */
+  hash: string
+}
+
+/** An email to (or, from 5.3, from) a lead — ADR-0019. Mirrors packages/server/src/messages/service.ts. */
+export interface LeadMessage {
+  id: number
+  /** Null while an inbound message waits in the review queue. */
+  leadId: number | null
+  direction: 'out' | 'in'
+  /**
+   * Outbound: `draft` while it waits for a person's approval, `queued` until it
+   * goes, `failed` after the last attempt. Inbound: `received` on a lead,
+   * `unmatched` in the review queue.
+   */
+  status: 'draft' | 'queued' | 'sent' | 'failed' | 'received' | 'unmatched'
+  /** `imported`: forwarded to the lead's address by the business, or uploaded as a .eml (5.5). */
+  kind: 'composed' | 'stage_email' | 'reply' | 'imported'
+  from: string
+  to: string
+  subject: string
+  /** Plain text. Inbound HTML is never kept. */
+  bodyText: string
+  /** A stage email's rendered HTML; null otherwise. Frame it like a template preview. */
+  bodyHtml: string | null
+  attempts: number
+  lastError: string | null
+  /** Inbound: an auto-reply or bulk mail, which does not count as a reply. */
+  auto: boolean
+  /**
+   * Labels: `unverified` when the mail failed DMARC (ADR-0020); `unsplit` on a
+   * forward Philo could not split into its messages, which moves no clock;
+   * `sensitive` with its reasons (`id_number`, `birth_date`, `document`) on
+   * inbound mail that looks like it holds them. A label only: nothing is hidden.
+   */
+  flags: string[]
+  actor: string
+  /** The person whose approval sent a draft (`user:<id>`), and when. */
+  approvedBy: string | null
+  approvedAt: string | null
+  createdAt: string
+  sentAt: string | null
+}
+
+/** A message in the review queue, with leads whose email is the sender's. */
+export interface UnmatchedMessage extends LeadMessage {
+  suggestedLeadIds: number[]
+  /** Files kept with the message; they become lead attachments when it is assigned. */
+  attachments: HeldAttachment[]
+}
+
+/** A file held with a review-queue message. The bytes come from `messages.downloadAttachment`. */
+export interface HeldAttachment {
+  id: number
+  filename: string
+  contentType: string
+  size: number
+}
+
+/** What a .eml upload filed — 5.5. */
+export interface EmailImportResult {
+  messages: LeadMessage[]
+  /** Messages Philo already held, by Message-ID, so not stored again. */
+  duplicates: number
+  /** Attachments over the size or storage limit. */
+  dropped: string[]
+}
+
+export interface UnmatchedMessagePage {
+  messages: UnmatchedMessage[]
+  nextBefore: number | null
+}
+
+export interface LeadMessagePage {
+  messages: LeadMessage[]
+  /** Pass as `before` for the next, older page; null when there is none. */
+  nextBefore: number | null
+}
+
+/** A move, and what became of the stage email it asked for. */
+export interface StageMove {
+  lead: LeadDetail
+  stageEmail: StageEmailOutcome
+}
 
 /** Mirrors the row shape in packages/server/src/email/templates.ts. */
 export interface EmailTemplate {
+  /** `new_lead_notify`, `new_lead_ack`, or `stage_changed:<stage id>`. */
   trigger: string
   subject: string
   body: string
@@ -535,6 +682,8 @@ export interface Account {
   role: Role
   /** True with an external IdP: email and password live there. */
   managedByIdp: boolean
+  /** Whether the daily follow-up digest reaches this person, by email and push — ADR-0017. */
+  followUpDigest: boolean
 }
 
 /** Changing an email needs `currentPassword` with the built-in IdP. */
@@ -542,6 +691,8 @@ export interface AccountPatch {
   name?: string | null
   email?: string
   currentPassword?: string
+  /** Turn the daily follow-up digest on or off for yourself. */
+  followUpDigest?: boolean
 }
 
 /**
@@ -757,4 +908,6 @@ export interface NewConversionConnection extends ConversionConnectionInput {
 export interface ScheduleSettings {
   /** An IANA zone name; `UTC` until an admin sets one. */
   timezone: string
+  /** The local hour, 0 to 23, the daily follow-up digest goes out. Default 8. */
+  digestHour: number
 }

@@ -53,6 +53,13 @@ import {
   type InviteResult,
   type ResetLink,
   type Role,
+  type LeadMessage,
+  type LeadMessagePage,
+  type UnmatchedMessagePage,
+  type EmailImportResult,
+  type StageEmailPreview,
+  type StageEmailSkip,
+  type StageMove,
   type StageRecord,
   type WebhookDelivery,
   type WebhookRecord,
@@ -98,6 +105,7 @@ export type {
   LeadDetail,
   LeadEventRecord,
   LeadPage,
+  Attribution,
   LeadRecord,
   LeadSort,
   LiveNotification,
@@ -111,6 +119,15 @@ export type {
   AnswerCondition,
   FieldAnswerOp,
   NewStageRule,
+  LeadMessage,
+  LeadMessagePage,
+  UnmatchedMessage,
+  UnmatchedMessagePage,
+  EmailImportResult,
+  HeldAttachment,
+  StageEmailPreview,
+  StageEmailSkip,
+  StageMove,
   StageRecord,
   StageRule,
   StageRulePreview,
@@ -125,6 +142,7 @@ export interface LeadQuery {
   isSpam: boolean
   inStageOver?: number | undefined
   noContactOver?: number | undefined
+  noReplyOver?: number | undefined
   nextStep?: NextStepFilter | undefined
   sort?: LeadSort | undefined
   order?: 'asc' | 'desc' | undefined
@@ -143,6 +161,7 @@ export const PAGE_SIZE = 50
 export const BOARD_COLUMN_SIZE = 25
 
 export {
+  MAX_UTM_LENGTH,
   CHANGE_TYPES,
   MAX_CONVERSION_INTAKE_KEY_LENGTH,
   MAX_META_EVENT_NAME_LENGTH,
@@ -171,13 +190,22 @@ export {
   MAX_STAGE_NAME_LENGTH,
   MAX_TEMPLATE_BODY_LENGTH,
   MAX_TEMPLATE_SUBJECT_LENGTH,
+  MAX_MESSAGE_BODY_LENGTH,
+  MAX_MESSAGE_SUBJECT_LENGTH,
   MIN_PASSWORD_LENGTH,
 } from '@philo/sdk'
 
 
 const MESSAGES: Record<string, string> = {
+  message_not_found: 'That email is no longer in the queue. Reload to see what is left.',
+  lead_not_found: 'There is no lead with that number.',
   not_found: 'That lead no longer exists.',
   invalid_stage: 'That stage no longer exists. Reload and try again.',
+  no_email: 'This lead has no email address to write to.',
+  not_configured: 'Email is not set up yet. An admin can set it up in Server settings.',
+  invalid_subject: 'Give the email a subject.',
+  invalid_body: 'The email has nothing in it.',
+  stage_email_changed: 'That stage’s email changed while you were reading it, so nothing moved. Try the move again.',
   invalid_note: 'A note has to have text, and fit within 5,000 characters.',
   invalid_contact_kind: 'Pick how you reached the lead: call, email, text or meeting.',
   invalid_contacted_at: 'A contact cannot be dated in the future, or before the lead came in.',
@@ -311,6 +339,77 @@ export function moveLeadStage(id: number, stageId: number): Promise<LeadDetail> 
   return philo.leads.moveStage(id, stageId)
 }
 
+/** The lead's email thread, newest first — ADR-0019. */
+export function fetchLeadMessages(id: number, signal?: AbortSignal, before?: number): Promise<LeadMessagePage> {
+  return philo.leads.messages(id, before === undefined ? {} : { before }, signal)
+}
+
+/** Writes to the lead. Answers with the message as queued; it is sent right after. */
+export function sendLeadMessage(id: number, message: { subject: string; body: string }): Promise<LeadMessage> {
+  return philo.leads.sendMessage(id, message)
+}
+
+/** Files a .eml on the lead as imported mail — roadmap 5.5. */
+export function importLeadEmail(id: number, file: File): Promise<EmailImportResult> {
+  return philo.leads.importEmail(id, file)
+}
+
+/** A file held with a review-queue message until it is filed. */
+export function downloadHeldAttachment(messageId: number, attachmentId: number): Promise<Blob> {
+  return philo.messages.downloadAttachment(messageId, attachmentId)
+}
+
+/** The review queue: inbound mail that named no lead — ADR-0019. */
+export function fetchUnmatchedMessages(signal?: AbortSignal): Promise<UnmatchedMessagePage> {
+  return philo.messages.unmatched({}, signal)
+}
+
+export function assignMessage(id: number, leadId: number): Promise<LeadMessage> {
+  return philo.messages.assign(id, leadId)
+}
+
+export function discardMessage(id: number): Promise<void> {
+  return philo.messages.discard(id)
+}
+
+/** Drafts waiting for a person's approval, across funnels — ADR-0019. */
+export function fetchDrafts(signal?: AbortSignal): Promise<LeadMessagePage> {
+  return philo.messages.drafts(signal)
+}
+
+export function updateDraft(id: number, patch: { subject: string; body?: string }): Promise<LeadMessage> {
+  return philo.messages.updateDraft(id, patch)
+}
+
+/** Approving sends it. */
+export function approveDraft(id: number): Promise<LeadMessage> {
+  return philo.messages.approve(id)
+}
+
+/** A move that sends the stage's email too — ADR-0019. Only after the mover said yes. */
+export function moveLeadAndEmail(id: number, stageId: number, emailHash: string): Promise<StageMove> {
+  return philo.leads.move(id, stageId, { sendEmail: true, emailHash })
+}
+
+/** What moving into a stage would offer to send this lead, or null and why not. */
+export function fetchStageEmail(
+  id: number,
+  stageId: number,
+  signal?: AbortSignal,
+): Promise<{ email: StageEmailPreview; reason: null } | { email: null; reason: StageEmailSkip }> {
+  return philo.leads.stageEmail(id, stageId, signal)
+}
+
+/** Why a stage email the mover asked for did not go, in their words. */
+export const STAGE_EMAIL_SKIPPED: Record<StageEmailSkip, string> = {
+  not_requested: 'No email was requested.',
+  unchanged: 'The lead was already in that stage, so no email was sent.',
+  no_template: 'That stage has no email to send.',
+  no_email: 'This lead has no email address, so no email was sent.',
+  not_configured: 'Email is not set up yet, so no email was sent.',
+  spam: 'This lead is quarantined as spam, so no email was sent.',
+}
+
 export function addLeadNote(id: number, note: string | NewNote): Promise<LeadDetail> {
   return philo.leads.addNote(id, note)
 }
@@ -358,6 +457,7 @@ export function deleteLead(id: number): Promise<void> {
 
 const SETTINGS_MESSAGES: Record<string, string> = {
   invalid_timezone: 'Pick a time zone from the list.',
+  invalid_digest_hour: 'Pick an hour from the list.',
   invalid_smtp_host: 'Enter the SMTP host your provider gave you.',
   invalid_smtp_port: 'A port is a whole number between 1 and 65535.',
   invalid_smtp_secure: 'The server could not read that request.',
@@ -366,6 +466,7 @@ const SETTINGS_MESSAGES: Record<string, string> = {
   invalid_from_name: `A sender name has to fit within ${MAX_SETTINGS_NAME_LENGTH} characters.`,
   invalid_from_address: 'The sender address has to be a valid email address.',
   invalid_reply_to: 'The reply-to address has to be a valid email address.',
+  invalid_reply_domain: 'Enter a domain name such as reply.example.com, without an @.',
   invalid_business_name: `A business name has to fit within ${MAX_SETTINGS_NAME_LENGTH} characters.`,
   invalid_email: 'Enter the address the test should be sent to.',
   not_configured: 'Fill in an SMTP host and a sender address first, then save.',
@@ -503,6 +604,11 @@ export function updateEmailTemplate(
   funnelId?: number,
 ): Promise<EmailTemplate> {
   return philo.emailTemplates.update(trigger, patch, funnelId)
+}
+
+/** A stage's email only; the two arrival emails are switched off instead. */
+export function deleteEmailTemplate(trigger: string, funnelId?: number): Promise<void> {
+  return philo.emailTemplates.delete(trigger, funnelId)
 }
 
 export function previewEmailTemplate(

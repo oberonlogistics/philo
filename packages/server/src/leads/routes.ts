@@ -1,9 +1,16 @@
+import { planStageEmail, previewStageEmail, queueStageEmail, type StageEmailOutcome } from '../email/stage.ts'
+import { composeMessage, listMessages, sendMessage, toRecord, type MessageDeps, type MessageError } from '../messages/service.ts'
+import { importToLead, planImport, insiderAddresses } from '../inbound/import.ts'
+import { parseMail } from '../inbound/receiver.ts'
+import { leadMessages } from '../db/schema.ts'
+import { inArray } from 'drizzle-orm'
 import { Hono, type Context } from 'hono'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import { actorOf, type AuthEnv } from '../auth/middleware.ts'
 import type { ConcurrencyGate } from '../auth/rate-limit.ts'
 import type { Db } from '../db/index.ts'
 import type { ChangeFeed } from '../events/feed.ts'
+import { MAX_UTM_LENGTH } from '../intake/attribution.ts'
 import { readJsonBody } from '../json-body.ts'
 import { notifyLeadCreated, type LeadCreatedHook } from '../notify.ts'
 import { declaredLength, discardUnreadBody, readCapped } from '../request-body.ts'
@@ -60,6 +67,24 @@ export interface LeadRoutesDeps {
   attachmentQuota: AttachmentQuota
   /** One slot per upload body being buffered. app.ts refuses early when it is full. */
   attachmentUploads: ConcurrencyGate
+  /** Where `{{lead_url}}` points when a stage email renders. */
+  appUrl: string
+  /** How a message to a lead goes out — ADR-0019. */
+  messages: MessageDeps
+}
+
+const MESSAGE_STATUS: Record<MessageError, ContentfulStatusCode> = {
+  not_found: 404,
+  invalid_subject: 400,
+  invalid_body: 400,
+  invalid_query: 400,
+  no_email: 422,
+  spam: 422,
+  // The request was fine; the instance is not set up to send.
+  not_configured: 409,
+  message_not_found: 404,
+  not_a_draft: 409,
+  approval_needs_person: 403,
 }
 
 /**
@@ -114,7 +139,7 @@ function fail(c: Context, error: LeadError, key?: string) {
  * `attachment` with an ASCII fallback name and the real one in RFC 5987 form,
  * so a non-ASCII filename survives without a raw byte ever entering the header.
  */
-function contentDisposition(filename: string): string {
+export function contentDisposition(filename: string): string {
   const fallback = filename.replace(/[^\x20-\x7e]|["\\]/g, '_')
   const encoded = encodeURIComponent(filename).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`
@@ -268,6 +293,18 @@ function parseCheckQuery(
   return ok({ funnelId: scoped, itemFilters })
 }
 
+/**
+ * `utmSource` / `utmMedium` / `utmCampaign` — ADR-0018. Trimmed; empty is no
+ * filter, and one longer than a stored value could be is a 400 rather than a
+ * filter that quietly matches nothing.
+ */
+function parseUtmFilter(raw: string | undefined): string | undefined | 'invalid' {
+  if (raw === undefined) return undefined
+  const value = raw.trim()
+  if (value === '') return undefined
+  return value.length > MAX_UTM_LENGTH ? 'invalid' : value
+}
+
 type ListQueryError = 'invalid_request' | 'unknown_field' | 'unknown_checklist_item'
 
 function parseListQuery(c: Context, db: Db): Result<ListLeadsFilters, ListQueryError> {
@@ -281,9 +318,14 @@ function parseListQuery(c: Context, db: Db): Result<ListLeadsFilters, ListQueryE
   const inStageOver = query['inStageOver'] === undefined ? undefined : parseBoundedInt(query['inStageOver'], 0, 1, MAX_TIMER_HOURS)
   const noContactOver =
     query['noContactOver'] === undefined ? undefined : parseBoundedInt(query['noContactOver'], 0, 1, MAX_TIMER_HOURS)
+  const noReplyOver =
+    query['noReplyOver'] === undefined ? undefined : parseBoundedInt(query['noReplyOver'], 0, 1, MAX_TIMER_HOURS)
   const sort = query['sort']?.startsWith('field:') === true ? undefined : parseOneOf<LeadSort>(query['sort'], LEAD_SORTS)
   const fieldIssues = parseBoolean(query['fieldIssues'])
   const checklistStatus = parseOneOf<ChecklistStatus>(query['checklist'], CHECKLIST_STATUSES)
+  const utmSource = parseUtmFilter(query['utmSource'])
+  const utmMedium = parseUtmFilter(query['utmMedium'])
+  const utmCampaign = parseUtmFilter(query['utmCampaign'])
   const nextStep = parseOneOf<NextStepFilter>(query['nextStep'], NEXT_STEP_FILTERS)
   const order = parseOneOf(query['order'], ['asc', 'desc'] as const)
   const limit = parseBoundedInt(query['limit'], DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE)
@@ -292,10 +334,14 @@ function parseListQuery(c: Context, db: Db): Result<ListLeadsFilters, ListQueryE
   if (
     inStageOver === 'invalid' ||
     noContactOver === 'invalid' ||
+    noReplyOver === 'invalid' ||
     sort === 'invalid' ||
     order === 'invalid' ||
     fieldIssues === 'invalid' ||
     checklistStatus === 'invalid' ||
+    utmSource === 'invalid' ||
+    utmMedium === 'invalid' ||
+    utmCampaign === 'invalid' ||
     nextStep === 'invalid' ||
     funnelId === 'invalid' ||
     stageId === 'invalid' ||
@@ -324,10 +370,14 @@ function parseListQuery(c: Context, db: Db): Result<ListLeadsFilters, ListQueryE
     createdBefore,
     inStageOver,
     noContactOver,
+    noReplyOver,
     sort,
     order,
     fieldIssues,
     checklistStatus,
+    utmSource,
+    utmMedium,
+    utmCampaign,
     nextStep,
     limit,
     offset,
@@ -442,17 +492,136 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
     if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
     const body = await readJsonBody(c)
     if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
+    // ADR-0019: a stage email goes only when the mover asks, in this call.
+    const sendEmail = body['sendEmail']
+    if (sendEmail !== undefined && typeof sendEmail !== 'boolean') return c.json({ error: 'invalid_request' }, 400)
+    // The preview's hash, when the mover read one: the email must still be
+    // the one they confirmed, or nothing moves and they are asked again.
+    const emailHash = body['emailHash']
+    if (emailHash !== undefined && typeof emailHash !== 'string') return c.json({ error: 'invalid_request' }, 400)
+    if (sendEmail === true && emailHash !== undefined && Number.isSafeInteger(body['stageId'])) {
+      if (findLead(deps.db, id) === undefined) return fail(c, 'not_found')
+      const planned = planStageEmail(deps.db, deps.appUrl, id, body['stageId'] as number)
+      if (!planned.ok || planned.plan.hash !== emailHash) return c.json({ error: 'stage_email_changed' }, 409)
+    }
     const before = findLead(deps.db, id)
     const result = moveLeadStage(deps.db, id, body['stageId'], actorOf(c))
     if (!result.ok) return fail(c, result.error)
-    if (before !== undefined && before.stageId !== result.value.stageId) {
+    const moved = before !== undefined && before.stageId !== result.value.stageId
+    if (moved) {
       deps.changes.publishLead(deps.db, 'lead.stage_changed', id, actorOf(c), {
         id: before.stageId,
         name: before.stageName,
         funnelId: before.funnelId,
       })
     }
-    return c.json({ lead: result.value })
+    let stageEmail: StageEmailOutcome
+    if (sendEmail !== true) stageEmail = { status: 'not_sent', reason: 'not_requested' }
+    else if (!moved) stageEmail = { status: 'not_sent', reason: 'unchanged' }
+    else {
+      const planned = planStageEmail(deps.db, deps.appUrl, id, result.value.stageId)
+      if (planned.ok) {
+        const queued = queueStageEmail(deps.db, id, planned.plan, actorOf(c))
+        if (queued.status === 'draft') stageEmail = { status: 'draft', to: planned.plan.to }
+        else {
+          stageEmail = { status: 'sending', to: planned.plan.to }
+          void sendMessage(deps.messages, queued.id)
+        }
+      } else stageEmail = { status: 'not_sent', reason: planned.reason }
+    }
+    return c.json({ lead: result.value, stageEmail })
+  })
+
+  /** The lead's thread, newest first — ADR-0019. */
+  routes.get('/:id/messages', (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const result = listMessages(deps.db, id, { limit: c.req.query('limit'), before: c.req.query('before') })
+    if (!result.ok) return c.json({ error: result.error }, MESSAGE_STATUS[result.error])
+    return c.json(result.value)
+  })
+
+  /** Writes to the lead: stored, then sent; the answer is the queued message. */
+  routes.post('/:id/messages', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const body = await readJsonBody(c)
+    if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const result = composeMessage(
+      deps.db,
+      id,
+      { subject: body['subject'], body: body['body'], draft: body['draft'] },
+      actorOf(c),
+    )
+    if (!result.ok) return c.json({ error: result.error }, MESSAGE_STATUS[result.error])
+    if (result.value.status === 'queued') void sendMessage(deps.messages, result.value.id)
+    return c.json({ message: result.value }, 201)
+  })
+
+  /**
+   * A .eml file, as the raw body: filed on the lead as imported mail — 5.5.
+   * Its own dates and direction stand; a forward from one of the business's
+   * addresses is split as a forward to the lead's address would be. Limits
+   * are the attachment upload's, which app.ts applies here too.
+   */
+  routes.post('/:id/messages/import', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) {
+      discardUnreadBody(c)
+      return c.json({ error: 'invalid_request' }, 400)
+    }
+    const declared = declaredLength(c)
+    if (declared !== undefined && declared > MAX_ATTACHMENT_BYTES) {
+      discardUnreadBody(c)
+      return c.json({ error: 'email_too_large' }, 413)
+    }
+    if (findLead(deps.db, id) === undefined) {
+      discardUnreadBody(c)
+      return fail(c, 'not_found')
+    }
+    if (!deps.attachmentUploads.tryAcquire()) {
+      discardUnreadBody(c)
+      return c.json({ error: 'attachment_upload_busy' }, 429)
+    }
+    try {
+      const raw = await readCapped(c.req.raw.body, MAX_ATTACHMENT_BYTES)
+      if (raw === undefined) return c.json({ error: 'email_too_large' }, 413)
+      let mail
+      try {
+        mail = await parseMail(Buffer.from(raw), [], '', undefined)
+      } catch {
+        return c.json({ error: 'invalid_email' }, 400)
+      }
+      if (mail.from === '' && mail.text.trim() === '' && mail.attachments.length === 0) {
+        return c.json({ error: 'invalid_email' }, 400)
+      }
+      const insiders = insiderAddresses(deps.db)
+      const outcome = importToLead(deps.db, id, planImport(mail, 'upload', insiders), deps.attachmentQuota, {
+        actor: actorOf(c),
+        insiders,
+      })
+      if (outcome === undefined) return fail(c, 'not_found')
+      const rows =
+        outcome.ids.length === 0
+          ? []
+          : deps.db.select().from(leadMessages).where(inArray(leadMessages.id, outcome.ids)).all()
+      if (outcome.ids.length > 0) deps.changes.publishLead(deps.db, 'lead.updated', id, actorOf(c))
+      return c.json(
+        { messages: rows.map(toRecord), duplicates: outcome.duplicates, dropped: outcome.dropped },
+        outcome.ids.length > 0 ? 201 : 200,
+      )
+    } finally {
+      deps.attachmentUploads.release()
+    }
+  })
+
+  /** What moving into a stage would offer to send this lead, for the mover to read first. */
+  routes.get('/:id/stage-email/:stageId', (c) => {
+    const id = parseId(c.req.param('id'))
+    const stageId = parseId(c.req.param('stageId'))
+    if (id === undefined || stageId === undefined) return c.json({ error: 'invalid_request' }, 400)
+    if (findLead(deps.db, id) === undefined) return fail(c, 'not_found')
+    return c.json(previewStageEmail(deps.db, deps.appUrl, id, stageId))
   })
 
   routes.post('/:id/notes', async (c) => {

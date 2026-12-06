@@ -123,37 +123,21 @@ intake has none of this as data Philo understands:
 Philo records what the website hands over at submission. It sets no cookies
 and does not follow visitors around a site.
 
-- [ ] 10.0 New ADR. It should decide:
-  - storage: a lead `attribution` JSON column with a fixed set of keys,
-    filled at intake and read-only like `fields`, rather than a convention on
-    top of per-funnel typed fields, so reports can group across funnels
-  - the keys: `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`,
-    `utm_content`, the referrer's host only (a full URL can carry personal
-    data in its query), the landing page's path without its query, and the
-    platform click ids present (`fbclid`, `gclid`, `gbraid`, `wbraid`,
-    `ttclid`, `li_fat_id`)
-  - first touch only, or first and last touch (first touch only is the
-    simpler first version)
-  - whether those keys also stay in `fields`, as they do today, so existing
-    integrations and field mappings keep working
-  - length caps, and what intake does with an over-long or malformed value
-    (drop the key, never refuse the lead)
-  - deriving Meta's `fbc` from `fbclid` and its first-seen time when the
-    site sends no `fbc`, as a small amendment to ADR-0015
-  - attribution in lead reads, the change feed and webhook payloads, and the
-    filters it adds (`utmSource`, `utmMedium`, `utmCampaign`)
-  - whether it counts as personal data (alone it usually does not), and
-    that it is erased with the lead
-- [ ] 10.1 Intake capture and storage: migration, mapping, lead read shape,
-      filters; REST, SDK and MCP
-- [ ] 10.2 Website capture snippet: a short, dependency-free script shown
+- [x] 10.0 [ADR-0018](adr/0018-lead-attribution.md), lead attribution,
+      amending ADR-0015 (#124). A fixed `attribution` record per lead, first
+      touch only, referrer host only, filled at intake and read-only; the
+      keys stay in `fields` too. Meta's `fbc` is built from a captured
+      `fbclid` when the site sent none.
+- [x] 10.1 Intake capture and storage: migration and backfill, mapping, lead
+      read shape, filters; REST, SDK and MCP; Meta's `fbc` from `fbclid` (#126)
+- [x] 10.2 Website capture snippet: a short, dependency-free script shown
       beside each funnel's sample form and in the docs. It reads UTM tags and
       click ids from the landing URL and `document.referrer`, keeps the first
       touch in the browser's session storage across pages, and fills the
       form's hidden inputs. Consent for it is the website's call, and the
-      docs say so.
-- [ ] 10.3 PWA: attribution on the lead page, and source and campaign
-      filters in the lead list
+      docs say so. (#127)
+- [x] 10.3 PWA: attribution on the lead page, and source and campaign
+      filters in the lead list (#129). Phase 10 is complete.
 
 ## Phase 3: rules that read answers
 
@@ -188,17 +172,17 @@ paper. It does not add an owner: ADR-0012's unowned leads stand.
 - [x] 4.1 Schema and service: migration, `update_lead`, a `nextStepDue`
       filter and a sort; REST, SDK and MCP (#125)
 - [x] 4.2 PWA: a list column, a control on the lead, an overdue badge (#128)
-- [ ] 4.3 Daily overdue digest
+- [x] 4.3 Daily overdue digest (#130). Phase 4 is complete.
 
 ## Phase 5: two-way email (#82)
 
 Depends on 1.1. Phase 4 is optional: a sent email can offer to move the next
 step.
 
-Slices are ordered so that each one is useful alone. SMS is not scheduled
-until decision D2 is made.
+Slices are ordered so that each one is useful alone. D1 and D2 were decided on
+2026-12-06; SMS is still not scheduled.
 
-- [ ] 5.0 New ADR for #82. It should decide:
+- [x] 5.0 New ADR for #82 ([ADR-0019](adr/0019-two-way-email.md), #131). It decides:
   - message storage: bodies in their own table, pointed to by timeline
     events, as ADR-0014 suggests, with erasure cascading to that table and to
     the review queue
@@ -209,20 +193,24 @@ until decision D2 is made.
   - `last_reply_at`
   - approve-before-send
   - how D1 is applied
-- [ ] 5.1 Stage-change emails that a person sends. This uses the
+- [x] 5.1 Stage-change emails that a person sends (#132). This uses the
       `stage_changed:<stage>` trigger door in DESIGN.md. The person moving
       the lead confirms the send, and a move made by a rule never sends. Its
       design step can be a DESIGN.md change in the same PR, because the door
       was designed at kickoff. This slice may ship before 4.0.
-- [ ] 5.2 Compose and send from Philo: messages table, `message_sent` event,
+- [x] 5.2 Compose and send from Philo (#134): messages table, `message_sent` event,
       `last_contact_at` moves; REST, SDK, MCP, PWA
-- [ ] 5.3 Inbound replies threaded onto the lead, an unmatched-reply review
-      queue, `last_reply_at`
-- [ ] 5.4 Approve-before-send drafts, including MCP draft tools, so an agent
+- [x] 5.3 Inbound replies threaded onto the lead (#135, #136), an unmatched-reply review
+      queue, `last_reply_at`. Mail arrives through Philo's own SMTP receiver
+      on a reply subdomain ([ADR-0020](adr/0020-inbound-smtp-receiver.md),
+      decided 2026-12-06), not IMAP
+- [x] 5.4 Approve-before-send drafts (#137), including MCP draft tools, so an agent
       drafts and a person approves
-- [ ] 5.5 Import an existing thread, or forward one to a lead's address
-- [ ] 5.6 Flag inbound content that looks sensitive, in the form D1 settles
-- [ ] SMS: its own ADR after D2. Not scheduled.
+- [x] 5.5 Import an existing thread, or forward one to a lead's address
+      (`<token>@<reply domain>`) (#138); review-queue mail keeps its attachments
+- [x] 5.6 Flag inbound content that looks sensitive, in the form D1 settles
+      (flag only, no new permissions) (#139)
+- [ ] SMS: its own ADR, honoring opt-outs only (D2). Not scheduled.
 
 ## Phase 6: saved views and a close reason
 
@@ -285,8 +273,8 @@ it.
 
 | # | Decision | Blocks | Options |
 |---|---|---|---|
-| D1 | #82 asks that flagged sensitive content be restricted to permitted users. ADR-0012 says every user works every lead, and there are no per-field permissions. | 5.0, 5.6 | Flag only, with no new permissions (recommended for the first version). Or admin-only visibility for flagged content, amending ADR-0012. Or drop the requirement. |
-| D2 | SMS needs STOP and HELP handling. #82 also asks for a consent audit trail, which comes close to the compliance record-keeping that the guardrail rules out. | SMS | Honor opt-outs only. Or keep a consent trail, as a deliberate exception to the guardrail recorded in an ADR. Or leave SMS out. |
+| D1 | #82 asks that flagged sensitive content be restricted to permitted users. ADR-0012 says every user works every lead, and there are no per-field permissions. | 5.0, 5.6 | **Decided 2026-12-06: flag only, with no new permissions** (ADR-0019). |
+| D2 | SMS needs STOP and HELP handling. #82 also asks for a consent audit trail, which comes close to the compliance record-keeping that the guardrail rules out. | SMS | **Decided 2026-12-06: honor opt-outs only**, no consent trail (ADR-0019). |
 
 ## Not on the roadmap
 

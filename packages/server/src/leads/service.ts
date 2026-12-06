@@ -1,7 +1,9 @@
+import { deleteUnmatchedFrom } from '../inbound/erasure.ts'
 import { and, asc, desc, eq, gte, inArray, isNull, lte, or, sql, type SQL } from 'drizzle-orm'
 import { truncateWal, type Db } from '../db/index.ts'
 import { leadAttachments, leadEvents, leads, stages } from '../db/schema.ts'
 import { resolveFunnelId } from '../funnels/service.ts'
+import { parseAttribution, type Attribution } from '../intake/attribution.ts'
 import { isWithinDepthLimit } from '../intake/payload.ts'
 import { err, errKey, ok, type Result } from '../result.ts'
 import {
@@ -85,7 +87,7 @@ export type LeadEventType = (typeof LEAD_EVENT_TYPES)[number]
 export const MAX_FIELD_VALUES_BYTES = 256_000
 
 /** How the lead list may be ordered — ADR-0014, ADR-0017. `created` is the default. */
-export const LEAD_SORTS = ['created', 'stageEntered', 'lastContact', 'nextStep'] as const
+export const LEAD_SORTS = ['created', 'stageEntered', 'lastContact', 'lastReply', 'nextStep'] as const
 export type LeadSort = (typeof LEAD_SORTS)[number]
 
 /** The note the timeline records when a quarantined lead is promoted. */
@@ -142,6 +144,8 @@ export interface LeadRecord {
   fieldValues: Record<string, unknown>
   /** Keys whose intake answer did not fit the field. Keys only, never the answer. */
   fieldIssues: string[]
+  /** Where the lead came from, filled once at intake — ADR-0018. `{}` when nothing was captured. */
+  attribution: Attribution
   /**
    * Screening results by item key — ADR-0014. Results for items the funnel no
    * longer has are kept, and shown apart.
@@ -153,6 +157,8 @@ export interface LeadRecord {
   stageEnteredAt: string
   /** The latest logged contact, or null if nobody has logged reaching the lead — ADR-0014. */
   lastContactAt: string | null
+  /** The lead's latest reply by email, or null — ADR-0019. */
+  lastReplyAt: string | null
   /**
    * What is promised to the lead next, or null — ADR-0017. `overdue` and `due`
    * are computed on read against the instance's time zone, so no client has to.
@@ -221,12 +227,18 @@ export interface ListLeadsFilters {
   inStageOver?: number | undefined
   /** No contact logged for at least this many hours; a lead never contacted counts as over. */
   noContactOver?: number | undefined
+  /** No reply from the lead for at least this many hours; a lead who never replied counts as over — ADR-0019. */
+  noReplyOver?: number | undefined
   /** Typed-field conditions, already checked against the funnel's definitions — ADR-0014. */
   fieldFilters?: readonly FieldFilter[] | undefined
   /** True: only leads with an intake answer that did not fit; false: only those without. */
   fieldIssues?: boolean | undefined
   /** The derived overall checklist result — ADR-0014. */
   checklistStatus?: ChecklistStatus | undefined
+  /** Exact matches on attribution, ignoring case — ADR-0018. */
+  utmSource?: string | undefined
+  utmMedium?: string | undefined
+  utmCampaign?: string | undefined
   /** `check.<key>=` conditions, keys already checked against the funnel's items. */
   itemFilters?: readonly { key: string; result: ChecklistResult }[] | undefined
   /** `nextStep=` — ADR-0017, read against the instance's time zone. */
@@ -346,10 +358,12 @@ const LEAD_COLUMNS = {
   details: leads.details,
   fieldValues: leads.fieldValues,
   fieldIssues: leads.fieldIssues,
+  attribution: leads.attribution,
   checklist: leads.checklist,
   checklistStatus: CHECKLIST_STATUS_SQL,
   stageEnteredAt: leads.stageEnteredAt,
   lastContactAt: leads.lastContactAt,
+  lastReplyAt: leads.lastReplyAt,
   nextStepAt: leads.nextStepAt,
   nextStepNote: leads.nextStepNote,
   createdAt: leads.createdAt,
@@ -372,10 +386,12 @@ function toRecord(
     details: string
     fieldValues: string
     fieldIssues: string
+    attribution: string
     checklist: string
     checklistStatus: ChecklistStatus
     stageEnteredAt: Date
     lastContactAt: Date | null
+    lastReplyAt: Date | null
     nextStepAt: string | null
     nextStepNote: string | null
     createdAt: Date
@@ -398,10 +414,12 @@ function toRecord(
     details: parseJsonObject(row.details),
     fieldValues: parseJsonObject(row.fieldValues),
     fieldIssues: parseFieldIssues(row.fieldIssues),
+    attribution: parseAttribution(row.attribution),
     checklist: parseChecklist(row.checklist),
     checklistStatus: row.checklistStatus,
     stageEnteredAt: row.stageEnteredAt.toISOString(),
     lastContactAt: row.lastContactAt?.toISOString() ?? null,
+    lastReplyAt: row.lastReplyAt?.toISOString() ?? null,
     nextStep: toNextStep(row.nextStepAt, row.nextStepNote, clock, row.isSpam),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -426,6 +444,10 @@ function buildFilters(filters: ListLeadsFilters, match: string | undefined, cloc
     // `or` is only undefined when handed nothing; it is handed two conditions.
     conditions.push(or(isNull(leads.lastContactAt), lte(leads.lastContactAt, cutoff))!)
   }
+  if (filters.noReplyOver !== undefined) {
+    const cutoff = new Date(now - filters.noReplyOver * HOUR_MS)
+    conditions.push(or(isNull(leads.lastReplyAt), lte(leads.lastReplyAt, cutoff))!)
+  }
   for (const filter of filters.fieldFilters ?? []) conditions.push(fieldCondition(filter))
   if (filters.fieldIssues !== undefined) {
     conditions.push(
@@ -433,6 +455,11 @@ function buildFilters(filters: ListLeadsFilters, match: string | undefined, cloc
     )
   }
   if (filters.checklistStatus !== undefined) conditions.push(sql`${CHECKLIST_STATUS_SQL} = ${filters.checklistStatus}`)
+  for (const key of ['utmSource', 'utmMedium', 'utmCampaign'] as const) {
+    const value = filters[key]
+    // Stored as sent; matched ignoring case, so `Facebook` and `facebook` group together.
+    if (value !== undefined) conditions.push(sql`lower(json_extract(${leads.attribution}, ${`$.${key}`})) = lower(${value})`)
+  }
   for (const filter of filters.itemFilters ?? []) conditions.push(itemResultCondition(filter.key, filter.result))
   if (filters.nextStep !== undefined) conditions.push(nextStepCondition(filters.nextStep, clock))
   if (match !== undefined) {
@@ -504,6 +531,8 @@ function orderFor(sort: LeadSort, order: 'asc' | 'desc'): SQL[] {
       return [dir(leads.stageEnteredAt), dir(leads.id)]
     case 'lastContact':
       return [sql`${leads.lastContactAt} IS NULL`, dir(leads.lastContactAt), dir(leads.id)]
+    case 'lastReply':
+      return [sql`${leads.lastReplyAt} IS NULL`, dir(leads.lastReplyAt), dir(leads.id)]
     case 'nextStep':
       // As text: a day-only step sorts before the timed ones on its day.
       return [sql`${leads.nextStepAt} IS NULL`, dir(leads.nextStepAt), dir(leads.id)]
@@ -1365,7 +1394,13 @@ export function addLeadNote(
  * online backup) can keep that from completing, so it is retried until it does.
  */
 export function deleteLead(db: Db, id: number, actor: string): boolean {
-  const deleted = db.delete(leads).where(eq(leads.id, id)).run().changes > 0
+  const deleted = db.transaction((tx) => {
+    const [row] = tx.select({ email: leads.email }).from(leads).where(eq(leads.id, id)).limit(1).all()
+    if (row === undefined) return false
+    // Erasure reaches the review queue too — ADR-0019: mail from this address that named no lead.
+    deleteUnmatchedFrom(tx, row.email)
+    return tx.delete(leads).where(eq(leads.id, id)).run().changes > 0
+  })
   if (!deleted) return false
 
   console.log(`lead ${id} deleted by ${actor}`)

@@ -100,6 +100,34 @@ stages, email templates) lives in the database and is edited in the app.
 | `PHILO_ATTACHMENT_LEAD_LIMIT_MB` | `20` | Megabytes of files one lead may hold, whatever uploaded them. Each file is also capped at 10 MB. A whole number from 1 up; anything else is a startup error. |
 | `PHILO_ATTACHMENT_TOTAL_LIMIT_MB` | `30` | Megabytes of files the whole instance may hold. Files live in the same SQLite database as everything else, so keep this well under the free space on the data dir's disk: a full disk stops intake too. Uploads past either limit are refused with `413 attachment_quota_exceeded`. |
 
+| `PHILO_SMTP_LISTEN` | unset | Runs Philo's own receiver for replies on `host:port`, such as `0.0.0.0:2525` ([ADR-0020](adr/0020-inbound-smtp-receiver.md)). Unset, Philo sends but does not receive. See [Receiving replies](#receiving-replies). |
+| `PHILO_SMTP_TLS_CERT` / `PHILO_SMTP_TLS_KEY` | unset | PEM files for the receiver's STARTTLS, set together. Unset, a built-in self-signed pair is offered; senders rarely check an MX's certificate. |
+| `PHILO_SMTP_MAX_CLIENTS` | `10` | Connections the receiver takes at once. |
+| `PHILO_SMTP_SENDER_HOURLY` | `30` | Messages one sending address may deliver per hour before being asked to retry later. |
+
+### Receiving replies
+
+With `PHILO_SMTP_LISTEN` set, Philo receives the leads' replies itself on a
+**reply subdomain** whose mail comes to this host, while the business's own
+mail stays where it is:
+
+1. Pick a subdomain, such as `reply.example.com`, and add an MX record for
+   it pointing at this host (an `A`/`AAAA` record for the host name the MX
+   names, too).
+2. Publish port 25 to the container's listener: `-e PHILO_SMTP_LISTEN=0.0.0.0:2525 -p 25:2525`.
+   The container runs as a non-root user, so it listens above 1024. An HTTP
+   reverse proxy does not carry SMTP; the port is published directly. Open
+   port 25 in the host's firewall; some cloud providers block it until asked.
+3. In Server settings → Email, set the **Reply domain** to that subdomain.
+
+From then on every email to a lead carries `Reply-To: <token>@<reply domain>`,
+a per-lead address, and a reply lands on the lead's thread. The From address
+does not change, so the reply domain needs no SPF or DKIM. Mail sent to
+`inbox@<reply domain>` goes to the review queue unless it is a reply to a
+message Philo sent. Every other address is refused during the SMTP
+conversation, so nothing is stored for it. Mail that fails DMARC is filed
+with a warning, not refused.
+
 ### `PHILO_PUBLIC_BASE_URL` earns its keep
 
 Every absolute link Philo builds comes from it: the lead links in notification
@@ -517,7 +545,8 @@ with `docker logs philo`. Then:
    `email` and `phone` map to columns; every other field is kept as-is. At
    least one of email or phone is required. Add the honeypot field named in the
    log as a hidden input — a submission that fills it is quarantined as spam
-   rather than rejected.
+   rather than rejected. To record where each lead came from, see
+   [Lead attribution](#lead-attribution) below.
 3. **Configure SMTP** in Server settings (the account menu, top right) — see [EMAIL.md](EMAIL.md). Until you do, no
    notifications and no acknowledgments are sent, and nothing outside the boot
    log says so.
@@ -527,6 +556,37 @@ with `docker logs philo`. Then:
    is the channel that must always work.
 5. **Rename the funnel stages** to your own, under Funnel. The seeded
    New → Contacted → Qualified → Closed is a placeholder.
+
+### Lead attribution
+
+Each lead keeps where it came from in `attribution`
+([ADR-0018](adr/0018-lead-attribution.md)): the campaign's UTM tags, the
+name of the site that sent the visitor, the page they landed on, and an ad
+platform's click id. Philo cannot see your website, so your pages hand these
+over with the form:
+
+- **The easy way:** Funnel settings → Website form → *Where leads come from*
+  has a short script, already pointed at that funnel's Philo. Paste it on
+  every page of your site, before `</body>`. It remembers the first page of
+  the visit that carried UTM tags or a click id, or that someone reached from
+  another site, in the browser tab's session storage, and adds hidden inputs
+  to any form that posts to your Philo. It sets no cookies and sends nothing
+  by itself.
+- **By hand:** post any of `utm_source`, `utm_medium`, `utm_campaign`,
+  `utm_term`, `utm_content`, `fbclid`, `gclid`, `gbraid`, `wbraid`, `ttclid`
+  and `li_fat_id` under those names, the referring site as `_referrer` (a
+  host name; send only the host, since a full address can carry someone's
+  search or email in it) and the landing page as `_landing_page` (a path).
+
+A value that is too long or malformed is left out of `attribution`, and the
+lead is filed anyway; every posted key also stays in the lead's `fields`.
+With a Meta connection under Ad tracking, a captured `fbclid` becomes the
+`fbc` click id Meta matches on, so you do not need Meta's pixel on the site
+for website leads to be reported.
+
+Whether the script may run before a visitor agrees to tracking depends on
+the law where you operate, the same as for any ad tag. That call, and any
+notice it needs, is yours; Philo does not build a consent banner.
 
 ### People
 

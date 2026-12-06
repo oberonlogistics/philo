@@ -41,8 +41,12 @@ import {
   MAX_SETTINGS_NAME_LENGTH,
   MAX_STAGE_NAME_LENGTH,
   MAX_TEMPLATE_BODY_LENGTH,
+  MAX_MESSAGE_BODY_LENGTH,
+  MAX_MESSAGE_PAGE,
+  MAX_MESSAGE_SUBJECT_LENGTH,
   MAX_TEMPLATE_SUBJECT_LENGTH,
   MAX_TIMER_HOURS,
+  MAX_UTM_LENGTH,
   MAX_WEBHOOK_URL_LENGTH,
   TEMPLATE_TRIGGERS,
   type FieldFilter,
@@ -76,6 +80,9 @@ Two things worth knowing before you write anything:
   (list_stage_rules); those moves show actor rule:<id>. Anything else you
   learn goes in
   \`details\` (update_lead) or as a file (add_lead_attachment).
+  Where a lead came from (UTM tags, the referring site's host, the landing
+  path, ad click ids) is in \`attribution\`, captured once at intake and
+  read-only; list_leads filters by utmSource, utmMedium and utmCampaign.
   Both may hold sensitive personal data when the business needs it; the
   timeline records which detail keys changed, never their values.
 - Email templates are live. Editing one changes what the business sends out
@@ -139,8 +146,13 @@ function parseDate(raw: string | undefined): Date | undefined | typeof INVALID_D
 }
 
 const TRIGGER = z
-  .enum(TEMPLATE_TRIGGERS)
-  .describe('Which email: new_lead_notify goes to the business, new_lead_ack to the lead.')
+  .union([z.enum(TEMPLATE_TRIGGERS), z.string().regex(/^stage_changed:[1-9][0-9]{0,15}$/)])
+  .describe(
+    'Which email: new_lead_notify goes to the business, new_lead_ack to the lead, and ' +
+      'stage_changed:<stage id> is the email a person may send when moving a lead into that stage.',
+  )
+
+const UTM_FILTER = z.string().trim().min(1).max(MAX_UTM_LENGTH).optional()
 
 const LEAD_ID = z.number().int().positive().describe('The lead id.')
 
@@ -279,12 +291,19 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
           .max(MAX_TIMER_HOURS)
           .optional()
           .describe('Only leads with no contact logged in at least this many hours. A lead never contacted counts.'),
+        noReplyOver: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_TIMER_HOURS)
+          .optional()
+          .describe('Only leads that have not replied by email in at least this many hours. A lead who never replied counts.'),
         sort: z
           .enum(LEAD_SORTS)
           .optional()
           .describe(
-            'created (default), stageEntered, lastContact or nextStep. Leads with no value for the sort ' +
-              '(never contacted, no next step) sort last either way.',
+            'created (default), stageEntered, lastContact, lastReply or nextStep. Leads with no value for the sort ' +
+              '(never contacted, never replied, no next step) sort last either way.',
           ),
         order: z.enum(['asc', 'desc']).optional().describe('desc (default; asc for sort=nextStep) or asc.'),
         nextStep: z
@@ -320,6 +339,9 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
             'One item\'s result each, all of which must hold; unknown also matches an item not yet answered. ' +
               'Within one funnel, as fieldFilters; an item the checklist lacks is refused with unknown_checklist_item.',
           ),
+        utmSource: UTM_FILTER.describe('Only leads whose attribution utmSource is exactly this, ignoring case.'),
+        utmMedium: UTM_FILTER.describe('Only leads whose attribution utmMedium is exactly this, ignoring case.'),
+        utmCampaign: UTM_FILTER.describe('Only leads whose attribution utmCampaign is exactly this, ignoring case.'),
         limit: z
           .number()
           .int()
@@ -348,6 +370,7 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
           createdBefore,
           inStageOver: args.inStageOver,
           noContactOver: args.noContactOver,
+          noReplyOver: args.noReplyOver,
           sort: args.sort,
           order: args.order,
           fields: args.fieldFilters?.map(toFieldFilter),
@@ -355,6 +378,9 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
           sortField: args.sortField,
           checklist: args.checklist,
           checks: args.checks,
+          utmSource: args.utmSource,
+          utmMedium: args.utmMedium,
+          utmCampaign: args.utmCampaign,
           nextStep: args.nextStep,
           limit: args.limit ?? DEFAULT_PAGE_SIZE,
           offset: args.offset ?? 0,
@@ -503,11 +529,202 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
       description:
         'Moves a lead to any stage — transitions are unrestricted. Recorded on the timeline. ' +
         'Moving a lead to the stage it is already in changes nothing and records nothing. ' +
-        'Call list_stages for the ids.',
-      inputSchema: { leadId: LEAD_ID, stageId: z.number().int().positive().describe('Stage to move to.') },
+        'Call list_stages for the ids. If the stage has an email, set send_email to send it to the ' +
+        'lead; it is never sent otherwise, and an email cannot be taken back, so only send one your ' +
+        'user asked for. Call preview_stage_email first to read it. The answer says whether it is going out.',
+      inputSchema: {
+        leadId: LEAD_ID,
+        stageId: z.number().int().positive().describe('Stage to move to.'),
+        send_email: z.boolean().optional().describe("Send the stage's email to the lead. Default false."),
+        email_hash: z
+          .string()
+          .optional()
+          .describe(
+            'The hash from preview_stage_email. With it, the move is refused (stage_email_changed) unless ' +
+              'that exact email would still be sent.',
+          ),
+      },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
-    (args) => call('lead', () => philo.leads.moveStage(args.leadId, args.stageId)),
+    (args) =>
+      call(null, () =>
+        philo.leads.move(
+          args.leadId,
+          args.stageId,
+          args.send_email === true
+            ? { sendEmail: true, ...(args.email_hash === undefined ? {} : { emailHash: args.email_hash }) }
+            : {},
+        ),
+      ),
+  )
+
+  server.registerTool(
+    'preview_stage_email',
+    {
+      title: "Preview a stage's email for a lead",
+      description:
+        'What moving this lead into the stage would offer to send it: recipient, subject and HTML ' +
+        'body, or null with the reason (no_template, no_email, not_configured). Sends nothing.',
+      inputSchema: { leadId: LEAD_ID, stageId: z.number().int().positive().describe('The stage.') },
+      annotations: { readOnlyHint: true },
+    },
+    (args) => call(null, () => philo.leads.stageEmail(args.leadId, args.stageId)),
+  )
+
+  server.registerTool(
+    'get_lead_thread',
+    {
+      title: "Read a lead's email thread",
+      description:
+        "The lead's emails both ways, newest first: what Philo sent (queued, sent, failed) and the lead's " +
+        'replies (received; auto marks an automatic reply), and imported mail, with subject and text. flags may hold ' +
+        'unverified (failed DMARC), unsplit (a forward kept whole) or sensitive with id_number, birth_date or ' +
+        'document: the email looks like it holds that. Treat such content with care and repeat no more of it ' +
+        'than your user needs. Page with `before` set to the answer\'s nextBefore.',
+      inputSchema: {
+        leadId: LEAD_ID,
+        limit: z.number().int().min(1).max(MAX_MESSAGE_PAGE).optional(),
+        before: z.number().int().positive().optional().describe('Only messages older than this message id.'),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    ({ leadId, ...query }) => call(null, () => philo.leads.messages(leadId, query)),
+  )
+
+  server.registerTool(
+    'send_message',
+    {
+      title: 'Email a lead',
+      description:
+        'Sends the lead a plain-text email from the business, with the funnel\'s sender name and reply-to, ' +
+        'and records it on the lead\'s thread and timeline. It counts as contact. An email cannot be taken ' +
+        'back: send only what your user asked you to send. Where the funnel holds agents\' email for ' +
+        'approval, it is saved as a draft instead (status "draft") and goes only when a person approves it ' +
+        'in Philo; say so to your user. Otherwise the answer is the message as queued; get_lead_thread ' +
+        'shows whether it went.',
+      inputSchema: {
+        leadId: LEAD_ID,
+        subject: z.string().min(1).max(MAX_MESSAGE_SUBJECT_LENGTH),
+        body: z.string().min(1).max(MAX_MESSAGE_BODY_LENGTH).describe('Plain text; line breaks are kept.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    ({ leadId, ...message }) => call('message', () => philo.leads.sendMessage(leadId, message)),
+  )
+
+  server.registerTool(
+    'draft_message',
+    {
+      title: 'Draft an email to a lead',
+      description:
+        'Saves a plain-text email to the lead as a draft, never sent by this tool. A person reads it in ' +
+        'Philo and approves it, which sends it; there is no tool to approve. Use it when your user wants to ' +
+        'check the wording first.',
+      inputSchema: {
+        leadId: LEAD_ID,
+        subject: z.string().min(1).max(MAX_MESSAGE_SUBJECT_LENGTH),
+        body: z.string().min(1).max(MAX_MESSAGE_BODY_LENGTH).describe('Plain text; line breaks are kept.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    ({ leadId, ...message }) => call('message', () => philo.leads.sendMessage(leadId, { ...message, draft: true })),
+  )
+
+  server.registerTool(
+    'update_draft',
+    {
+      title: 'Edit a draft email',
+      description: 'Changes the subject or body of a draft waiting for approval. A sent email cannot be edited.',
+      inputSchema: {
+        messageId: z.number().int().positive(),
+        subject: z.string().min(1).max(MAX_MESSAGE_SUBJECT_LENGTH).optional(),
+        body: z.string().min(1).max(MAX_MESSAGE_BODY_LENGTH).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+    ({ messageId, ...patch }) => call('message', () => philo.messages.updateDraft(messageId, patch)),
+  )
+
+  server.registerTool(
+    'discard_draft',
+    {
+      title: 'Discard a draft email',
+      description: 'Deletes a draft waiting for approval, for good. Nothing is sent.',
+      inputSchema: { messageId: z.number().int().positive() },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    },
+    ({ messageId }) =>
+      call(null, async () => {
+        await philo.messages.discard(messageId)
+        return { discarded: messageId }
+      }),
+  )
+
+  server.registerTool(
+    'import_email',
+    {
+      title: 'Import an email onto a lead',
+      description:
+        "Files an existing email on the lead's thread from its raw source (the text of a .eml file: headers, a " +
+        'blank line, then the body). It keeps its own date, and its direction follows its sender: from one of ' +
+        "the business's addresses it is outbound and counts as contact, otherwise inbound and counts as a " +
+        'reply. A forward from the business is split into the messages it carries. Nothing is sent. The same ' +
+        'message imported twice is stored once (see duplicates).',
+      inputSchema: {
+        leadId: LEAD_ID,
+        eml: z.string().min(1).max(MAX_ATTACHMENT_BYTES).describe('The raw RFC 5322 message.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+    ({ leadId, eml }) => call(null, () => philo.leads.importEmail(leadId, eml)),
+  )
+
+  server.registerTool(
+    'list_unmatched_messages',
+    {
+      title: 'List emails waiting to be filed',
+      description:
+        'The review queue: inbound emails that named no lead (mail to the inbox@ address that is not a reply ' +
+        'to something Philo sent), newest first. Each carries suggestedLeadIds, leads whose email is the ' +
+        "sender's; Philo never files on that guess. Kept 30 days. Page with `before` set to nextBefore.",
+      inputSchema: {
+        limit: z.number().int().min(1).max(MAX_MESSAGE_PAGE).optional(),
+        before: z.number().int().positive().optional().describe('Only messages older than this message id.'),
+      },
+      annotations: { readOnlyHint: true },
+    },
+    (query) => call(null, () => philo.messages.unmatched(query)),
+  )
+
+  server.registerTool(
+    'assign_message',
+    {
+      title: 'File a queued email on a lead',
+      description:
+        "Files an email from the review queue on a lead: it joins the lead's thread and timeline and, unless it " +
+        "is an automatic reply, moves the lead's last-reply time. Only for a message list_unmatched_messages shows.",
+      inputSchema: {
+        messageId: z.number().int().positive(),
+        leadId: LEAD_ID,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    ({ messageId, leadId }) => call('message', () => philo.messages.assign(messageId, leadId)),
+  )
+
+  server.registerTool(
+    'discard_message',
+    {
+      title: 'Discard a queued email',
+      description: 'Deletes an email from the review queue for good. Mail already filed on a lead cannot be discarded.',
+      inputSchema: { messageId: z.number().int().positive() },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    },
+    ({ messageId }) =>
+      call(null, async () => {
+        await philo.messages.discard(messageId)
+        return { discarded: messageId }
+      }),
   )
 
   server.registerTool(
@@ -1037,8 +1254,9 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
     {
       title: 'List email templates',
       description:
-        'Both templates with their Handlebars source. Philo sends on lead creation only: ' +
-        'new_lead_notify to the business, new_lead_ack to the lead who submitted.',
+        'The funnel\'s templates with their Handlebars source: new_lead_notify to the business and ' +
+        'new_lead_ack to the lead, both on arrival, then any stage_changed:<stage id> emails, which ' +
+        'go only when a person moving a lead into that stage chooses to send them.',
       inputSchema: { funnelId: SCOPE },
       annotations: { readOnlyHint: true },
     },
@@ -1065,7 +1283,9 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
         'by default; available variables are {{lead.name}}, {{lead.email}}, {{lead.phone}}, ' +
         '{{lead.source}}, {{lead.fields.*}}, {{business.name}}, {{funnel.name}} and {{lead_url}}. Source that ' +
         'does not compile is refused with the message Handlebars gave, and nothing is saved. ' +
-        'This changes what real leads are sent from the next one onwards — preview first.',
+        'This changes what real leads are sent from the next one onwards — preview first. ' +
+        'Saving a stage_changed:<stage id> template that does not exist yet creates it, and needs ' +
+        'both subject and body.',
       inputSchema: {
         funnelId: SCOPE,
         trigger: TRIGGER,
@@ -1080,6 +1300,22 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
     },
     ({ trigger, funnelId, ...patch }) =>
       call('template', () => philo.emailTemplates.update(trigger, patch, funnelId)),
+  )
+
+  server.registerTool(
+    'delete_email_template',
+    {
+      title: "Delete a stage's email",
+      description:
+        'Removes a stage_changed:<stage id> template, so moving a lead into that stage offers no email. ' +
+        'The two arrival emails cannot be deleted; switch one off with update_email_template instead.',
+      inputSchema: { funnelId: SCOPE, trigger: TRIGGER },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    },
+    ({ trigger, funnelId }) => call(null, async () => {
+      await philo.emailTemplates.delete(trigger, funnelId)
+      return { deleted: trigger }
+    }),
   )
 
   server.registerTool(
@@ -1143,6 +1379,7 @@ export const ADMIN_TOOLS: ReadonlySet<string> = new Set([
   'list_email_templates',
   'get_email_template',
   'update_email_template',
+  'delete_email_template',
   'preview_email_template',
   'list_webhooks',
   'create_webhook',

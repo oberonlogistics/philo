@@ -1,7 +1,7 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { LeadDetail } from '../src/LeadDetail.tsx'
-import { installFakeApi, makeLead, TEST_USER } from './support/fake-api.ts'
+import { installFakeApi, makeLead, TEST_EMAIL_TEMPLATES, TEST_USER } from './support/fake-api.ts'
 
 function applicant() {
   return makeLead({
@@ -32,6 +32,31 @@ describe('LeadDetail', () => {
     expect(screen.getByText('hazmat, tanker')).toBeDefined()
     expect(screen.getByText('Owns truck')).toBeDefined()
     expect(screen.getByText('No')).toBeDefined()
+  })
+
+  it('shows where the lead came from, and hides the panel when nothing was captured — ADR-0018', async () => {
+    installFakeApi({
+      leads: [
+        makeLead({
+          id: 5,
+          name: 'Dana Okafor',
+          attribution: { utmSource: 'facebook', utmCampaign: 'winter', referrerHost: 'm.social.example.com', fbclid: 'IwAR0' },
+        }),
+        makeLead({ id: 6, name: 'Sam Reyes' }),
+      ],
+    })
+    const first = renderDetail(5)
+    expect(await screen.findByRole('heading', { name: 'Where they came from' })).toBeDefined()
+    expect(screen.getByText('facebook')).toBeDefined()
+    expect(screen.getByText('winter')).toBeDefined()
+    expect(screen.getByText('m.social.example.com')).toBeDefined()
+    expect(screen.getByText('Meta ad click')).toBeDefined()
+    expect(screen.getByTitle('IwAR0').textContent).toBe('Captured')
+    first.unmount()
+
+    renderDetail(6)
+    await screen.findByRole('heading', { name: 'Sam Reyes' })
+    expect(screen.queryByRole('heading', { name: 'Where they came from' })).toBeNull()
   })
 
   it('shows the timeline without leaking the intake form key', async () => {
@@ -119,6 +144,148 @@ describe('LeadDetail', () => {
     expect(await screen.findByText('Stage changed')).toBeDefined()
     expect(screen.getByText('New → Contacted')).toBeDefined()
     expect(api.leads[0]?.stageName).toBe('Contacted')
+  })
+
+  describe('a stage with an email (ADR-0019)', () => {
+    function withStageEmail() {
+      return installFakeApi({
+        leads: [applicant()],
+        emailTemplates: [
+          ...structuredClone(TEST_EMAIL_TEMPLATES),
+          { trigger: 'stage_changed:2', subject: 'Next steps', body: '<p>Hello</p>', enabled: true, updatedAt: '' },
+        ],
+      })
+    }
+
+    async function pickContacted() {
+      renderDetail()
+      await screen.findByRole('heading', { name: 'Dana Okafor' })
+      await screen.findByRole('option', { name: 'Contacted' })
+      fireEvent.change(screen.getByLabelText('Stage'), { target: { value: '2' } })
+      return screen.findByRole('dialog', { name: 'Send the Contacted email?' })
+    }
+
+    it('asks before moving, and moves without sending by default', async () => {
+      const api = withStageEmail()
+      const dialog = await pickContacted()
+      expect(dialog.textContent).toContain('lead5@example.com')
+      expect(dialog.textContent).toContain('Next steps')
+      // Nothing has moved while the question is open.
+      expect(api.leads[0]?.stageName).toBe('New')
+      const skip = screen.getByRole('button', { name: 'Move without sending' })
+      expect(document.activeElement).toBe(skip)
+
+      fireEvent.click(skip)
+
+      await waitFor(() => expect(api.leads[0]?.stageName).toBe('Contacted'))
+      expect(api.stageEmailsSent).toEqual([])
+      expect(screen.queryByRole('dialog')).toBeNull()
+    })
+
+    it('sends when the mover says so', async () => {
+      const api = withStageEmail()
+      await pickContacted()
+      fireEvent.click(screen.getByRole('button', { name: 'Move and send' }))
+
+      expect(await screen.findByText('Sending the Contacted email to lead5@example.com.')).toBeDefined()
+      expect(api.leads[0]?.stageName).toBe('Contacted')
+      expect(api.stageEmailsSent).toEqual([{ leadId: 5, stageId: 2, to: 'lead5@example.com' }])
+    })
+
+    it('leaves the lead where it was on cancel', async () => {
+      const api = withStageEmail()
+      await pickContacted()
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      expect(api.leads[0]?.stageName).toBe('New')
+      expect(api.stageEmailsSent).toEqual([])
+      expect((screen.getByLabelText('Stage') as HTMLSelectElement).value).toBe('1')
+    })
+  })
+
+  it('writes the lead an email and shows it in the thread (ADR-0019)', async () => {
+    const api = installFakeApi({ leads: [applicant()] })
+    renderDetail()
+    const form = await screen.findByRole('form', { name: 'Write an email' })
+    const send = within(form).getByRole('button', { name: 'Send email' }) as HTMLButtonElement
+    expect(send.disabled).toBe(true)
+
+    fireEvent.change(within(form).getByLabelText('Subject'), { target: { value: 'Your interview' } })
+    fireEvent.change(within(form).getByLabelText('Message'), { target: { value: 'Tuesday at 10?' } })
+    fireEvent.click(send)
+
+    expect(await screen.findByText('Your interview')).toBeDefined()
+    expect(api.messages).toHaveLength(1)
+    expect(api.messages[0]).toMatchObject({ to: 'lead5@example.com', subject: 'Your interview', bodyText: 'Tuesday at 10?' })
+    expect((within(form).getByLabelText('Subject') as HTMLInputElement).value).toBe('')
+  })
+
+  it("shows the lead's reply in the thread, and warns when it failed DMARC (ADR-0020)", async () => {
+    installFakeApi({
+      leads: [applicant()],
+      messages: [
+        {
+          id: 1,
+          leadId: 5,
+          direction: 'in',
+          status: 'received',
+          kind: 'reply',
+          from: 'lead5@example.com',
+          to: 'abcdefghij@reply.example.com',
+          subject: 'Re: Your interview',
+          bodyText: 'Tuesday works.',
+          bodyHtml: null,
+          attempts: 0,
+          lastError: null,
+          auto: false,
+          flags: ['unverified'],
+          actor: 'system',
+          approvedBy: null,
+          approvedAt: null,
+          createdAt: '2026-12-06T10:00:00.000Z',
+          sentAt: '2026-12-06T10:00:00.000Z',
+        },
+      ],
+    })
+    renderDetail()
+    fireEvent.click(await screen.findByRole('button', { name: /Re: Your interview/ }))
+    expect(screen.getByText(/Reply from lead5@example\.com/)).toBeDefined()
+    expect(screen.getByText('Tuesday works.')).toBeDefined()
+    expect(screen.getByText(/failed DMARC/)).toBeDefined()
+  })
+
+  it('imports a .eml onto the thread with its own sender (roadmap 5.5)', async () => {
+    const api = installFakeApi({ leads: [applicant()] })
+    renderDetail()
+    const input = (await screen.findByLabelText(/Import an email/)) as HTMLInputElement
+    const file = new File(['From: Dana <lead5@example.com>\r\nSubject: My availability\r\n\r\nFree all week.'], 'mail.eml', {
+      type: 'message/rfc822',
+    })
+    fireEvent.change(input, { target: { files: [file] } })
+
+    expect(await screen.findByText('Imported an email.')).toBeDefined()
+    expect(api.messages[0]).toMatchObject({ kind: 'imported', direction: 'in', subject: 'My availability' })
+    fireEvent.click(await screen.findByRole('button', { name: /My availability/ }))
+    expect(screen.getByText(/Imported · from lead5@example\.com/)).toBeDefined()
+    expect(screen.getByText('Free all week.')).toBeDefined()
+  })
+
+  it('holds an email for approval where the funnel asks, and approving sends it (ADR-0019)', async () => {
+    const api = installFakeApi({ leads: [applicant()] })
+    api.funnels[0]!.approval = 'everyone'
+    renderDetail()
+    const form = await screen.findByRole('form', { name: 'Write an email' })
+    fireEvent.change(within(form).getByLabelText('Subject'), { target: { value: 'Your interview' } })
+    fireEvent.change(within(form).getByLabelText('Message'), { target: { value: 'Tuesday at 10?' } })
+    fireEvent.click(within(form).getByRole('button', { name: 'Send email' }))
+
+    expect(await screen.findByText(/Saved as a draft/)).toBeDefined()
+    const draft = await screen.findByRole('form', { name: 'Draft “Your interview”' })
+    fireEvent.change(within(draft).getByLabelText('Message'), { target: { value: 'Tuesday at 11?' } })
+    fireEvent.click(within(draft).getByRole('button', { name: 'Approve and send' }))
+
+    await waitFor(() => expect(api.messages[0]).toMatchObject({ status: 'sent', bodyText: 'Tuesday at 11?' }))
   })
 
   it('promotes a quarantined lead and drops the spam banner', async () => {

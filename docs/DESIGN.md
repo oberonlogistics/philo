@@ -120,13 +120,21 @@ Full rationale for the generality decision:
   `{result: pass | flag | unknown, answer, at, by}`, not searched; the
   overall result (`flag`, `pass`, `pending`, or `none` for a funnel with no
   items) is derived from the funnel's current items on every read, never
-  stored; **`details` (JSON)** holds what users and agents add
+  stored; **`attribution` (JSON object)** holds where the lead came from,
+  captured once at intake and never changed: UTM tags, the referrer's host,
+  the landing path and platform click ids, first touch only, `{}` for a lead
+  entered by hand or submitted without them; not searched
+  ([ADR-0018](adr/0018-lead-attribution.md)); **`details` (JSON)** holds what users and agents add
   as the lead moves through the funnel, sensitive data included
   ([ADR-0008](adr/0008-lead-details-and-attachments.md)). Two timers
   ([ADR-0014](adr/0014-typed-fields-checklists-stage-timers.md)):
   `stage_entered_at`, set with every insert and stage change, and
-  `last_contact_at`, moved forward only by a note logged as a contact (`call`,
-  `email`, `text`, `meeting`), which may be backdated. A next step
+  `last_contact_at`, moved forward by a note logged as a contact (`call`,
+  `email`, `text`, `meeting`), which may be backdated, and by an email sent
+  from Philo; and `last_reply_at`, moved forward by a matched inbound email
+  that is not an auto-reply ([ADR-0019](adr/0019-two-way-email.md)).
+  `reply_token`, unique, is the local part of the lead's reply address,
+  made on first use. A next step
   ([ADR-0017](adr/0017-next-step-date.md)): `next_step_at`, local wall-clock
   text in the instance's time zone (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM`), and
   `next_step_note` (200 characters), both null when nothing is owed. Any user
@@ -142,16 +150,37 @@ Full rationale for the generality decision:
 - **`lead_events`** — append-only unified timeline: `id`, `lead_id`, `type`
   (`created` | `stage_changed` | `note_added` | `email_sent` |
   `details_changed` | `fields_changed` | `checklist_updated` | `attachment_added` |
-  `attachment_removed` | `next_step_changed`), `payload`
+  `attachment_removed` | `next_step_changed` | `message_sent` |
+  `message_failed` | `message_received` | `message_drafted`), `payload`
   (JSON), `actor` (user/API key/OAuth client/form/rule), `created_at`. Written in the same
   transaction as the mutation it records. Events are a log, never the source
   of truth — nothing replays them; on disagreement the lead row wins.
+- **`lead_messages`** — the lead's email thread
+  ([ADR-0019](adr/0019-two-way-email.md)): `id`, `lead_id` (cascades; null
+  while an inbound message waits in the review queue), `direction` (`out` |
+  `in`), `status` (`draft` | `queued` | `sent` | `failed` | `received` | `unmatched`),
+  `kind` (`composed` | `stage_email` | `reply` | `imported`), `from_addr`, `to_addr`,
+  `subject`, `body_text`, `body_html` (outbound template HTML only; inbound
+  HTML is never kept), `message_id` (unique: ours, or the sender's, so a
+  redelivery is not filed twice), `in_reply_to`, `auto` (an auto-reply or
+  bulk mail), `flags` (JSON list: `unverified`, `unsplit`, `sensitive` with
+  `id_number` / `birth_date` / `document`), `attempts`,
+  `next_attempt_at`, `last_error`, `actor`, `approved_by` and `approved_at`
+  (who approved a draft), `created_at`, `sent_at`. It is also the outbound queue: a send is a row
+  first and an SMTP call second, so retries survive a restart. No funnel
+  column, because a lead can change funnels; the sender comes from the
+  lead's funnel at queue time.
+- **`held_attachments`** — files on review-queue mail (5.5): `id`,
+  `message_id` (cascades from `lead_messages`), `filename`, `content_type`,
+  `size`, `data`, `created_at`. They count toward the instance's attachment
+  total, the queue as a whole holds at most one lead's allowance, and
+  assigning the message turns them into lead attachments.
 - **`pipelines`** — a **funnel**: one per intake flow
   ([ADR-0009](adr/0009-multiple-funnels.md)). Seeded with one Default row;
   more are created in settings, each born with the default stages, both
   templates and an intake form. Carries the funnel-scoped sender overrides
   `from_name`, `reply_to` and `notify_recipients` (empty inherits the
-  instance's). The lowest-numbered funnel is the default, which every call
+  instance's), and `approval` (`off` | `agents` | `everyone`, ADR-0019). The lowest-numbered funnel is the default, which every call
   that names no funnel acts on.
 - **`funnel_fields`** — a funnel's typed field definitions (ADR-0014): `id`,
   `pipeline_id`, `key` and `type` (`text` | `number` | `date` | `boolean` |
@@ -186,8 +215,10 @@ Full rationale for the generality decision:
   `allowed_origins`, `pipeline_id` (the funnel a submission is filed into;
   null means the default), `created_at`.
 - **`email_templates`** — `id`, `pipeline_id`, `trigger` (`new_lead_notify` |
-  `new_lead_ack`; enum grows to `stage_changed:<stage>` post-MVP),
-  `subject`, `body`, `enabled`, `updated_at`. One per trigger per funnel.
+  `new_lead_ack` | `stage_changed:<stage id>`), `subject`, `body`, `enabled`,
+  `updated_at`. One per trigger per funnel. The pair is seeded with every
+  funnel; a stage email is created by saving one, and goes with its stage
+  ([ADR-0019](adr/0019-two-way-email.md)).
 - **`webhooks`** — `id`, `url`, `pipeline_id` (null: every funnel), `events`
   (JSON list of change types; empty: all), `secret`, `auth_header_name` and
   `auth_header_value` (both null: none —
@@ -196,7 +227,9 @@ Full rationale for the generality decision:
   ([ADR-0010](adr/0010-change-feed-and-webhooks.md)).
 - **`users`** — `id`, `email`, `password_hash`, `name`, `external_subject`,
   `role` (`user` | `admin`; null is no access), `role_confirmed_at`,
-  `disabled_at` ([ADR-0012](adr/0012-several-users-with-roles.md)).
+  `disabled_at` ([ADR-0012](adr/0012-several-users-with-roles.md)),
+  `follow_up_digest` (default on: whether the daily follow-up digest reaches
+  them, [ADR-0017](adr/0017-next-step-date.md)).
 - **`account_links`** — one-time invite and password-reset links into the
   built-in IdP: `id`, `user_id`, `purpose` (`invite` | `reset`), `token_hash`,
   `expires_at`, `created_by`, `used_at`. Hashed, single-use; an invite lasts 7
@@ -225,8 +258,9 @@ Full rationale for the generality decision:
 ### Erasure
 
 `DELETE /api/v1/leads/{id}` is a hard delete, open to any user's credential
-(ADR-0007, ADR-0012) — an erasure request does not wait for an admin. `lead_events`, `lead_attachments` and `lead_attachment_blobs`
-cascade from `leads`, and `leads_fts_delete` drops the search row. Nothing is
+(ADR-0007, ADR-0012) — an erasure request does not wait for an admin. `lead_events`, `lead_messages`, `lead_attachments` and `lead_attachment_blobs`
+cascade from `leads`, review-queue mail from the lead's address is deleted
+with it, and `leads_fts_delete` drops the search row. Nothing is
 written in its place — a timeline entry or tombstone that named the person
 would keep the thing that was asked to go; the server log gets the id and the
 actor only. No soft delete, undo window, bulk delete or retention schedule.
@@ -283,6 +317,15 @@ DEPLOYMENT.md (Backup).
   everything else lands untouched in `fields` JSON. A renamed or added form
   field can never drop a submission. Only validation: at least one of email
   or phone, else 422.
+- **Attribution** ([ADR-0018](adr/0018-lead-attribution.md)): the fixed keys
+  `utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`,
+  `_referrer` (reduced to its host), `_landing_page` (reduced to its path) and
+  the click ids `fbclid`, `gclid`, `gbraid`, `wbraid`, `ttclid` and
+  `li_fat_id` are copied, cleaned and capped, into `leads.attribution`. A
+  value that does not fit is dropped from it, never a reason to refuse the
+  lead, and every key stays in `fields` as sent. The lead list filters by
+  `utmSource`, `utmMedium` and `utmCampaign`, exact and ignoring case.
+  Philo cannot see the landing page, so the website captures these.
 - **Spam:** hidden honeypot field (`_hp`) + per-caller rate limit (in-process;
   single instance) + request size cap. Honeypot hits are **accepted with
   `is_spam = true`** — the same `201` and the same body a real submission gets,
@@ -339,6 +382,17 @@ Full rationale: [ADR-0004](adr/0004-push-best-effort-email-guaranteed.md).
   subscription never opens it.
 - **Trigger: new lead only.** No stage-transition push in MVP — the person
   moving the card is the person who'd be notified.
+- **The daily follow-up digest** ([ADR-0017](adr/0017-next-step-date.md)) is
+  the one other trigger. Once a day at `schedule.digest_hour` (default 8) in
+  the `schedule.timezone` zone, every user with access who has not turned it
+  off on their account gets the non-spam leads whose next step is due,
+  overdue first: one email each (up to 50 listed, fixed text, not a
+  template) and one push that opens `/follow-ups`. Nothing goes out on a day
+  with nothing due. An in-process minute sweep sends it; the local date it
+  last went out is stored in `settings` before sending, so a restart never
+  sends twice and a missed hour is made up the same day. Best-effort on both
+  channels: a failed digest is not resent, because the Follow-ups tab and its
+  overdue badge show the same list.
 
 ## Changes and webhooks
 
@@ -385,6 +439,8 @@ Full rationale: [ADR-0015](adr/0015-conversion-tracking-integrations.md).
   conversion, gathered for 5 seconds per connection and sent in a batch.
 - **What may be read is fixed in the core** (`dispatch.ts`), not by adapters or
   settings: the platform's own ids from the intake keys the connection names,
+  or else built by the adapter from a click id in `attribution` (Meta's `fbc`
+  from `fbclid` and the time the lead was filed, ADR-0018),
   SHA-256 hashes of `leads.email` (trimmed, lowercased) and `leads.phone` (E.164
   digits; a number without `+` gets the connection's country code, or is not
   sent), a hash of a per-instance salt and the lead id as the external id, and
@@ -420,8 +476,43 @@ Full rationale: [ADR-0015](adr/0015-conversion-tracking-integrations.md).
   identity, reply-to), with a test-send button. Quick-start docs walk
   through Resend (`smtp.resend.com`); any SMTP provider works without code
   changes. SPF/DKIM/domain verification is provider-side — a docs section.
-- **Replies go to a real inbox.** The acknowledgment sets `Reply-To` to the
-  configured business address. Philo does not receive inbound email.
+- **Replies come back to Philo** when it receives
+  ([ADR-0019](adr/0019-two-way-email.md),
+  [ADR-0020](adr/0020-inbound-smtp-receiver.md)). With `PHILO_SMTP_LISTEN`
+  set and a **reply domain** saved in the email settings, the
+  acknowledgment, stage emails and composed emails set
+  `Reply-To: <reply_token>@<reply domain>`; otherwise they set the configured
+  business address as before. The receiver (smtp-server, mailparser,
+  mailauth; in process, off by default) accepts only `inbox@` and token
+  addresses that name a lead, refusing the rest with 550 at RCPT; caps
+  connections (10), messages per sender per hour (30) and size (25 MB);
+  answers 250 only after the message is committed, 451 on a write failure.
+  Matching: the token, then `In-Reply-To`/`References` against stored
+  Message-IDs, else the review queue. A matched message writes
+  `message_received` and moves `last_reply_at` (not for auto-replies);
+  attachments become lead attachments under ADR-0008's limits. DMARC
+  failures are filed with an `unverified` flag. The review queue
+  (`GET /messages/unmatched`, `POST /messages/{id}/assign`,
+  `DELETE /messages/{id}`, any user) keeps mail 30 days, with its
+  attachments in `held_attachments` until it is assigned
+  (`GET /messages/{id}/attachments/{attachmentId}` downloads one).
+  **Importing (5.5):** mail to a token from one of the business's addresses
+  (users' emails, the settings' From and Reply-to, funnels' reply-to), and
+  not failing DMARC, is a forward: `inbound/forward.ts` splits it at
+  Gmail/Apple/Outlook/Thunderbird markers into `imported` messages with their
+  own author and date, outbound when the author is the business's. Their
+  events are dated when the mail happened; outbound moves `last_contact_at`,
+  inbound `last_reply_at`, only for dates after the lead's creation. Parts
+  without a Message-ID get a stable synthetic one, so a second forward is a
+  duplicate. The forwarder's own text becomes a note; an unsplittable forward
+  is one inbound `imported` message flagged `unsplit` that moves no clock.
+  `POST /leads/{id}/messages/import` takes a raw .eml (attachment upload
+  limits) through the same path.
+  **Sensitive flags (5.6, D1):** `inbound/sensitive.ts` scans inbound text
+  line by line for an SSN-shaped number or a labelled id number, a labelled
+  birth date, and attachments that are PDFs or photo-sized images, and adds
+  `sensitive` plus the reasons to `flags`. A label only: no value is stored,
+  nothing is hidden or redacted, no permission exists (ADR-0012).
 - **Templates live in the DB**, editable in the UI and via MCP. Engine:
   **Handlebars** (HTML-escaping by default). Variables: `{{lead.name}}`,
   `{{lead.email}}`, `{{lead.phone}}`, `{{lead.source}}`,
@@ -432,9 +523,42 @@ Full rationale: [ADR-0015](adr/0015-conversion-tracking-integrations.md).
   the instance's. A funnel may override the From display name, the reply-to,
   and who receives the new-lead notification (default: every active admin,
   ADR-0012).
-- **Triggers: lead creation only** (notify owner + acknowledge submitter).
-  The `trigger` enum on `email_templates` is the designed-in door for
-  stage-transition emails (e.g. a templated rejection) as a fast-follow.
+- **Triggers: lead creation** (notify owner + acknowledge submitter), and
+  **stage emails a person sends** ([ADR-0019](adr/0019-two-way-email.md)).
+  A funnel may keep one template per stage (`stage_changed:<stage id>`, none
+  seeded). Moving a lead into such a stage sends nothing unless the mover
+  asks: `POST /leads/{id}/stage` takes `sendEmail: true`, and
+  `GET /leads/{id}/stage-email/{stageId}` renders what would go so the PWA
+  can ask first, defaulting to "Move without sending". The preview carries a
+  hash the move passes back as `emailHash`; if the email changed in between,
+  the move is refused (`409 stage_email_changed`). A rule's move never
+  sends. The rendered email is queued in `lead_messages` and sent from
+  there like a composed one.
+- **Compose and send** (ADR-0019, roadmap 5.2). Any user writes the lead a
+  plain-text email from the lead (`POST /leads/{id}/messages`,
+  `{subject, body}`; subject ≤ 200, body ≤ 20,000 characters); the thread is
+  `GET /leads/{id}/messages`, newest first, paged by `before`. Refused with
+  no address (`422 no_email`), on a spam lead (`422 spam`) or with SMTP not
+  configured (`409 not_configured`). The row is stored as `queued`, sent at
+  once, and a background sender (at boot, then every minute) retries due
+  rows with the arrival emails' backoff from the stored content, so a
+  restart loses nothing. A send writes `message_sent` under the person who
+  asked and moves `last_contact_at` forward; giving up after the last
+  attempt marks the row `failed` and writes `message_failed`. The
+  acknowledgment is not a message row: it carries the token Reply-To, so a
+  reply to it still threads.
+- **Approve before send** (ADR-0019, roadmap 5.4). A funnel's `approval`
+  holds email to its leads as a `draft` (with `message_drafted`) instead of
+  queueing it: `agents` holds what an API key or connector writes (actor
+  `api_key:`/`oauth:`), `everyone` holds all of it. A composed email with
+  `draft: true` is always a draft; an agent's confirmed stage email in a
+  held funnel becomes one too (`stageEmail: {status: 'draft'}`). Any user
+  edits (`PATCH /messages/{id}`, text becomes plain) or discards
+  (`DELETE /messages/{id}`) a draft; `GET /messages/drafts` lists them
+  across funnels. Only a person approves (`POST /messages/{id}/approve`,
+  the PWA's own credential; others get `403 approval_needs_person`), which
+  queues and sends it under its author with `approved_by`. Only a person
+  changes a funnel's `approval`, for the same reason. MCP has no approve.
 - **A submission, not every new row.** A lead *entered* through MCP or REST
   — an agent writing up a phone screen — sends neither email. Both
   templates are written for something that just arrived: the
@@ -580,11 +704,17 @@ gets no funnel or stage changes, email-template or webhook tools
 MVP tool set:
 
 - **Leads:** `list_leads` (filters: stage, form, spam, date, hours in stage,
-  hours without contact, typed field conditions, field issues, overall and
+  hours without contact, hours without a reply, typed field conditions, field issues, overall and
   per-item checklist results; FTS5 `search`;
-  sort by created, stage entered, last contact or a field), `get_lead` (record + timeline), `get_lead_timeline` (the timeline
+  sort by created, stage entered, last contact, last reply, next step or a field), `get_lead` (record + timeline), `get_lead_timeline` (the timeline
   alone, newest first, paged, by type), `create_lead`, `update_lead`,
-  `move_lead_stage`, `add_lead_note` (optionally a contact, optionally
+  `move_lead_stage` (`send_email` sends the stage's email, never by
+  default), `preview_stage_email`, `get_lead_thread` and `send_message`
+  (the lead's emails both ways, ADR-0019), `list_unmatched_messages`,
+  `assign_message` and `discard_message` (the review queue), `import_email`
+  (a .eml onto the thread, 5.5), `draft_message`,
+  `update_draft` and `discard_draft` (approve before send; no approve tool),
+  `add_lead_note` (optionally a contact, optionally
   backdated), `delete_lead` (`destructiveHint`,
   permanent — see Erasure); `update_lead` edits `details`, `fieldValues` and
   `checklist`, and
@@ -610,7 +740,8 @@ MVP tool set:
   terminal flag), `reorder_stages` (whole funnel), `delete_stage` (empty,
   non-last stages only) — scoped by an optional `funnelId`
 - **Email templates:** `list_email_templates`, `get_email_template`,
-  `update_email_template`, `preview_email_template` (renders against a
+  `update_email_template` (creates a stage email), `delete_email_template`
+  (stage emails only), `preview_email_template` (renders against a
   sample or real lead) — so an agent can design the emails
 - Read-write from day one; a recruiting agent that can pre-screen and
   advance a lead is the point of the requirement.
@@ -622,7 +753,7 @@ an agent-oriented tour of every surface (a convention carried from Ollie).
 
 | Deferred | Why / trigger to revisit |
 |---|---|
-| Stage-transition emails/push | `trigger` enum is the door; fast-follow after MVP. |
+| Stage-transition push, and automatic stage emails | Stage emails a person confirms shipped with ADR-0019; nothing sends on a move by itself. |
 | Vector/semantic search | FTS5 suffices at MVP corpus size; sqlite-vec in the same file when a corpus worth embedding exists. |
 | ntfy third notification channel | Email is the guaranteed channel; add if push+email proves insufficient. Webhooks exist as an integration surface (ADR-0010), not as this. |
 | Repeat-applicant hint (email match on old lead) | Nice-to-have UI affordance, post-MVP. |
