@@ -15,7 +15,7 @@ import { ROLES_ON_ACCOUNTS, userWithAccess } from '../auth/access.ts'
 import { bearerToken } from '../auth/middleware.ts'
 import { hashPassword } from '../auth/password.ts'
 import type { AuthGuards } from '../auth/routes.ts'
-import { delay } from '../auth/rate-limit.ts'
+import { waitOut } from '../auth/rate-limit.ts'
 import type { SessionUser } from '../auth/session.ts'
 import { addressBlock, clientKey } from '../client-key.ts'
 import type { Db } from '../db/index.ts'
@@ -398,7 +398,9 @@ export function createOAuthRoutes(deps: OAuthDeps): Hono {
       // there is no account to lock anyone out of, and the first success
       // closes the window for good.
       const setupKey = `setup:${clientKey(c, deps.trustProxy)}`
-      await delay(throttle.recordAttempt(setupKey), c.req.raw.signal)
+      if (!(await waitOut(throttle.recordAttempt(setupKey), c.req.raw.signal))) {
+        return refuse('The request was cancelled. Try again.', 400)
+      }
 
       if (email === undefined) return refuse('Enter a valid email address.', 400)
       if (password === undefined) return refuse('Choose a longer password.', 400)
@@ -426,12 +428,11 @@ export function createOAuthRoutes(deps: OAuthDeps): Hono {
     const emailKey = email === undefined ? undefined : `email:${email}`
     const ipWait = throttle.recordAttempt(ipKey)
     const emailWait = emailKey === undefined ? 0 : throttle.recordAttempt(emailKey)
-    await delay(Math.max(ipWait, emailWait), c.req.raw.signal)
+    const stillThere = await waitOut(Math.max(ipWait, emailWait), c.req.raw.signal)
 
-    if (email === undefined || password === undefined) {
+    if (!stillThere || email === undefined || password === undefined) {
       return refuse('That email or password is not right.', 401)
     }
-    if (c.req.raw.signal.aborted) return refuse('That email or password is not right.', 401)
     if (!hashGate.tryAcquire()) {
       c.header('Retry-After', '1')
       return refuse('Philo is busy checking other sign-ins. Try again.', 429)
