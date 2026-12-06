@@ -303,6 +303,11 @@ function pushEvent(lead: LeadDetail, event: Omit<LeadEventRecord, 'id' | 'create
   lead.events.push({ ...event, id: nextEventId, createdAt: new Date().toISOString() })
 }
 
+/** Exact and ignoring case, as the server matches attribution — ADR-0018. */
+function matchesUtm(value: string | undefined, wanted: string | null): boolean {
+  return wanted === null || value?.toLowerCase() === wanted.toLowerCase()
+}
+
 function listLeads(api: FakeApi, query: URLSearchParams) {
   const isSpam = query.get('spam') === 'true'
   const stage = query.get('stage')
@@ -325,7 +330,10 @@ function listLeads(api: FakeApi, query: URLSearchParams) {
         (nextStep === 'none' && lead.nextStep === null) ||
         (nextStep === 'set' && lead.nextStep !== null) ||
         (nextStep === 'due' && lead.nextStep?.due === true) ||
-        (nextStep === 'overdue' && lead.nextStep?.overdue === true)),
+        (nextStep === 'overdue' && lead.nextStep?.overdue === true)) &&
+      matchesUtm(lead.attribution.utmSource, query.get('utmSource')) &&
+      matchesUtm(lead.attribution.utmMedium, query.get('utmMedium')) &&
+      matchesUtm(lead.attribution.utmCampaign, query.get('utmCampaign')),
   )
   return {
     leads: matched.slice(offset, offset + limit),

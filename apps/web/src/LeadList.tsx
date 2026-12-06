@@ -3,6 +3,7 @@ import {
   apiErrorMessage,
   fetchLeads,
   fetchStages,
+  MAX_UTM_LENGTH,
   promoteLead,
   PAGE_SIZE,
 } from './api.ts'
@@ -75,6 +76,9 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
   const [paging, setPaging] = useState<{ funnelId: number | undefined; offset: number }>({ funnelId: undefined, offset: 0 })
   const [sortKey, setSortKey] = useState(followUps ? 'nextStep' : 'newest')
   const [waitingKey, setWaitingKey] = useState('any')
+  /** Attribution filters as typed, and as applied — ADR-0018. Exact matches, ignoring case. */
+  const [utmInput, setUtmInput] = useState({ source: '', campaign: '' })
+  const [utm, setUtm] = useState({ source: '', campaign: '' })
   const [nextStepKey, setNextStepKey] = useState(followUps ? 'due' : 'any')
   const [actionError, setActionError] = useState<unknown>(undefined)
   const [promotingId, setPromotingId] = useState<number | undefined>(undefined)
@@ -98,6 +102,19 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
     }, SEARCH_DEBOUNCE_MS)
     return () => window.clearTimeout(timer)
   }, [searchInput])
+
+  // The same debounce for the attribution filters, inert until one changes.
+  const appliedUtm = useRef(utm)
+  useEffect(() => {
+    const next = { source: utmInput.source.trim(), campaign: utmInput.campaign.trim() }
+    if (next.source === appliedUtm.current.source && next.campaign === appliedUtm.current.campaign) return
+    const timer = window.setTimeout(() => {
+      appliedUtm.current = next
+      setUtm(next)
+      setPaging((previous) => ({ ...previous, offset: 0 }))
+    }, SEARCH_DEBOUNCE_MS)
+    return () => window.clearTimeout(timer)
+  }, [utmInput])
 
   const funnels = useFunnels()
   const [selectedFunnel, selectFunnel] = useSelectedFunnel(funnels.data)
@@ -129,13 +146,14 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
               ...(isSpam ? {} : SORTS[sortKey]?.query),
               ...(isSpam ? {} : WAITING[waitingKey]?.query),
               ...(isSpam ? {} : NEXT_STEPS[nextStepKey]?.query),
+              ...(isSpam ? {} : { utmSource: utm.source, utmCampaign: utm.campaign }),
               limit: PAGE_SIZE,
               offset,
             },
             signal,
           )
         : new Promise<never>(() => undefined),
-    [ready, isSpam, funnelId, stageId, search, sortKey, waitingKey, nextStepKey, offset],
+    [ready, isSpam, funnelId, stageId, search, sortKey, waitingKey, nextStepKey, utm, offset],
   )
   const page = useResource(loadLeads)
   // Stages belong to a funnel (ADR-0009), so the stage filter offers one
@@ -321,6 +339,34 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
             </select>
           </label>
         )}
+
+        {!isSpam && (
+          <label className="field">
+            <span className="field-label">Ad source</span>
+            <input
+              type="text"
+              value={utmInput.source}
+              maxLength={MAX_UTM_LENGTH}
+              placeholder="e.g. facebook"
+              title="The lead's utm_source, matched exactly, ignoring case"
+              onChange={(event) => setUtmInput((previous) => ({ ...previous, source: event.target.value }))}
+            />
+          </label>
+        )}
+
+        {!isSpam && (
+          <label className="field">
+            <span className="field-label">Campaign</span>
+            <input
+              type="text"
+              value={utmInput.campaign}
+              maxLength={MAX_UTM_LENGTH}
+              placeholder="utm_campaign"
+              title="The lead's utm_campaign, matched exactly, ignoring case"
+              onChange={(event) => setUtmInput((previous) => ({ ...previous, campaign: event.target.value }))}
+            />
+          </label>
+        )}
       </div>
 
       {error !== undefined && (
@@ -333,9 +379,21 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
         <p className="empty">
           {isSpam
             ? 'Nothing is quarantined.'
-            : followUps && nextStepKey === 'due' && search === '' && stageId === undefined && waitingKey === 'any'
+            : followUps &&
+                nextStepKey === 'due' &&
+                search === '' &&
+                stageId === undefined &&
+                waitingKey === 'any' &&
+                utm.source === '' &&
+                utm.campaign === ''
               ? 'Nothing is due. Every promise is kept or still ahead.'
-            : search !== '' || stageId !== undefined || funnelId !== undefined || waitingKey !== 'any' || nextStepKey !== 'any'
+            : search !== '' ||
+                stageId !== undefined ||
+                funnelId !== undefined ||
+                waitingKey !== 'any' ||
+                nextStepKey !== 'any' ||
+                utm.source !== '' ||
+                utm.campaign !== ''
               ? 'No leads match those filters.'
               : 'No leads yet. They appear here as the intake form is submitted.'}
         </p>
