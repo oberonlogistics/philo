@@ -650,7 +650,7 @@ boot. Tell the maintainer when R2 starts, and again if it passes that target.
 ## Release 2 (chrome and several users)
 
 **Draft.** An env-and-image upgrade on top of release 1, through DEPLOY.md §7, with five data migrations,
-`0014`–`0018` (see "Release 2: the migrations it applies"). Since the sync of upstream `074be2a` (fork PR #38) they
+`0014`–`0021` (see "Release 2: the migrations it applies"). Since the syncs of upstream `074be2a` (fork PRs #38 and #41) they
 include a backfill and a rebuild of the lead search index, so the way back is a restore of the named pre-upgrade backup
 (see "Release 2: rollback"), not a reversal of one migration. It needs no window: intake is down only while the
 container is swapped (upgrade step 2, about a minute, while the new container migrates and turns healthy), and only
@@ -662,7 +662,7 @@ it.
 | | After release 1 | After release 2 |
 |---|---|---|
 | Image | `ol-v0.7.0-1` | The release-2 tag (`ol-v0.7.0-2`, or `ol-v<next>-1` if a sync lands first), which contains `oberon/web/philo-host.js` from `ol/chrome-wiring`, self-registered agents (philo-crm/philo#79, landed early as fork PR #17) and people management (philo-crm/philo#80, fork PR #19) |
-| Data | Release 1's volume, 14 migrations | **The same volume**, migrated in place by `0014`–`0018` to 19 migrations (`19\|1796566153599`): see "Release 2: the migrations it applies" |
+| Data | Release 1's volume, 14 migrations | **The same volume**, migrated in place by `0014`–`0021` to 22 migrations (`22\|1796575130008`): see "Release 2: the migrations it applies" |
 | Top bar | Philo's own account menu | The shared bell, app switcher and account menu (chrome spec §3); Philo's menu returns on any chrome failure, and `/sign-out` always works |
 | Sign-in | Only `id=1`, by its bound subject | Every OL Auth person with a Philo role, with the role their token's scopes give (identity spec §4.5) |
 | Agents | API keys | Also MCP agents that register themselves with OL Auth (`PHILO_OIDC_AGENT_CLIENT_IDS=*`, ID-U5), each acting as the person who connected it, with that person's role. API keys keep working |
@@ -707,10 +707,11 @@ git merge-base --is-ancestor $REL2_COMMIT origin/main && echo on-main           
 git merge-base --is-ancestor 076e66672b377b752497adf90dabc8413344518a $REL2_COMMIT && echo people  # people (fork PR #19)
 git merge-base --is-ancestor cfb9bd99599096529ba756d01840372ad016593c $REL2_COMMIT && echo agents  # agents (fork PR #17)
 git ls-tree --name-only $REL2_COMMIT oberon/web/philo-host.js                                  # oberon/web/philo-host.js
-git diff --name-only v0.5.1 $REL2_COMMIT -- 'packages/server/drizzle/*.sql'    # exactly 0013_user_roles.sql … 0018_stage_rules.sql (6 files)
-git ls-tree --name-only $REL2_COMMIT packages/server/drizzle/ | grep -c '\.sql$'                # 19
+git diff --name-only v0.5.1 $REL2_COMMIT -- 'packages/server/drizzle/*.sql'    # exactly 0013_user_roles.sql … 0021_next_step.sql (9 files)
+git ls-tree --name-only $REL2_COMMIT packages/server/drizzle/ | grep -c '\.sql$'                # 22
 git show $REL2_COMMIT:packages/server/drizzle/meta/_journal.json | grep -c '"when": 1795751123839'   # 1 (0014's)
-git show $REL2_COMMIT:packages/server/drizzle/meta/_journal.json | grep -c '"when": 1796566153599'   # 1 (0018's, the newest)
+git show $REL2_COMMIT:packages/server/drizzle/meta/_journal.json | grep -c '"when": 1796566153599'   # 1 (0018's)
+git show $REL2_COMMIT:packages/server/drizzle/meta/_journal.json | grep -c '"when": 1796575130008'   # 1 (0021's, the newest)
 git show $REL2_COMMIT:package.json | grep '"version"'                                         # names <version>
 git tag -a <tag> -m "<tag>" $REL2_COMMIT
 git push origin <tag>        # this one tag only; never --tags
@@ -718,7 +719,8 @@ git push origin <tag>        # this one tag only; never --tags
 
 `<tag>` is `ol-v<version>-<n>` (§0's table): `ol-v0.7.0-2` while the version is `0.7.0`. If the diff lists anything
 but `0013_user_roles.sql`, `0014_account_links.sql`, `0015_stage_timers.sql`, `0016_typed_fields.sql`,
-`0017_screening_checklists.sql` and `0018_stage_rules.sql`, or the newest journal entry is not 0018's, stop: this
+`0017_screening_checklists.sql`, `0018_stage_rules.sql`, `0019_rule_answers.sql`, `0020_conversion_connections.sql`
+and `0021_next_step.sql`, or the newest journal entry is not 0021's, stop: this
 section, its rehearsal and its rollback were written for exactly those, and a later sync must update them first. Never push the fetched
 `v0.5.1` tag. Then take the image reference with its digest from the workflow's job summary and check it on the host
 without the data volume, as §4 does, before it goes into `vars.sh`.
@@ -735,13 +737,23 @@ so a failed boot leaves all of them or none. The `when` values are from `package
 | `0016_typed_fields` | `1796561486708` | Adds the `funnel_fields` table and the lead columns `field_values` (`'{}'`) and `field_issues` (`'[]'`); **drops the `leads_fts_insert`, `leads_fts_delete` and `leads_fts_update` triggers**, rebuilds the lead search index with the new column, recreates the three triggers and repopulates the index from every lead |
 | `0017_screening_checklists` | `1796564113843` | Adds the `funnel_checklist_items` table and `leads.checklist` (`'{}'`): screening checklists per funnel |
 | `0018_stage_rules` | `1796566153599` | Adds the `stage_rules` table: stage-timer rules per funnel |
+| `0019_rule_answers` | `1796569295684` | **Rebuilds `stage_rules`**, the table 0018 creates in the same upgrade: a new table with the time condition optional and an `answers` column (`'[]'`), a copy of the rows, then drop and rename, and its two indexes again (ADR-0016). On production it copies nothing, since the table is new and empty |
+| `0020_conversion_connections` | `1796573138918` | Adds the empty `conversion_connections` table: per-funnel ad-platform connections, Meta first (ADR-0015). Nothing is sent anywhere until an admin creates and enables a connection (see the note below the table) |
+| `0021_next_step` | `1796575130008` | Adds `leads.next_step_at` and `leads.next_step_note` (both nullable) and an index on `next_step_at` (ADR-0017) |
 
 None of them writes anything a person entered, but 0015 and 0016 rewrite every lead row and the search index, so the
 time they take grows with the lead count (seconds at today's size), and release 1's image was never tested on the
 result. Hence the restore-based rollback. All of it is additive for the website: the intake route and its CORS are
 unchanged; answers that match a funnel's typed fields are also copied there, and one that doesn't fit is flagged,
-never refused (nothing happens until someone defines typed fields). The MCP server only gains tools (fields,
-checklists, stage rules, a lead timeline).
+never refused (nothing happens until someone defines typed fields). The MCP server only gains tools: 23 new, from 28 to
+51, with none removed or renamed (fields, checklists, stage rules, a lead timeline and conversion connections).
+
+**Conversion tracking is off until an admin turns it on for a funnel.** It sends only when a funnel has a
+`conversion_connections` row that is enabled (`enabled` defaults to false), holds a secret and maps at least one stage
+to an event. Only an admin can create one, through the API or MCP. The migration creates no row, and no environment
+variable turns it on. Check after the upgrade that `SELECT count(*) FROM conversion_connections` is 0. Turning it on
+for any funnel sends hashed applicant contact details to the ad platform, so that is the maintainer's decision, not
+part of this upgrade.
 
 ### Release 2: settings it adds or changes (check before the upgrade)
 
@@ -962,11 +974,16 @@ differs from §6 is written here. As in §6, there is no sign-in on the copy.
    ```
    The empty `PATCH` writes nothing. Anything but `200` then `409` is a stop: the people API's probe would fail the
    same way on production.
-6. **After stopping it:** 0014–0018 have applied, and nothing else changed:
-   - `SELECT count(*), max(created_at) FROM __drizzle_migrations` is `19|1796566153599` (0018's `when` in
+6. **After stopping it:** 0014–0021 have applied, and nothing else changed:
+   - `SELECT count(*), max(created_at) FROM __drizzle_migrations` is `22|1796575130008` (0021's `when` in
      `packages/server/drizzle/meta/_journal.json`);
    - `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('account_links', 'funnel_fields',
-     'funnel_checklist_items', 'stage_rules')` is 4, and `SELECT count(*) FROM account_links` is 0;
+     'funnel_checklist_items', 'stage_rules', 'conversion_connections')` is 5, and `SELECT count(*) FROM account_links`
+     and `SELECT count(*) FROM conversion_connections` are both 0;
+   - `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '__new_stage_rules'` is 0 (0019's rebuild
+     finished), and `SELECT count(*) FROM pragma_table_info('stage_rules') WHERE name = 'answers'` is 1;
+   - `SELECT count(*) FROM pragma_table_info('leads') WHERE name IN ('stage_entered_at', 'last_contact_at',
+     'field_values', 'field_issues', 'checklist', 'next_step_at', 'next_step_note')` is 7;
    - `SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'leads_fts_%'` is 3, and
      `SELECT count(*) FROM leads` equals `SELECT count(*) FROM leads_fts_docsize` (the rebuilt index covers every
      lead);
@@ -1030,9 +1047,9 @@ differs from §6 is written here. As in §6, there is no sign-in on the copy.
      from `vars.sh` typed out, then `docker compose up -d` with the project and file recorded in §3. Compose stops
      the old container before it creates the new one.
 
-   The first boot applies 0014–0018 before it listens. It logs nothing for that, and a failure there fails the
+   The first boot applies 0014–0021 before it listens. It logs nothing for that, and a failure there fails the
    boot, with none of them left behind (one transaction, as §8 R2 explains). After it turns healthy, the migration
-   line (read-only, with the helper) is `19|1796566153599`. Then the bounded wait:
+   line (read-only, with the helper) is `22|1796575130008`, and `SELECT count(*) FROM conversion_connections` is 0. Then the bounded wait:
    `sh "$D/wait.sh" <philo container>`. If it fails, read only
    `docker logs <philo container> 2>&1 | grep -iE 'error|config'`, under the data rules, and go to the image
    rollback below.
@@ -1111,7 +1128,7 @@ Then the bounded wait, `sh "$D/wait.sh" <philo container>`. If it fails, go to t
        SELECT count(*), max(created_at) FROM __drizzle_migrations;" && chown -R 1000:1000 /data'
      ```
      Write the three lines to the log. The first is **A**, the second **N**, and the third must be
-     `19|1796566153599`, release 2's last migration (0018; anything else: stop and ask). A doesn't read
+     `22|1796575130008`, release 2's last migration (0021; anything else: stop and ask). A doesn't read
      `role_confirmed_at`, and needn't: one-account mode ignores the 30-day rule, so a lapsed `id=1` works again after
      step 5.
      - **A is 1 and N is 0:** no data step. Go to step 5.
@@ -1168,7 +1185,7 @@ Then the bounded wait, `sh "$D/wait.sh" <philo container>`. If it fails, go to t
      crash-looping container.
   2. **Restore the named backup.** With the container stopped (`docker inspect --format '{{.State.Running}}'
      <philo container>` prints `false`), set the release-2 database aside, unread, and put upgrade step 1's backup in
-     its place. This replaces 0014–0018, every account release 2 created and anything written since the backup, so
+     its place. This replaces 0014–0021, every account release 2 created and anything written since the backup, so
      the account check and data step of the roles rollback aren't needed here:
      ```sh
      . ~/philo-release2-<date>/vars.sh
