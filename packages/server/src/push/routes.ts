@@ -2,6 +2,8 @@ import { Hono } from 'hono'
 import { currentUser, type AuthEnv } from '../auth/middleware.ts'
 import type { Db } from '../db/index.ts'
 import { readJsonBody } from '../json-body.ts'
+import type { StreamSlots } from '../sse.ts'
+import { resolvesOnlyToPublicAddresses } from './destination.ts'
 import { liveStream, type LiveFeed, type LiveTuning } from './live.ts'
 import { deleteSubscription, saveSubscription, validateSubscription } from './subscriptions.ts'
 
@@ -13,6 +15,8 @@ export interface PushRoutesDeps {
    */
   vapidPublicKey: string
   liveFeed: LiveFeed
+  /** Shared with the change stream — sse.ts. */
+  streams: StreamSlots
   liveTuning?: LiveTuning | undefined
 }
 
@@ -35,7 +39,7 @@ export function createPushRoutes(deps: PushRoutesDeps): Hono<AuthEnv> {
    * — see live.ts. Read with `fetch` rather than `EventSource`, which cannot
    * send the bearer token.
    */
-  routes.get('/live', () => liveStream(deps.liveFeed, deps.liveTuning))
+  routes.get('/live', (c) => liveStream(c, deps.streams, deps.liveFeed, deps.liveTuning))
 
   routes.post('/subscriptions', async (c) => {
     const body = await readJsonBody(c)
@@ -43,8 +47,12 @@ export function createPushRoutes(deps: PushRoutesDeps): Hono<AuthEnv> {
 
     const validated = validateSubscription(body)
     if (!validated.ok) return c.json({ error: validated.error }, 400)
+    if (!(await resolvesOnlyToPublicAddresses(validated.value.endpoint))) {
+      return c.json({ error: 'invalid_subscription' }, 400)
+    }
 
-    saveSubscription(deps.db, currentUser(c).id, validated.value)
+    const saved = saveSubscription(deps.db, currentUser(c).id, validated.value)
+    if (!saved.ok) return c.json({ error: saved.error }, 409)
     // Nothing to hand back: the browser already holds the subscription, and the
     // row is keyed on the endpoint it just sent.
     return c.json({ ok: true }, 201)
