@@ -725,6 +725,16 @@ section, its rehearsal and its rollback were written for exactly those, and a la
 `v0.5.1` tag. Then take the image reference with its digest from the workflow's job summary and check it on the host
 without the data volume, as §4 does, before it goes into `vars.sh`.
 
+### Release 2: as run on 2026-12-06
+
+`ol-v0.7.0-2` (`d15b68f`, `sha256:bd0d32ed…`) ran on production on 2026-12-06 at 12:19 PM ET, with the 0021 values
+below. The host already had release 2's identity, agent and chrome lines from 2026-11-27, so the env change was only the
+`?v=` bump of `PHILO_WEB_HOST_SCRIPT_URL`. The rehearsal on a copy passed: 22 migrations, every table and column check,
+a restore and a release-1 boot. Upgrade step 1's backup was copied off the host and verified. The swap took 45 s, and
+`conversion_connections` was 0 afterwards. Upgrade step 1's `-readonly` check on a writable mount leaves an empty
+`philo-prerelease2.db-wal` and a `-shm` beside the backup. They are harmless, are included in the checksums, and the
+restore copies only the `.db`.
+
 ### Release 2: the migrations it applies
 
 Release 2's first boot applies these in one transaction (drizzle runs a boot's pending migrations together, §8 R2),
@@ -1193,7 +1203,7 @@ Then the bounded wait, `sh "$D/wait.sh" <philo container>`. If it fails, go to t
      ( cd "$D/prerelease2" && sha256sum -c ../prerelease2.sha256 )                     # all OK, or stop
      docker run --rm -v <data volume>:/data -v "$D/prerelease2":/backup:ro -v "$D/failed-release2":/keep \
        alpine sh -c 'apk add --no-cache sqlite >/dev/null &&
-         sqlite3 -readonly /backup/philo-prerelease2.db "PRAGMA integrity_check" | grep -qx ok &&
+         sqlite3 "file:/backup/philo-prerelease2.db?immutable=1" "PRAGMA integrity_check" | grep -qx ok &&
          for f in philo.db philo.db-wal philo.db-shm; do [ ! -e /data/$f ] || mv /data/$f /keep/; done &&
          cp /backup/philo-prerelease2.db /data/philo.db &&
          cp /backup/oidc-signing-key.json /backup/vapid-keys.json /data/ &&
@@ -1202,7 +1212,9 @@ Then the bounded wait, `sh "$D/wait.sh" <philo container>`. If it fails, go to t
            SELECT count(*), max(created_at) FROM __drizzle_migrations;
            SELECT count(*) FROM leads; SELECT count(*) FROM lead_attachments;"'
      ```
-     Expect `ok`, `14|1795723669355`, then L0 and F0 from upgrade step 1. Anything else: stop and tell the
+     The backup is read with `immutable=1`, not `-readonly`: it is a WAL-mode database on a read-only mount, and
+     `sqlite3 -readonly` fails there with `unable to open database file`, because it needs to create the `-shm` file.
+     The 2026-12-06 rehearsal hit exactly that. Expect `ok`, `14|1795723669355`, then L0 and F0 from upgrade step 1. Anything else: stop and tell the
      maintainer, and start nothing. `$D/failed-release2` holds the release-2 database: leads that came in after the
      backup are only there (and in the staff new-lead emails). Don't read it under §1's data rules; the maintainer
      decides how to recover them, and it is deleted with the backups under D3.
