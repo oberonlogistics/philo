@@ -53,6 +53,9 @@ import {
   type InviteResult,
   type ResetLink,
   type Role,
+  type StageEmailPreview,
+  type StageEmailSkip,
+  type StageMove,
   type StageRecord,
   type WebhookDelivery,
   type WebhookRecord,
@@ -112,6 +115,9 @@ export type {
   AnswerCondition,
   FieldAnswerOp,
   NewStageRule,
+  StageEmailPreview,
+  StageEmailSkip,
+  StageMove,
   StageRecord,
   StageRule,
   StageRulePreview,
@@ -180,6 +186,7 @@ export {
 const MESSAGES: Record<string, string> = {
   not_found: 'That lead no longer exists.',
   invalid_stage: 'That stage no longer exists. Reload and try again.',
+  stage_email_changed: 'That stage’s email changed while you were reading it, so nothing moved. Try the move again.',
   invalid_note: 'A note has to have text, and fit within 5,000 characters.',
   invalid_contact_kind: 'Pick how you reached the lead: call, email, text or meeting.',
   invalid_contacted_at: 'A contact cannot be dated in the future, or before the lead came in.',
@@ -311,6 +318,30 @@ export function fetchLead(id: number, signal?: AbortSignal): Promise<LeadDetail>
 
 export function moveLeadStage(id: number, stageId: number): Promise<LeadDetail> {
   return philo.leads.moveStage(id, stageId)
+}
+
+/** A move that sends the stage's email too — ADR-0019. Only after the mover said yes. */
+export function moveLeadAndEmail(id: number, stageId: number, emailHash: string): Promise<StageMove> {
+  return philo.leads.move(id, stageId, { sendEmail: true, emailHash })
+}
+
+/** What moving into a stage would offer to send this lead, or null and why not. */
+export function fetchStageEmail(
+  id: number,
+  stageId: number,
+  signal?: AbortSignal,
+): Promise<{ email: StageEmailPreview; reason: null } | { email: null; reason: StageEmailSkip }> {
+  return philo.leads.stageEmail(id, stageId, signal)
+}
+
+/** Why a stage email the mover asked for did not go, in their words. */
+export const STAGE_EMAIL_SKIPPED: Record<StageEmailSkip, string> = {
+  not_requested: 'No email was requested.',
+  unchanged: 'The lead was already in that stage, so no email was sent.',
+  no_template: 'That stage has no email to send.',
+  no_email: 'This lead has no email address, so no email was sent.',
+  not_configured: 'Email is not set up yet, so no email was sent.',
+  spam: 'This lead is quarantined as spam, so no email was sent.',
 }
 
 export function addLeadNote(id: number, note: string | NewNote): Promise<LeadDetail> {
@@ -506,6 +537,11 @@ export function updateEmailTemplate(
   funnelId?: number,
 ): Promise<EmailTemplate> {
   return philo.emailTemplates.update(trigger, patch, funnelId)
+}
+
+/** A stage's email only; the two arrival emails are switched off instead. */
+export function deleteEmailTemplate(trigger: string, funnelId?: number): Promise<void> {
+  return philo.emailTemplates.delete(trigger, funnelId)
 }
 
 export function previewEmailTemplate(
