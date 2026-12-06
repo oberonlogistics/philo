@@ -649,7 +649,7 @@ boot. Tell the maintainer when R2 starts, and again if it passes that target.
 
 ## Release 2 (chrome and several users)
 
-**Draft.** An env-and-image upgrade on top of release 1, through DEPLOY.md §7, with five data migrations,
+**Draft.** An env-and-image upgrade on top of release 1, through DEPLOY.md §7, with eight data migrations,
 `0014`–`0021` (see "Release 2: the migrations it applies"). Since the syncs of upstream `074be2a` (fork PRs #38 and #41) they
 include a backfill and a rebuild of the lead search index, so the way back is a restore of the named pre-upgrade backup
 (see "Release 2: rollback"), not a reversal of one migration. It needs no window: intake is down only while the
