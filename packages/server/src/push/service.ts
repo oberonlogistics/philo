@@ -3,6 +3,7 @@ import type { Db } from '../db/index.ts'
 import { activeAdmins, ROLES_ON_ACCOUNTS, type AccessPolicy } from '../auth/access.ts'
 import { getLead, type LeadRecord } from '../leads/service.ts'
 import type { LeadCreatedHook } from '../notify.ts'
+import { pushAgent } from './endpoint-guard.ts'
 import { vapidSubject, type VapidKeys, type VapidKeysResult } from './keys.ts'
 import {
   deleteAllSubscriptions,
@@ -120,6 +121,7 @@ function realSend(keys: VapidKeys, subject: string): SendPush {
       {
         TTL: TTL_SECONDS,
         timeout: SEND_TIMEOUT_MS,
+        agent: pushAgent,
         vapidDetails: { subject, publicKey: keys.publicKey, privateKey: keys.privateKey },
       },
     )
