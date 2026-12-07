@@ -336,7 +336,7 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
       attachmentQuota: options.attachmentQuota ?? DEFAULT_ATTACHMENT_QUOTA,
       attachmentUploads,
       appUrl: options.appUrl,
-      messages: { db: options.db, createSender: options.createEmailSender, retry: options.emailRetry },
+      messages: { db: options.db, createSender: options.createEmailSender, retry: options.emailRetry, changes },
     }),
   )
   app.route(`${API_PREFIX}/stages`, createStageRoutes({ db: options.db, changes }))
@@ -359,7 +359,7 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
     createMessageQueueRoutes({
       db: options.db,
       changes,
-      messages: { db: options.db, createSender: options.createEmailSender, retry: options.emailRetry },
+      messages: { db: options.db, createSender: options.createEmailSender, retry: options.emailRetry, changes },
       attachmentQuota: options.attachmentQuota ?? DEFAULT_ATTACHMENT_QUOTA,
     }),
   )
