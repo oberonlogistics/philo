@@ -1342,7 +1342,8 @@ that id. The agent never types the address. Intake is down from step 1 to step 4
 
 **Draft.** An image-and-env upgrade on top of release 2, with six data migrations, `0022`–`0027` (see "Release 3:
 the migrations it applies"), and Philo's own receiver for the leads' replies (ADR-0020). Like release 2, the way
-back is a restore of the named pre-upgrade backup, not a reversal of a migration: 0022 backfills every lead row.
+back is a restore of the named pre-upgrade backup, not a reversal of a migration: 0022 rewrites the leads whose
+`fields` hold UTM tags or click ids, filling their new `attribution`.
 Intake is down only while the container is swapped (about a minute). Inbound mail needs three things outside the
 image, each in its own section below: the listener's port, an MX record and a firewall rule, and the reply domain in
 Server settings. This section records what ran on 2026-12-06; re-check it against the release's own commit before
@@ -1352,7 +1353,7 @@ using it again.
 |---|---|---|
 | Image | `ol-v0.7.0-2` (`d15b68f`) | `ol-v0.8.0-1` (`6b5f31c`, `sha256:6c0129c6…`), version `0.8.0` |
 | Data | 22 migrations (`22\|1796575130008`) | **The same volume**, migrated in place by `0022`–`0027` to 28 (`28\|1796583109691`) |
-| Ports | `127.0.0.1:3000:3000` | Also `10.128.0.2:25:2525`, the receiver (see "Release 3: the inbound SMTP listener") |
+| Ports | `127.0.0.1:3000:3000` | Also `<internal IP>:25:2525`, the receiver (see "Release 3: the inbound SMTP listener") |
 | Replies | Go to the funnel's reply-to | With a reply domain set, land on the lead's thread through `<token>@reply.oberonlogistics.com` |
 
 ### Release 3: cut and check the release
@@ -1387,7 +1388,7 @@ from release 2's). Its `log.md` is the record below.
   protected-resource metadata; `scripts/health-check.sh` had 0 failures. A throwaway funnel and lead got the
   acknowledgement and notification emails, an attachment, a `send_message` that was delivered and a Notify post, and
   were then deleted. Inbound was still blocked: no MX, no firewall rule, no reply domain.
-- **5:43 PM:** the firewall rule `philo-smtp-in` created and the `philo-smtp` tag added to the VM.
+- **5:43 PM:** the firewall rule `<firewall rule>` created and the `<tag>` tag added to `<vm>`.
 - **5:54 PM:** the MX record for `reply.oberonlogistics.com`.
 - **5:55–5:56 PM:** the reply domain set by stopping Philo and writing the setting into the database (47 s down; see
   "Release 3: setting the reply domain" for why that is not the way to do it again). A copy of the database was
@@ -1422,11 +1423,11 @@ disabled, before and after (`1|0`).
 - **`PHILO_SMTP_LISTEN=0.0.0.0:2525`**, added to both `philo-ol.env.public` and `philo-ol.env`. Unset, Philo sends but
   doesn't receive. The container runs as a non-root user, so it listens above 1024 and the host publishes port 25 to
   it (next section).
-- **`PHILO_SMTP_TLS_CERT=/smtp-tls/cert.pem` and `PHILO_SMTP_TLS_KEY=/smtp-tls/key.pem`**, added at 6:26 PM, set
+- **`PHILO_SMTP_TLS_CERT=<cert mount>/cert.pem` and `PHILO_SMTP_TLS_KEY=<cert mount>/key.pem`**, added at 6:26 PM, set
   together (boot fails with only one). Unset, the receiver offers a built-in self-signed pair for STARTTLS. On
   production they name a self-signed certificate for `philo.oberonlogistics.com` with `reply.oberonlogistics.com` as
-  a second name, valid until 2036, from `/etc/philo/smtp-tls` (directory `700`, key `600`, owned by the container's
-  uid, 1000), mounted read-only as a second volume: `"/etc/philo/smtp-tls:/smtp-tls:ro"`. Never print the key.
+  a second name, valid until 2036, from a directory under `<deploy dir>` (owned by the container user, owner-only
+  perms), mounted read-only as a second volume: `"<deploy dir>/<cert dir>:<cert mount>:ro"`. Never print the key.
 - **`PHILO_WEB_HOST_SCRIPT_URL`**: the `?v=` bump from `ol-v0.7.0-2` to `ol-v0.8.0-1`, as in release 2.
 - The rehearsal first checked that neither env file already set any `PHILO_ATTACHMENT_*` or `PHILO_SMTP_*`, and that
   outbound SMTP still offers STARTTLS (release 2's check, port 587). Either failing is a stop.
@@ -1437,22 +1438,25 @@ After the edit, compare the key names only, never the values:
 diff <(sed -E 's/=.*//' /<deploy dir>/philo-ol.env.pre-r3) <(sed -E 's/=.*//' /<deploy dir>/philo-ol.env)   # only > PHILO_SMTP_LISTEN
 ```
 
+On 2026-12-06 the certificate came later, so this diff showed only `PHILO_SMTP_LISTEN`. A repeat run that sets the
+certificate in the same edit also shows `PHILO_SMTP_TLS_CERT` and `PHILO_SMTP_TLS_KEY`.
+
 ### Release 3: the inbound SMTP listener
 
 ```yaml
-    ports: ["127.0.0.1:3000:3000", "10.128.0.2:25:2525"]
+    ports: ["127.0.0.1:3000:3000", "<internal IP>:25:2525"]
 ```
 
-Port 25 is published on the VM's **internal address only** (`INT`, from `hostname -I | awk '{print $1}'`;
-`10.128.0.2` on `philo`), to the container's `2525`. GCE delivers the external address's traffic to that internal
-address, so mail from the internet reaches it. It is not `-p 25:2525` (all addresses), as upstream's
-DEPLOYMENT.md shows, because the host's own exim4 (`exim4-daemon-light`) already listens on `127.0.0.1:25` and
-`[::1]:25` for local mail. Leave exim alone: nothing in this release needs it changed.
+Port 25 is published on `<vm>`'s **internal address only** (`$INT`, from `hostname -I | awk '{print $1}'`), to the
+container's `2525`. The cloud provider forwards the external address's traffic to that internal address, so mail
+from the internet reaches it. It is not `-p 25:2525` (all addresses), as upstream's
+DEPLOYMENT.md shows, because the host MTA already listens on loopback port 25 for local mail. Leave the host MTA
+alone: nothing in this release needs it changed.
 
 Check it on the host:
 
 ```sh
-ss -ltnp | grep -E ':25 '                         # 10.128.0.2:25 docker-proxy, and 127.0.0.1:25 / [::1]:25 exim4
+ss -ltnp | grep -E ':25 '                         # $INT:25 docker-proxy, and loopback :25 the host MTA
 docker logs <philo container> 2>&1 | grep -E '^  replies'   # replies:         receiving on 0.0.0.0:2525
 ```
 
@@ -1464,18 +1468,18 @@ The receiver is still up then; it refuses every recipient during the SMTP conver
 The business's own mail doesn't move. Only a subdomain's mail comes to Philo.
 
 - [ ] **MX** for `reply.oberonlogistics.com` → `philo.oberonlogistics.com`, priority 10, in Cloudflare DNS (the `A`
-  record for `philo.oberonlogistics.com` already points at the VM and is not proxied). **The apex MX records stay
+  record for `philo.oberonlogistics.com` already points at `<vm>` and is not proxied). **The apex MX records stay
   Google Workspace's**; don't touch them. The reply domain needs no SPF or DKIM: the From address doesn't change.
-- [ ] **GCP firewall rule `philo-smtp-in`** on the `default` network: ingress, `tcp:25`, source `0.0.0.0/0`, target
-  tag `philo-smtp`. The tag is on the VM `philo` only, so no other instance opens port 25.
+- [ ] **Cloud firewall rule `<firewall rule>`**: ingress, `tcp:25`, source `0.0.0.0/0`, target tag `<tag>`. The tag
+  is on `<vm>` only, so no other instance opens port 25.
 
 Check both read-only:
 
 ```sh
 curl -s -H 'accept: application/dns-json' 'https://cloudflare-dns.com/dns-query?name=reply.oberonlogistics.com&type=MX'   # "10 philo.oberonlogistics.com."
-gcloud compute firewall-rules describe philo-smtp-in --project <project> \
-  --format='value(direction,allowed,sourceRanges.list(),targetTags.list(),network.basename(),disabled)'      # INGRESS tcp 25 0.0.0.0/0 philo-smtp default False
-gcloud compute instances list --project <project> --filter='tags.items=philo-smtp' --format='value(name,tags.items.list())'   # philo only
+gcloud compute firewall-rules describe '<firewall rule>' --project <project> \
+  --format='value(direction,allowed,sourceRanges.list(),targetTags.list(),disabled)'      # INGRESS tcp 25 0.0.0.0/0 <tag> False
+gcloud compute instances list --project <project> --filter='tags.items=<tag>' --format='value(name,tags.items.list())'   # <vm> only
 ```
 
 Pass `--project` on each command; never `gcloud config set`.
@@ -1484,7 +1488,7 @@ Pass `--project` on each command; never `gcloud config set`.
 
 **The supported way is the settings page:** sign in as an admin, open Server settings → Email → **Replies**, and set
 **Reply domain** to `reply.oberonlogistics.com`. The card says `The receiver is running: replies to emails from
-Philo come back to the lead.` once both are in place. No restart is needed: the receiver reads the reply domain from
+Philo come back to the lead.` once both are in place. No restart is needed (from the code; not yet tried on production). The receiver reads the reply domain from
 the settings for each message (`packages/server/src/inbound/receiver.ts`). From then on every email to a lead carries
 `Reply-To: <token>@reply.oberonlogistics.com`, and mail to `inbox@reply.oberonlogistics.com` goes to the review queue
 unless it replies to something Philo sent.
@@ -1499,7 +1503,7 @@ first and Philo stopped for the write.
 Release 2's rehearsal again, with release 3's `vars.sh`. The copy is scrubbed before its first boot so it can't send
 mail, push or call a webhook: `DELETE FROM settings WHERE key LIKE 'email.%'; DELETE FROM push_subscriptions;
 DELETE FROM webhooks;`. The copy runs as `philo-scratch` on its own volume (the scratch run checks that it isn't the
-data volume) on `127.0.0.1:3012`.
+data volume) on `<scratch port>`.
 
 1. **Before the first boot:** `PRAGMA integrity_check` is `ok`; the migration line is `22|1796575130008`; write
    down **U0** (users), the `id=1` admin count, **L0** (leads) and `conversion_connections` as `count|enabled`.
@@ -1533,16 +1537,16 @@ Any check in steps 1, 3 and 4 failing is a stop. All of them passed on 2026-12-0
 
 1. **Back up to a named file and verify it, right before the swap:** release 2's upgrade step 1 with `prerelease3`
    and `philo-prerelease3.db`, reading the backup with `file:…?immutable=1`. Copy `compose.yaml`,
-   `philo-ol.env.public`, `philo-ol.env` and `/etc/philo/philo.env` beside it, and hash all seven files into
+   `philo-ol.env.public`, `philo-ol.env` and `<deploy dir>/philo.env` beside it, and hash all seven files into
    `prerelease3.sha256`. Expect `ok`, `22|1796575130008`, then the lead and attachment counts (L0, F0) and
    `conversion_connections`. No backup, or any check failing, is a stop.
 2. **Swap the container** (Compose launch). Check that production runs `"$R2_IMG"` and that both images are present.
-   Keep `compose.yaml.r2`, `philo-ol.env.public.pre-r3` and `philo-ol.env.pre-r3` beside the originals (`install -m
-   600 -p`). Edit `image:` to `"$IMG"` and `ports:` to the line above, make the env changes in "Release 3: settings
+   Keep `compose.yaml.r2`, `philo-ol.env.public.pre-r3` and `philo-ol.env.pre-r3` beside the originals, with
+   owner-only perms and their times kept. Edit `image:` to `"$IMG"` and `ports:` to the line above, make the env changes in "Release 3: settings
    it adds or changes", and run `docker-compose -p philo -f compose.yaml up -d`. Then the bounded wait.
 3. **The post-boot check**, read-only with the helper: the migration line is **`28|1796583109691`**,
    `conversion_connections` is unchanged, `lead_messages` is 0, no funnel has approval on, there are 3 FTS triggers,
-   and `PRAGMA integrity_check` is `ok`. `ss -ltn` shows `10.128.0.2:25`. Anything else goes to the rollback.
+   and `PRAGMA integrity_check` is `ok`. `ss -ltn` shows `$INT:25`. Anything else goes to the rollback.
 4. **Post-checks**, as listed in "as run" above, with `scripts/health-check.sh` at 0 failures.
 5. **Inbound**, once the prerequisites and the reply domain are in place: a reply to a test lead's email lands on its
    thread with its attachment, and the test data is deleted.
