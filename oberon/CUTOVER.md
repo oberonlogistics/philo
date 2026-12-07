@@ -1337,3 +1337,229 @@ that id. The agent never types the address. Intake is down from step 1 to step 4
    that in the log next to the time.
 4. **Start it again unchanged**: `docker start <philo container>` (under Compose, `docker compose start`), then the
    bounded wait.
+
+## Release 3 (replies by email, `ol-v0.8.0-1`)
+
+**Draft.** An image-and-env upgrade on top of release 2, with six data migrations, `0022`–`0027` (see "Release 3:
+the migrations it applies"), and Philo's own receiver for the leads' replies (ADR-0020). Like release 2, the way
+back is a restore of the named pre-upgrade backup, not a reversal of a migration: 0022 backfills every lead row.
+Intake is down only while the container is swapped (about a minute). Inbound mail needs three things outside the
+image, each in its own section below: the listener's port, an MX record and a firewall rule, and the reply domain in
+Server settings. This section records what ran on 2026-12-06; re-check it against the release's own commit before
+using it again.
+
+| | After release 2 | After release 3 |
+|---|---|---|
+| Image | `ol-v0.7.0-2` (`d15b68f`) | `ol-v0.8.0-1` (`6b5f31c`, `sha256:6c0129c6…`), version `0.8.0` |
+| Data | 22 migrations (`22\|1796575130008`) | **The same volume**, migrated in place by `0022`–`0027` to 28 (`28\|1796583109691`) |
+| Ports | `127.0.0.1:3000:3000` | Also `10.128.0.2:25:2525`, the receiver (see "Release 3: the inbound SMTP listener") |
+| Replies | Go to the funnel's reply-to | With a reply domain set, land on the lead's thread through `<token>@reply.oberonlogistics.com` |
+
+### Release 3: cut and check the release
+
+`ol-v0.8.0-1` points at `6b5f31c` (fork PR #44, the sync of upstream v0.8.0). From a checkout of the fork:
+
+```sh
+git fetch origin --tags
+REL3_COMMIT=$(git rev-parse ol-v0.8.0-1^{commit})                                     # 6b5f31c609b2…
+git merge-base --is-ancestor $REL3_COMMIT origin/main && echo on-main                     # on-main
+git diff --name-only ol-v0.7.0-2 $REL3_COMMIT -- 'packages/server/drizzle/*.sql'           # exactly 0022_lead_attribution.sql … 0027_email_import.sql (6 files)
+git ls-tree --name-only $REL3_COMMIT packages/server/drizzle/ | grep -c '\.sql$'           # 28
+git show $REL3_COMMIT:packages/server/drizzle/meta/_journal.json | grep -c '"when": 1796583109691'   # 1 (0027's, the newest)
+git show $REL3_COMMIT:package.json | grep '"version"'                                     # "version": "0.8.0"
+```
+
+If the diff lists anything but `0022_lead_attribution.sql`, `0023_follow_up_digest.sql`, `0024_lead_messages.sql`,
+`0025_inbound_replies.sql`, `0026_approve_before_send.sql` and `0027_email_import.sql`, or the newest journal entry
+is not 0027's, stop: this section, its rehearsal and its rollback were written for exactly those.
+
+### Release 3: as run on 2026-12-06
+
+All times CT. The working directory was `~/philo-release3-20261206`, set up like release 2's (`vars.sh` with `IMG`,
+`R2_IMG`, the helper image `H`, `INT`, and `PRE='22|1796575130008'` / `POST='28|1796583109691'`; `wait.sh` copied
+from release 2's). Its `log.md` is the record below.
+
+- **5:23–5:25 PM:** the rehearsal on a copy passed every check below, the restore included.
+- **5:25 PM:** upgrade step 1's backup: integrity `ok`, `22|1796575130008`, 28 leads, 0 attachments, 7 files hashed.
+- **5:26:09–5:26:54 PM:** the swap, healthy after 45 s.
+- **5:37 PM:** post-checks: `v0.8.0` healthy, `28|1796583109691`; both intake forms answered `204` to the preflight and
+  `422` (the log keeps the codes, not the requests); sign-in redirected (`302`) with no `invalid_scope`; `/mcp` answered `401` with its
+  protected-resource metadata; `scripts/health-check.sh` had 0 failures. A throwaway funnel and lead got the
+  acknowledgement and notification emails, an attachment, a `send_message` that was delivered and a Notify post, and
+  were then deleted. Inbound was still blocked: no MX, no firewall rule, no reply domain.
+- **5:43 PM:** the firewall rule `philo-smtp-in` created and the `philo-smtp` tag added to the VM.
+- **5:54 PM:** the MX record for `reply.oberonlogistics.com`.
+- **5:55–5:56 PM:** the reply domain set by stopping Philo and writing the setting into the database (47 s down; see
+  "Release 3: setting the reply domain" for why that is not the way to do it again). A copy of the database was
+  taken first, to `pre-replydomain/`.
+- **5:58 PM:** inbound checks: a reply was threaded onto its lead with its attachment, and mail to `inbox@` was filed
+  as unmatched. The test funnel, lead and unmatched mail were deleted.
+- **6:26 PM:** the receiver's own certificate (`PHILO_SMTP_TLS_CERT` / `PHILO_SMTP_TLS_KEY`, below) after a backup
+  to `pre-tlsfix/` (4 files); healthy after 44 s.
+
+Not every step left a record. See the PR that added this section for what is still marked TODO.
+
+### Release 3: the migrations it applies
+
+The first boot applies these in one transaction (§8 R2), so a failed boot leaves all of them or none. The `when`
+values are from `packages/server/drizzle/meta/_journal.json`.
+
+| Migration | `when` | What it does |
+|---|---|---|
+| `0022_lead_attribution` | `1796576090016` | Adds `leads.attribution` (`'{}'`, `CHECK (json_valid(attribution))`), then **backfills** it for every lead whose `fields` hold UTM tags or click ids, under intake's caps (ADR-0018). Not searched: the FTS index and its triggers are untouched |
+| `0023_follow_up_digest` | `1796576420820` | Adds `users.follow_up_digest` (default true) |
+| `0024_lead_messages` | `1796579006979` | Adds the empty `lead_messages` table (email to and from a lead, cascading on lead delete) with its lead, queue and unique `message_id` indexes |
+| `0025_inbound_replies` | `1796580255462` | Adds `lead_messages.in_reply_to`, `auto` and `flags` (`'[]'`), and `leads.last_reply_at` and `leads.reply_token`, with an index on `last_reply_at` and a unique index on `reply_token` |
+| `0026_approve_before_send` | `1796582033985` | Adds `lead_messages.approved_by` and `approved_at`, and `pipelines.approval` (default `'off'`) |
+| `0027_email_import` | `1796583109691` | Adds the empty `held_attachments` table (attachments held with an imported or unmatched message, cascading on message delete) and its index |
+
+Only 0022 rewrites existing rows, and only the leads that carry those fields. Approval before sending stays off on
+every funnel (`approval` defaults to `'off'`). `conversion_connections` is untouched: production had one connection,
+disabled, before and after (`1|0`).
+
+### Release 3: settings it adds or changes
+
+- **`PHILO_SMTP_LISTEN=0.0.0.0:2525`**, added to both `philo-ol.env.public` and `philo-ol.env`. Unset, Philo sends but
+  doesn't receive. The container runs as a non-root user, so it listens above 1024 and the host publishes port 25 to
+  it (next section).
+- **`PHILO_SMTP_TLS_CERT=/smtp-tls/cert.pem` and `PHILO_SMTP_TLS_KEY=/smtp-tls/key.pem`**, added at 6:26 PM, set
+  together (boot fails with only one). Unset, the receiver offers a built-in self-signed pair for STARTTLS. On
+  production they name a self-signed certificate for `philo.oberonlogistics.com` with `reply.oberonlogistics.com` as
+  a second name, valid until 2036, from `/etc/philo/smtp-tls` (directory `700`, key `600`, owned by the container's
+  uid, 1000), mounted read-only as a second volume: `"/etc/philo/smtp-tls:/smtp-tls:ro"`. Never print the key.
+- **`PHILO_WEB_HOST_SCRIPT_URL`**: the `?v=` bump from `ol-v0.7.0-2` to `ol-v0.8.0-1`, as in release 2.
+- The rehearsal first checked that neither env file already set any `PHILO_ATTACHMENT_*` or `PHILO_SMTP_*`, and that
+  outbound SMTP still offers STARTTLS (release 2's check, port 587). Either failing is a stop.
+
+After the edit, compare the key names only, never the values:
+
+```sh
+diff <(sed -E 's/=.*//' /<deploy dir>/philo-ol.env.pre-r3) <(sed -E 's/=.*//' /<deploy dir>/philo-ol.env)   # only > PHILO_SMTP_LISTEN
+```
+
+### Release 3: the inbound SMTP listener
+
+```yaml
+    ports: ["127.0.0.1:3000:3000", "10.128.0.2:25:2525"]
+```
+
+Port 25 is published on the VM's **internal address only** (`INT`, from `hostname -I | awk '{print $1}'`;
+`10.128.0.2` on `philo`), to the container's `2525`. GCE delivers the external address's traffic to that internal
+address, so mail from the internet reaches it. It is not `-p 25:2525` (all addresses), as upstream's
+DEPLOYMENT.md shows, because the host's own exim4 (`exim4-daemon-light`) already listens on `127.0.0.1:25` and
+`[::1]:25` for local mail. Leave exim alone: nothing in this release needs it changed.
+
+Check it on the host:
+
+```sh
+ss -ltnp | grep -E ':25 '                         # 10.128.0.2:25 docker-proxy, and 127.0.0.1:25 / [::1]:25 exim4
+docker logs <philo container> 2>&1 | grep -E '^  replies'   # replies:         receiving on 0.0.0.0:2525
+```
+
+With no reply domain set, the boot log also prints `note: no reply domain is set, so every recipient is refused`.
+The receiver is still up then; it refuses every recipient during the SMTP conversation.
+
+### Release 3: reply-domain prerequisites (the maintainer confirms each)
+
+The business's own mail doesn't move. Only a subdomain's mail comes to Philo.
+
+- [ ] **MX** for `reply.oberonlogistics.com` → `philo.oberonlogistics.com`, priority 10, in Cloudflare DNS (the `A`
+  record for `philo.oberonlogistics.com` already points at the VM and is not proxied). **The apex MX records stay
+  Google Workspace's**; don't touch them. The reply domain needs no SPF or DKIM: the From address doesn't change.
+- [ ] **GCP firewall rule `philo-smtp-in`** on the `default` network: ingress, `tcp:25`, source `0.0.0.0/0`, target
+  tag `philo-smtp`. The tag is on the VM `philo` only, so no other instance opens port 25.
+
+Check both read-only:
+
+```sh
+curl -s -H 'accept: application/dns-json' 'https://cloudflare-dns.com/dns-query?name=reply.oberonlogistics.com&type=MX'   # "10 philo.oberonlogistics.com."
+gcloud compute firewall-rules describe philo-smtp-in --project <project> \
+  --format='value(direction,allowed,sourceRanges.list(),targetTags.list(),network.basename(),disabled)'      # INGRESS tcp 25 0.0.0.0/0 philo-smtp default False
+gcloud compute instances list --project <project> --filter='tags.items=philo-smtp' --format='value(name,tags.items.list())'   # philo only
+```
+
+Pass `--project` on each command; never `gcloud config set`.
+
+### Release 3: setting the reply domain
+
+**The supported way is the settings page:** sign in as an admin, open Server settings → Email → **Replies**, and set
+**Reply domain** to `reply.oberonlogistics.com`. The card says `The receiver is running: replies to emails from
+Philo come back to the lead.` once both are in place. No restart is needed: the receiver reads the reply domain from
+the settings for each message (`packages/server/src/inbound/receiver.ts`). From then on every email to a lead carries
+`Reply-To: <token>@reply.oberonlogistics.com`, and mail to `inbox@reply.oberonlogistics.com` goes to the review queue
+unless it replies to something Philo sent.
+
+**Don't repeat the 2026-12-06 method.** That night the reply domain was written straight into `philo.db` with
+Philo stopped (47 s of downtime), because the run had no signed-in browser and the MCP server has no tool for the
+email settings. Use it again only if there is no other way, and then only with the maintainer's OK, a named backup
+first and Philo stopped for the write.
+
+### Release 3: rehearse on a copy
+
+Release 2's rehearsal again, with release 3's `vars.sh`. The copy is scrubbed before its first boot so it can't send
+mail, push or call a webhook: `DELETE FROM settings WHERE key LIKE 'email.%'; DELETE FROM push_subscriptions;
+DELETE FROM webhooks;`. The copy runs as `philo-scratch` on its own volume (the scratch run checks that it isn't the
+data volume) on `127.0.0.1:3012`.
+
+1. **Before the first boot:** `PRAGMA integrity_check` is `ok`; the migration line is `22|1796575130008`; write
+   down **U0** (users), the `id=1` admin count, **L0** (leads) and `conversion_connections` as `count|enabled`.
+2. **Boot `"$IMG"` with the listener**, exactly as production will run it:
+   `-e PHILO_SMTP_LISTEN=0.0.0.0:2525 -p "$INT:25:2525"`. This works only before the swap, while production has
+   nothing on `$INT:25`. The wait reports `running healthy` (32 s on 2026-12-06). Then an SMTP probe to `$INT:25`:
+   `EHLO`, whether it offers STARTTLS, and the answer to `RCPT TO:<inbox@reply.oberonlogistics.com>`. The scrubbed
+   copy has no reply domain, so by the code every recipient is refused. The probe prints its answers; it is not a
+   stop, and 2026-12-06's answers weren't kept in the log.
+3. **After stopping it**, 0022–0027 have applied and nothing else changed:
+   - `SELECT count(*)||'|'||max(created_at) FROM __drizzle_migrations` is `28|1796583109691`;
+   - `SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('lead_messages','held_attachments')` is 2,
+     and both tables have 0 rows;
+   - `SELECT count(*) FROM pragma_table_info('leads') WHERE name IN ('attribution','last_reply_at','reply_token')` is 3;
+   - `SELECT count(*) FROM pragma_table_info('lead_messages') WHERE name IN ('in_reply_to','auto','flags','approved_by','approved_at')` is 5;
+   - `users.follow_up_digest` and `pipelines.approval` exist (`1|1`), and `SELECT count(*) FROM pipelines WHERE approval<>'off'` is 0;
+   - `conversion_connections` is unchanged and none is enabled;
+   - `SELECT count(*) FROM leads WHERE json_valid(attribution)` is L0;
+   - `SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'leads_fts_%'` is 3, and the leads count
+     equals `leads_fts_docsize`'s;
+   - U0, the `id=1` admin count and L0 are unchanged; `PRAGMA integrity_check` is `ok` and `PRAGMA foreign_key_check`
+     prints nothing.
+4. **The restore works:** restore the copy from its backup (release 2's restore, which opens the backup with
+   `immutable=1`), scrub it again, boot `"$R2_IMG"`, and after stopping it the migration line is `22|1796575130008`,
+   the leads count is L0 and `PRAGMA integrity_check` is `ok`.
+5. **Delete the copy** and its volume straight away.
+
+Any check in steps 1, 3 and 4 failing is a stop. All of them passed on 2026-12-06.
+
+### Release 3: the upgrade
+
+1. **Back up to a named file and verify it, right before the swap:** release 2's upgrade step 1 with `prerelease3`
+   and `philo-prerelease3.db`, reading the backup with `file:…?immutable=1`. Copy `compose.yaml`,
+   `philo-ol.env.public`, `philo-ol.env` and `/etc/philo/philo.env` beside it, and hash all seven files into
+   `prerelease3.sha256`. Expect `ok`, `22|1796575130008`, then the lead and attachment counts (L0, F0) and
+   `conversion_connections`. No backup, or any check failing, is a stop.
+2. **Swap the container** (Compose launch). Check that production runs `"$R2_IMG"` and that both images are present.
+   Keep `compose.yaml.r2`, `philo-ol.env.public.pre-r3` and `philo-ol.env.pre-r3` beside the originals (`install -m
+   600 -p`). Edit `image:` to `"$IMG"` and `ports:` to the line above, make the env changes in "Release 3: settings
+   it adds or changes", and run `docker-compose -p philo -f compose.yaml up -d`. Then the bounded wait.
+3. **The post-boot check**, read-only with the helper: the migration line is **`28|1796583109691`**,
+   `conversion_connections` is unchanged, `lead_messages` is 0, no funnel has approval on, there are 3 FTS triggers,
+   and `PRAGMA integrity_check` is `ok`. `ss -ltn` shows `10.128.0.2:25`. Anything else goes to the rollback.
+4. **Post-checks**, as listed in "as run" above, with `scripts/health-check.sh` at 0 failures.
+5. **Inbound**, once the prerequisites and the reply domain are in place: a reply to a test lead's email lands on its
+   thread with its attachment, and the test data is deleted.
+
+### Release 3: rollback
+
+Restore `prerelease3/philo-prerelease3.db` with release 2's image rollback (`immutable=1` check, the release-3 DB
+set aside unread), put back `compose.yaml.r2` and the `.pre-r3` env files, and start `"$R2_IMG"`. Without
+`PHILO_SMTP_LISTEN` and the port, nothing listens on port 25: senders can't deliver to the reply domain and, after
+their retries, bounce.
+Leads and replies that arrived after the backup are lost. Only the restore and an `ol-v0.7.0-2` boot on it were
+rehearsed; a production rollback of release 3 has not been run.
+
+### Release 3: health check
+
+`oberon/scripts/health-check.sh` is a copy of the website repository's `scripts/health-check.sh` at
+oberonlogistics-web `b7a7580` (2026-12-06), so this runbook has the version that matched the site on the release
+date. It includes the careers page's title check (`check "$base/jobs.html" "Careers | Oberon Logistics"`). It only
+reads: `GET`s and a CORS preflight (`OPTIONS`) for each intake URL, no form post. The website repository's copy
+stays the one to run; refresh this copy when that one changes.
