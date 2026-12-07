@@ -768,8 +768,9 @@ export interface ChangeEvent {
   /**
    * Who made it, as the lead timeline names it: `user:<id>` (the person, from
    * the PWA), `api_key:<id>`, `oauth:<client_id>` (an agent or connector), or
-   * `form:<form_key>` (an intake submission). A receiver that writes back can
-   * skip its own changes by this.
+   * `form:<form_key>` (an intake submission), `rule:<id>` (a stage rule), or
+   * `system` (a reply the mail receiver filed by itself). A receiver that
+   * writes back can skip its own changes by this.
    */
   actor: string
   /** For a moved lead, the funnel it is in now; `data.from` says where it was. */
@@ -779,6 +780,21 @@ export interface ChangeEvent {
     lead?: LeadRecord
     leadId?: number
     from?: { id: number; name: string; funnelId: number }
+    /**
+     * `lead.message` only, beside `leadId`: a message that was received or
+     * sent on the lead — ADR-0019. Metadata only; read the thread for the
+     * subject, body and addresses.
+     */
+    message?: {
+      id: number
+      direction: 'in' | 'out'
+      kind: 'composed' | 'stage_email' | 'reply' | 'imported'
+      status: 'received' | 'sent'
+      /** Inbound: an auto-reply or bulk mail. */
+      auto: boolean
+      /** When it was sent or received. */
+      at: string
+    }
   }
 }
 
@@ -862,11 +878,17 @@ export interface ConversionConnection {
   funnelId: number
   provider: ConversionProvider
   enabled: boolean
-  /** The adapter's non-secret settings. Meta: `{ datasetId, testEventCode }`. */
+  /**
+   * The adapter's non-secret settings. Meta: `{ datasetId, testEventCode }`.
+   * Google: `{ customerId, loginCustomerId, auth, clientId }`, `auth` being
+   * `service_account` or `oauth` (sign in with the operator's OAuth client).
+   */
   config: Record<string, unknown>
   hasSecret: boolean
+  /** Who the credentials sign in as, where the platform has that (Google's service account or signed-in account). */
+  credentialLabel: string | null
   stageEvents: ConversionStageEvent[]
-  /** The adapter's id type to the intake key in `fields` that holds it. Meta: `lead_id`, `fbc`. */
+  /** The adapter's id type to the intake key in `fields` that holds it. Meta: `lead_id`, `fbc`. Google: `gclid`, `gbraid`, `wbraid`. */
   clickIdKeys: Record<string, string>
   sendContact: boolean
   requirePlatformId: boolean
@@ -885,12 +907,17 @@ export interface ConversionConnection {
  * A connection's settings. On update a key left out keeps its value. A
  * connection is created off; turning it on needs credentials and a stage.
  * Changing the account in `config` clears stored credentials unless `secret`
- * comes with it. `eventName` left out names the event after the stage.
+ * comes with it. `eventName` left out names the event after the stage (Meta);
+ * Google needs a conversion action ID for each stage.
  */
 export interface ConversionConnectionInput {
   enabled?: boolean | undefined
   config?: Record<string, unknown> | undefined
-  /** Meta: `{ accessToken }`. Null clears it. Never answered back. */
+  /**
+   * Meta: `{ accessToken }`. Google: `{ serviceAccountKey }`, the key file's
+   * JSON, or for a sign-in `{ clientSecret }` (the sign-in adds the refresh
+   * token). Null clears it. Never answered back.
+   */
   secret?: Record<string, unknown> | null | undefined
   stageEvents?: Array<{ stageId: number; eventName?: string | undefined }> | undefined
   clickIdKeys?: Record<string, string> | undefined
@@ -898,6 +925,13 @@ export interface ConversionConnectionInput {
   requirePlatformId?: boolean | undefined
   consentKey?: string | undefined
   phoneCountryCode?: string | undefined
+}
+
+/** Where to send the browser for "Sign in with Google" — ADR-0021. */
+export interface GoogleAuthorization {
+  url: string
+  /** Philo's callback, as the OAuth client must list it. */
+  redirectUri: string
 }
 
 export interface NewConversionConnection extends ConversionConnectionInput {

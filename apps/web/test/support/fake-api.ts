@@ -74,6 +74,7 @@ export interface FakeApi {
   conversions: ConversionConnection[]
   /** The access token each connection holds, by connection id. */
   conversionSecrets: Record<number, string>
+  googleAuthorizations: number
   /** What a Test reports. */
   conversionTestResult: ConversionOutcome
   /** Flip to make every authenticated call answer 401, as an expired session does. */
@@ -621,7 +622,7 @@ function handleRules(api: FakeApi, method: string, path: string, body: unknown):
 
 /** A funnel's ad-platform connections — ADR-0015: created off, credentials never listed. */
 function handleConversions(api: FakeApi, method: string, path: string, body: unknown): Response | undefined {
-  const match = /^\/api\/v1\/funnels\/(\d+)\/conversions(?:\/(\d+))?(\/test)?$/.exec(path)
+  const match = /^\/api\/v1\/funnels\/(\d+)\/conversions(?:\/(\d+))?(\/test|\/google\/authorize)?$/.exec(path)
   if (match === null) return undefined
   const funnelId = Number(match[1])
   if (!api.funnels.some((funnel) => funnel.id === funnelId)) return jsonResponse(404, { error: 'funnel_not_found' })
@@ -637,18 +638,38 @@ function handleConversions(api: FakeApi, method: string, path: string, body: unk
     if (method === 'GET') return jsonResponse(200, { connections: ofFunnel() })
     if (method !== 'POST') return undefined
     if (ofFunnel().some((row) => row.provider === payload['provider'])) return jsonResponse(409, { error: 'provider_exists' })
-    const config = (payload['config'] ?? {}) as { datasetId?: string; testEventCode?: string }
-    if (!/^\d+$/.test(config.datasetId ?? '')) return jsonResponse(400, { error: 'invalid_config' })
+    const google = payload['provider'] === 'google'
+    const config = (payload['config'] ?? {}) as Record<string, string | undefined>
+    if (google ? !/^\d{10}$/.test((config['customerId'] ?? '').replace(/-/g, '')) : !/^\d+$/.test(config['datasetId'] ?? '')) {
+      return jsonResponse(400, { error: 'invalid_config' })
+    }
     const id = api.conversions.reduce((next, row) => Math.max(next, row.id + 1), 1)
-    const token = (payload['secret'] as { accessToken?: string } | undefined)?.accessToken
+    const secretInput = payload['secret'] as { accessToken?: string; serviceAccountKey?: string; clientSecret?: string } | undefined
+    const token = google ? (secretInput?.serviceAccountKey ?? secretInput?.clientSecret) : secretInput?.accessToken
+    let credentialLabel: string | null = null
+    if (google && secretInput?.serviceAccountKey !== undefined) {
+      try {
+        credentialLabel = (JSON.parse(secretInput.serviceAccountKey) as { client_email: string }).client_email
+      } catch {
+        return jsonResponse(400, { error: 'invalid_secret' })
+      }
+    }
     if (token !== undefined) api.conversionSecrets[id] = token
     const connection: ConversionConnection = {
       id,
       funnelId,
-      provider: 'meta',
+      provider: google ? 'google' : 'meta',
       enabled: false,
-      config: { datasetId: config.datasetId, testEventCode: config.testEventCode ?? '' },
+      config: google
+        ? {
+            customerId: (config['customerId'] ?? '').replace(/-/g, ''),
+            loginCustomerId: config['loginCustomerId'] ?? '',
+            auth: config['auth'] ?? 'service_account',
+            clientId: config['clientId'] ?? '',
+          }
+        : { datasetId: config['datasetId'], testEventCode: config['testEventCode'] ?? '' },
       hasSecret: token !== undefined,
+      credentialLabel,
       stageEvents: payload['stageEvents'] === undefined ? [] : stageEvents(payload['stageEvents']),
       clickIdKeys: {},
       sendContact: true,
@@ -666,6 +687,14 @@ function handleConversions(api: FakeApi, method: string, path: string, body: unk
   }
   const connection = ofFunnel().find((row) => row.id === Number(match[2]))
   if (connection === undefined) return jsonResponse(404, { error: 'connection_not_found' })
+  if (match[3] === '/google/authorize') {
+    if (method !== 'POST') return undefined
+    api.googleAuthorizations += 1
+    return jsonResponse(200, {
+      url: 'https://accounts.google.com/o/oauth2/v2/auth?state=fake',
+      redirectUri: 'http://localhost:3000/conversions/google/callback',
+    })
+  }
   if (match[3] === '/test') {
     if (method !== 'POST') return undefined
     connection.lastOutcome = api.conversionTestResult
@@ -680,10 +709,11 @@ function handleConversions(api: FakeApi, method: string, path: string, body: unk
   const next = structuredClone(connection)
   if (payload['config'] !== undefined) {
     const config = { ...next.config, ...(payload['config'] as Record<string, unknown>) }
-    if (config['datasetId'] !== next.config['datasetId']) next.hasSecret = false
+    const accountKey = next.provider === 'google' ? 'customerId' : 'datasetId'
+    if (config[accountKey] !== next.config[accountKey]) next.hasSecret = false
     next.config = config
   }
-  const secret = payload['secret'] as { accessToken?: string } | null | undefined
+  const secret = payload['secret'] as { accessToken?: string; serviceAccountKey?: string } | null | undefined
   if (secret === null) next.hasSecret = false
   else if (secret !== undefined) next.hasSecret = true
   if (payload['stageEvents'] !== undefined) next.stageEvents = stageEvents(payload['stageEvents'])
@@ -691,7 +721,9 @@ function handleConversions(api: FakeApi, method: string, path: string, body: unk
     if (payload[key] !== undefined) (next as unknown as Record<string, unknown>)[key] = payload[key]
   }
   if (next.enabled && (!next.hasSecret || next.stageEvents.length === 0)) return jsonResponse(422, { error: 'incomplete' })
-  if (secret?.accessToken !== undefined) api.conversionSecrets[connection.id] = secret.accessToken
+  const savedSecret = secret?.accessToken ?? secret?.serviceAccountKey
+  if (savedSecret !== undefined) api.conversionSecrets[connection.id] = savedSecret
+  if (!next.hasSecret) next.credentialLabel = null
   Object.assign(connection, next)
   return jsonResponse(200, { connection })
 }
@@ -1964,6 +1996,7 @@ export function installFakeApi(overrides: Partial<FakeApi> & { signedIn?: boolea
     rules: [],
     conversions: [],
     conversionSecrets: {},
+    googleAuthorizations: 0,
     conversionTestResult: { at: '2026-07-01T12:00:00.000Z', status: 200, ok: true, error: null },
     expired: false,
     hold: undefined,

@@ -325,6 +325,9 @@ DEPLOYMENT.md (Backup).
   value that does not fit is dropped from it, never a reason to refuse the
   lead, and every key stays in `fields` as sent. The lead list filters by
   `utmSource`, `utmMedium` and `utmCampaign`, exact and ignoring case.
+  The PWA offers these and every other lead-list filter as operators in one
+  search box, parsed into the same query parameters
+  ([ADR-0022](adr/0022-lead-search-operators.md)).
   Philo cannot see the landing page, so the website captures these.
 - **Spam:** hidden honeypot field (`_hp`) + per-caller rate limit (in-process;
   single instance) + request size cap. Honeypot hits are **accepted with
@@ -380,7 +383,10 @@ Full rationale: [ADR-0004](adr/0004-push-best-effort-email-guaranteed.md).
   instance); the server ends each stream after 15 minutes so the client
   reconnects with a current credential. A browser with a working
   subscription never opens it.
-- **Trigger: new lead only.** No stage-transition push in MVP — the person
+- **Triggers: a new lead, and a reply.** A reply the mail receiver files
+  onto a lead by itself, other than an auto-reply, posts "Reply from <name>"
+  through push and the in-app stream to the same users, never with the
+  mail's subject or words (ADR-0019). No stage-transition push — the person
   moving the card is the person who'd be notified.
 - **The daily follow-up digest** ([ADR-0017](adr/0017-next-step-date.md)) is
   the one other trigger. Once a day at `schedule.digest_hour` (default 8) in
@@ -401,13 +407,17 @@ Full rationale: [ADR-0010](adr/0010-change-feed-and-webhooks.md).
 - **One in-process change feed.** Every route that commits a change publishes
   one event after the commit: `lead.created`, `lead.updated`,
   `lead.stage_changed` (with the stage it left), `lead.deleted` (the id
-  only — see Erasure) and `funnel.changed`. Quarantined leads publish nothing.
+  only — see Erasure), `funnel.changed`, and `lead.message` when an email
+  is received or sent on a lead (its id and metadata only, never the
+  subject, body or addresses, followed by `lead.updated` — ADR-0019).
+  Quarantined leads publish nothing.
   An entrypoint that embeds the server can listen in process too:
   `bootServer` returns the feed as `changes`, listen-only, and `ChangeEvent`
   is exported from `@philo/server`.
   Every event names its `actor` in the timeline's words — `user:<id>`,
   `api_key:<id>`, `oauth:<client_id>`, `form:<form_key>` for an intake
-  submission, or `rule:<id>` for a stage-timer rule's move (ADR-0014); a lead
+  submission, `rule:<id>` for a stage-timer rule's move (ADR-0014), or
+  `system` for a reply the mail receiver filed by itself; a lead
   promoted out of spam names whoever promoted it. A receiver
   that writes back uses it to skip its own changes, and an integration to tell
   a person from an agent.
@@ -461,6 +471,39 @@ Full rationale: [ADR-0015](adr/0015-conversion-tracking-integrations.md).
   "crm", lead_event_source: "Philo" }`, up to 1,000 per batch, at most 7 days
   old. Test sends a `PhiloTest` event when a test code is set, and otherwise
   checks the token can read the dataset.
+- **Google** (`google.ts`, [ADR-0021](adr/0021-google-ads-conversions.md)):
+  `config` is `{ customerId, loginCustomerId, auth }` (10-digit Google Ads ids,
+  dashes dropped; `auth` is `service_account` until the hosted sign-in, 2.5),
+  `secret` takes `{ serviceAccountKey }`, the key file's JSON, and keeps only
+  its `client_email` and `private_key` (RSA, PKCS #8); the connection answers
+  the email as `credentialLabel`. Each `stageEvents` entry must name a
+  conversion action ID. Ids are `gclid`, `wbraid`, `gbraid` (one per event, in
+  that order), from intake keys or `attribution`. Philo signs an RS256 JWT for
+  the `datamanager` scope, trades it at `oauth2.googleapis.com/token`, and
+  keeps the access token in memory until 5 minutes before it expires. Events
+  go to `datamanager.googleapis.com/<DATA_MANAGER_VERSION>/events:ingest`
+  with one destination per conversion action, `encoding: "HEX"`,
+  `eventSource: "OTHER"`, `transactionId` = the event id, hashes of the email
+  (Gmail dots and `+suffix` dropped) and the phone (E.164 with the `+`), and
+  `consent.adUserData` granted when a consent key is set. Up to 2,000 per
+  batch, at most 90 days old. A batch refused with 400 is resent one event at
+  a time. Test is a `validateOnly` call to each listed conversion action, or
+  only a sign-in when none is listed.
+- **Sign in with Google** (`google-signin.ts`, 2.5): with `auth: "oauth"`,
+  `config.clientId` names the operator's own OAuth client (Web application)
+  and `secret` starts as `{ clientSecret }`. `POST /funnels/{id}/conversions/
+  {connectionId}/google/authorize` (admin) answers Google's consent URL
+  (datamanager plus `openid email`, offline access, `prompt=consent`, PKCE
+  S256) and the `redirectUri`, `PHILO_PUBLIC_BASE_URL` +
+  `/conversions/google/callback`. The state lives in memory for 10 minutes,
+  single use. The callback, outside the API and without a Philo credential,
+  trades the code, stores `{ clientSecret, refreshToken, account }` (account
+  from the ID token, shown as `credentialLabel`) and redirects to the PWA's
+  `/funnel/tracking?google=<connected|denied|expired|changed|failed>`. A
+  connection without a refresh token cannot be turned on (`canSend`).
+  Credentials dropped by a PATCH or a delete are revoked at
+  `oauth2.googleapis.com/revoke`, best effort. `accountOf` is the customer ID,
+  the auth kind and the client ID, so changing any of them clears the secret.
 - **The PWA** puts it under Funnel settings, Ad tracking: connect with a
   dataset ID and token, tick the stages to report and name their events, set
   the intake keys for Meta's ids, and turn it on through a confirm that says
