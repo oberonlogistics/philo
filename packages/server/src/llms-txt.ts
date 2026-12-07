@@ -321,10 +321,18 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   its value.
 - GET /funnels/{id}/conversions, POST, PATCH and DELETE
   /funnels/{id}/conversions/{connectionId}, POST .../{connectionId}/test — a
-  funnel's ad-platform connections (Meta for now): \`{"provider": "meta",
+  funnel's ad-platform connections, Meta or Google: \`{"provider": "meta",
   "config": {"datasetId": "..."}, "secret": {"accessToken": "..."},
   "stageEvents": [{"stageId": n, "eventName": "..."}], "clickIdKeys":
-  {"lead_id": "<intake key>", "fbc": "<intake key>"}}\`. Created off; PATCH
+  {"lead_id": "<intake key>", "fbc": "<intake key>"}}\`, or
+  \`{"provider": "google", "config": {"customerId": "123-456-7890"},
+  "secret": {"serviceAccountKey": "<key file JSON>"}, "stageEvents":
+  [{"stageId": n, "eventName": "<conversion action ID>"}], "clickIdKeys":
+  {"gclid": "<intake key>"}}\`. A Google connection may instead sign in
+  through the operator's OAuth client: \`"config": {"auth": "oauth",
+  "clientId": "..."}, "secret": {"clientSecret": "..."}\`, then a person opens
+  the \`url\` from POST .../{connectionId}/google/authorize in a browser.
+  Created off; PATCH
   \`{"enabled": true}\` turns one on. A lead entering a listed stage is sent
   as the platform's own ids and SHA-256 hashes of its email and phone, never
   its name, details or field values, and by default only if it carries an id
@@ -335,10 +343,15 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
 Types: \`lead.created\` (a form submission, a lead filed by hand, or one
 promoted out of spam), \`lead.updated\` (contact, details, a note or a file),
 \`lead.stage_changed\` (with \`data.from\`, which may be another funnel),
-\`lead.deleted\` (\`data.leadId\` only) and \`funnel.changed\` (its stages or
-name). Quarantined leads produce none. \`actor\` says who made the change, as
+\`lead.deleted\` (\`data.leadId\` only), \`funnel.changed\` (its stages or
+name) and \`lead.message\` (an email received or sent on a lead:
+\`data.leadId\` and \`data.message\` with \`id\`, \`direction\`, \`kind\`,
+\`status\`, \`auto\` and \`at\`, never the subject, body or addresses; read
+GET /leads/{id}/messages for those, and a \`lead.updated\` follows it).
+Quarantined leads produce none. \`actor\` says who made the change, as
 the lead timeline does: \`user:<id>\`, \`api_key:<id>\`, \`oauth:<client_id>\`,
-\`form:<form_key>\` or \`rule:<id>\` (a stage rule) — a receiver that writes back can skip its own changes by
+\`form:<form_key>\`, \`rule:<id>\` (a stage rule) or \`system\` (a reply the
+mail receiver filed by itself) — a receiver that writes back can skip its own changes by
 it. A body looks like:
 
     {"id":"<uuid>","type":"lead.stage_changed","occurredAt":"...","actor":"api_key:2",

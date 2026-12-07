@@ -1518,7 +1518,8 @@ function registerWebhookTools(server: McpServer, philo: PhiloClient): void {
       title: 'Register a webhook',
       description:
         'Posts each change to `url` as JSON while Philo runs: lead.created, lead.updated, ' +
-        'lead.stage_changed, lead.deleted (id only), funnel.changed. Each POST carries ' +
+        'lead.stage_changed, lead.deleted (id only), funnel.changed, lead.message (an email sent or ' +
+        'received on a lead: ids and metadata, no subject or body). Each POST carries ' +
         'X-Philo-Signature: sha256=HMAC-SHA256(secret, "<X-Philo-Timestamp>.<body>"). ' +
         'The secret is in this answer and nowhere else — hand it to the receiver now. For a ' +
         'receiver that only accepts a static key, set authHeader as well. Failures are retried twice; deliveries are best-effort, so reconcile with list_leads if ' +
@@ -1584,12 +1585,21 @@ const CONNECTION_SHAPE = {
   config: z
     .record(z.string(), z.unknown())
     .optional()
-    .describe('The platform account. Meta: { datasetId: "<pixel id>", testEventCode?: "<Events Manager test code>" }.'),
+    .describe(
+      'The platform account. Meta: { datasetId: "<pixel id>", testEventCode?: "<Events Manager test code>" }. ' +
+        'Google: { customerId: "<Google Ads customer ID>", loginCustomerId?: "<manager account ID>" }, plus ' +
+        '{ auth: "oauth", clientId: "<OAuth client ID>" } to sign in through the operator\'s OAuth client ' +
+        '(a person then signs in from the Ad tracking screen).',
+    ),
   secret: z
     .record(z.string(), z.unknown())
     .nullable()
     .optional()
-    .describe('Credentials, never answered back. Meta: { accessToken: "<Conversions API token>" }. Null clears them.'),
+    .describe(
+      'Credentials, never answered back. Meta: { accessToken: "<Conversions API token>" }. ' +
+        'Google: { serviceAccountKey: "<the service account key file\'s JSON>" }, or with auth "oauth" ' +
+        '{ clientSecret: "<OAuth client secret>" }. Null clears them.',
+    ),
   stageEvents: z
     .array(
       z.object({
@@ -1598,7 +1608,7 @@ const CONNECTION_SHAPE = {
           .string()
           .max(MAX_META_EVENT_NAME_LENGTH)
           .optional()
-          .describe('What the platform calls it. Left out: the stage name.'),
+          .describe('What the platform calls it. Meta: left out, the stage name. Google: the conversion action ID, required.'),
       }),
     )
     .optional()
@@ -1606,7 +1616,10 @@ const CONNECTION_SHAPE = {
   clickIdKeys: z
     .record(z.string(), INTAKE_KEY)
     .optional()
-    .describe('Platform id type to the intake key in `fields` that holds it. Meta: lead_id (Instant Forms leadgen id), fbc.'),
+    .describe(
+      'Platform id type to the intake key in `fields` that holds it. Meta: lead_id (Instant Forms leadgen id), fbc. ' +
+        'Google: gclid, gbraid, wbraid (also read from the lead\'s captured attribution).',
+    ),
   sendContact: z.boolean().optional().describe('Add SHA-256 hashes of email and phone. Default true.'),
   requirePlatformId: z
     .boolean()
@@ -1627,7 +1640,8 @@ function registerConversionTools(server: McpServer, philo: PhiloClient): void {
       title: 'List a funnel\'s ad-platform connections',
       description:
         'Which ad platforms this funnel reports stage changes to, which stages, whether each is on, and ' +
-        'how its last call went. Credentials are never listed, only hasSecret.',
+        'how its last call went. Credentials are never listed, only hasSecret (and credentialLabel, the ' +
+        'account they sign in as, for Google).',
       inputSchema: { funnelId: FUNNEL_ID },
       annotations: { readOnlyHint: true },
     },
@@ -1675,7 +1689,8 @@ function registerConversionTools(server: McpServer, philo: PhiloClient): void {
       title: 'Test an ad-platform connection',
       description:
         'One call to the platform now. Meta: with a testEventCode set, sends a test event to Events Manager\'s ' +
-        'Test Events tab; without one, checks the token can read the dataset. Answers with how it went.',
+        'Test Events tab; without one, checks the token can read the dataset. Google: a validate-only call to each ' +
+        'listed conversion action, which records nothing. Answers with how it went.',
       inputSchema: { funnelId: FUNNEL_ID, connectionId: CONNECTION_ID },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },

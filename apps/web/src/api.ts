@@ -20,6 +20,7 @@ import {
   type ConversionConnection,
   type ConversionConnectionInput,
   type ConversionOutcome,
+  type ConversionProvider,
   type EmailSettings,
   type EmailSettingsPatch,
   type EmailTemplate,
@@ -38,9 +39,8 @@ import {
   type StageRulePreview,
   type LeadDetail,
   type LeadPage,
-  type LeadSort,
+  type LeadQuery as SdkLeadQuery,
   type NewNote,
-  type NextStepFilter,
   type NextStepPatch,
   type ScheduleSettings,
   type LeadRecord,
@@ -85,6 +85,7 @@ export type {
   ChecklistStatus,
   ConversionConnection,
   ConversionOutcome,
+  ConversionProvider,
   NewLead,
   NewWebhookResult,
   WebhookDelivery,
@@ -134,18 +135,8 @@ export type {
 } from '@philo/sdk'
 
 /** The screens always say which view they want and page explicitly. */
-export interface LeadQuery {
-  /** Left out lists every funnel's leads. */
-  funnelId?: number | undefined
-  stageId?: number | undefined
-  search?: string | undefined
+export interface LeadQuery extends SdkLeadQuery {
   isSpam: boolean
-  inStageOver?: number | undefined
-  noContactOver?: number | undefined
-  noReplyOver?: number | undefined
-  nextStep?: NextStepFilter | undefined
-  sort?: LeadSort | undefined
-  order?: 'asc' | 'desc' | undefined
   limit: number
   offset: number
 }
@@ -893,20 +884,33 @@ export function deleteRule(funnelId: number, ruleId: number): Promise<StageRule[
 }
 
 const CONVERSION_MESSAGES: Record<string, string> = {
-  invalid_config: 'Check the dataset ID: digits only. A test event code is letters and digits.',
-  invalid_secret: 'Paste the access token exactly as Events Manager shows it.',
-  invalid_stage_events: 'Each stage needs an event name of up to 100 characters.',
   invalid_click_id_keys: 'Form field names can be up to 100 characters.',
   invalid_consent_key: 'The consent field name can be up to 100 characters.',
   invalid_phone_country_code: 'The country code is digits only, such as 1 or 44.',
-  provider_exists: 'This funnel is already connected to Meta. Reload to see it.',
   connection_not_found: 'That connection no longer exists. Reload and try again.',
-  incomplete: 'It needs an access token and at least one stage before it can be on.',
 }
 
-export function conversionErrorMessage(error: unknown): string {
+/** What each platform's refusals mean, in its own words. */
+const PROVIDER_CONVERSION_MESSAGES: Record<ConversionProvider, Record<string, string>> = {
+  meta: {
+    invalid_config: 'Check the dataset ID: digits only. A test event code is letters and digits.',
+    invalid_secret: 'Paste the access token exactly as Events Manager shows it.',
+    invalid_stage_events: 'Each stage needs an event name of up to 100 characters.',
+    provider_exists: 'This funnel is already connected to Meta. Reload to see it.',
+    incomplete: 'It needs an access token and at least one stage before it can be on.',
+  },
+  google: {
+    invalid_config: 'Check the customer ID: the 10 digits Google Ads shows, dashes allowed. A manager account ID is the same shape.',
+    invalid_secret: 'Choose or paste the whole service account key file (JSON), as Google Cloud downloaded it.',
+    invalid_stage_events: 'Each checked stage needs its conversion action ID, digits only.',
+    provider_exists: 'This funnel is already connected to Google Ads. Reload to see it.',
+    incomplete: 'It needs a service account key and at least one stage before it can be on.',
+  },
+}
+
+export function conversionErrorMessage(error: unknown, provider: ConversionProvider = 'meta'): string {
   if (error instanceof ApiError) {
-    const message = CONVERSION_MESSAGES[error.code]
+    const message = PROVIDER_CONVERSION_MESSAGES[provider][error.code] ?? CONVERSION_MESSAGES[error.code]
     if (message !== undefined) return message
   }
   return apiErrorMessage(error)
@@ -916,8 +920,12 @@ export function fetchConversionConnections(funnelId: number, signal?: AbortSigna
   return philo.funnels.conversions.list(funnelId, signal)
 }
 
-export function createMetaConnection(funnelId: number, input: ConversionConnectionInput): Promise<ConversionConnection> {
-  return philo.funnels.conversions.create(funnelId, { ...input, provider: 'meta' })
+export function createConversionConnection(
+  funnelId: number,
+  provider: ConversionProvider,
+  input: ConversionConnectionInput,
+): Promise<ConversionConnection> {
+  return philo.funnels.conversions.create(funnelId, { ...input, provider })
 }
 
 export function updateConversionConnection(
@@ -926,6 +934,17 @@ export function updateConversionConnection(
   patch: ConversionConnectionInput,
 ): Promise<ConversionConnection> {
   return philo.funnels.conversions.update(funnelId, connectionId, patch)
+}
+
+/** Google's consent page for a connection that signs in with the operator's OAuth client — ADR-0021. */
+export function authorizeGoogleConnection(funnelId: number, connectionId: number): Promise<{ url: string; redirectUri: string }> {
+  return philo.funnels.conversions.googleAuthorize(funnelId, connectionId)
+}
+
+/** Where Google sends the browser back: the API server's callback, which the OAuth client must list. */
+export function googleRedirectUri(): string {
+  const api = (import.meta.env.VITE_PHILO_API_URL as string | undefined) || window.location.origin
+  return `${api.replace(/\/+$/, '')}/conversions/google/callback`
 }
 
 export function testConversionConnection(funnelId: number, connectionId: number): Promise<ConversionOutcome> {

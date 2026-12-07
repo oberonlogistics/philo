@@ -10,12 +10,14 @@ import { and, asc, eq } from 'drizzle-orm'
 import type { Db } from '../db/index.ts'
 import { conversionConnections, pipelines, settings, stages } from '../db/schema.ts'
 import { err, ok, type Result } from '../result.ts'
+import { googleProvider } from './google.ts'
 import { metaProvider } from './meta.ts'
 import type { ConversionProvider } from './provider.ts'
 
 /** Every adapter this release ships. A connection can name nothing else. */
 export const PROVIDERS: Readonly<Record<string, ConversionProvider>> = {
   meta: metaProvider as unknown as ConversionProvider,
+  google: googleProvider as unknown as ConversionProvider,
 }
 export const PROVIDER_IDS = Object.keys(PROVIDERS)
 
@@ -58,6 +60,8 @@ export interface ConversionConnectionRecord {
   enabled: boolean
   config: Record<string, unknown>
   hasSecret: boolean
+  /** Who the credentials sign in as, where the platform has such a thing (Google's service account email). */
+  credentialLabel: string | null
   stageEvents: StageEvent[]
   clickIdKeys: Record<string, string>
   sendContact: boolean
@@ -139,6 +143,24 @@ function storedClickIdKeys(row: Row): Record<string, string> {
   return Object.fromEntries(Object.entries(raw).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
 }
 
+function credentialLabelOf(row: Row): string | null {
+  const provider = PROVIDERS[row.provider]
+  if (provider?.credentialLabel === undefined || row.secret === null) return null
+  const secret = provider.parseSecret(parseJson<unknown>(row.secret, null, isObject))
+  if (!secret.ok) return null
+  const label = provider.credentialLabel(secret.value)
+  return label === '' ? null : label
+}
+
+/** Whether stored credentials can send under `config`: parsed, and complete by the adapter's lights. */
+function canSend(provider: ConversionProvider, config: Record<string, unknown>, secretJson: string | null): boolean {
+  if (secretJson === null) return false
+  const parsedConfig = provider.parseConfig(config)
+  const secret = provider.parseSecret(parseJson<unknown>(secretJson, null, isObject))
+  if (!parsedConfig.ok || !secret.ok) return false
+  return provider.canSend?.(parsedConfig.value, secret.value) ?? true
+}
+
 function toRecord(db: Db, row: Row): ConversionConnectionRecord {
   const counts = countsOf(db, row.id)
   return {
@@ -148,6 +170,7 @@ function toRecord(db: Db, row: Row): ConversionConnectionRecord {
     enabled: row.enabled,
     config: parseJson<Record<string, unknown>>(row.config, {}, isObject),
     hasSecret: row.secret !== null,
+    credentialLabel: credentialLabelOf(row),
     stageEvents: storedStageEvents(row),
     clickIdKeys: storedClickIdKeys(row),
     sendContact: row.sendContact,
@@ -177,6 +200,7 @@ function toTarget(db: Db, row: Row): ConversionTarget | undefined {
   const config = provider.parseConfig(parseJson<Record<string, unknown>>(row.config, {}, isObject))
   const secret = provider.parseSecret(parseJson<unknown>(row.secret, null, isObject))
   if (!config.ok || !secret.ok) return undefined
+  if (provider.canSend !== undefined && !provider.canSend(config.value, secret.value)) return undefined
   // Only stages still in the funnel: a deleted stage's entry is inert, not an error.
   const funnelStages = new Set(
     db.select({ id: stages.id }).from(stages).where(eq(stages.pipelineId, row.pipelineId)).all().map((stage) => stage.id),
@@ -378,7 +402,7 @@ function applyInput(
   next.enabled = enabled
 
   // An enabled connection must stay able to send: credentials, and a stage to report.
-  if (next.enabled && (next.secret === null || next.stageEvents.length === 0)) return err('incomplete')
+  if (next.enabled && (!canSend(provider, next.config, next.secret) || next.stageEvents.length === 0)) return err('incomplete')
   return ok(next)
 }
 
@@ -551,4 +575,25 @@ export function externalIdSalt(db: Db): string {
   db.insert(settings).values({ key: SALT_KEY, value: randomBytes(32).toString('hex') }).onConflictDoNothing().run()
   const [stored] = db.select({ value: settings.value }).from(settings).where(eq(settings.key, SALT_KEY)).limit(1).all()
   return stored!.value
+}
+
+/**
+ * Writes credentials worked out by Philo itself — a Google sign-in's refresh
+ * token (ADR-0021) — onto the connection, without touching anything else.
+ */
+export function storeSecret(db: Db, funnelId: number, id: number, secret: Record<string, unknown>): boolean {
+  const result = db
+    .update(conversionConnections)
+    .set({ secret: JSON.stringify(secret) })
+    .where(and(eq(conversionConnections.id, id), eq(conversionConnections.pipelineId, funnelId)))
+    .run()
+  return result.changes > 0
+}
+
+/** The stored credentials as written, null when there are none or no such connection. */
+export function storedSecret(db: Db, funnelId: number, id: number): { provider: ConversionProvider; secret: unknown } | null {
+  const row = findRow(db, funnelId, id)
+  const provider = row === undefined ? undefined : PROVIDERS[row.provider]
+  if (row === undefined || provider === undefined || row.secret === null) return null
+  return { provider, secret: parseJson<unknown>(row.secret, null, isObject) }
 }
