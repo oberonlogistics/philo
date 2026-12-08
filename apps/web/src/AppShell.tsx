@@ -18,6 +18,7 @@ import { NewLead } from './NewLead.tsx'
 import { isInAppNotificationsOn, onInAppNotificationsChange, runInAppNotifications } from './push.ts'
 import { Link, usePath } from './router.tsx'
 import { AdminOnly, SETTINGS_SECTIONS, Settings, type SettingsSection } from './Settings.tsx'
+import { TopbarSearchSlotProvider } from './TopbarSearchSlot.tsx'
 
 export interface AppShellProps {
   user: User
@@ -256,57 +257,62 @@ export function AppShell({
 
   const tab = tabFor(path)
   const overdue = useOverdueCount(path)
+  const [searchSlot, setSearchSlot] = useState<HTMLDivElement | null>(null)
 
   return (
-    <div className="app">
-      <header className="topbar">
-        <Link to="/" className="wordmark">
-          Philo
-        </Link>
-        <nav className="topnav" aria-label="Sections">
-          <Link to="/" aria-current={tab === '/' ? 'page' : undefined}>
-            Leads
+    <TopbarSearchSlotProvider slot={searchSlot}>
+      <div className="app">
+        <header className="topbar">
+          <Link to="/" className="wordmark">
+            Philo
           </Link>
-          <Link to={FOLLOW_UPS_PATH} aria-current={tab === FOLLOW_UPS_PATH ? 'page' : undefined}>
-            Follow-ups
-            {overdue !== undefined && overdue > 0 && (
-              <span className="badge" aria-label={`${overdue} overdue`}>
-                {overdue > 99 ? '99+' : overdue}
-              </span>
-            )}
-          </Link>
-          <Link to="/board" aria-current={tab === '/board' ? 'page' : undefined}>
-            Board
-          </Link>
-          <Link to="/spam" aria-current={tab === '/spam' ? 'page' : undefined}>
-            Spam
-          </Link>
-          <Link to={UNFILED_PATH} aria-current={tab === UNFILED_PATH ? 'page' : undefined}>
-            Email
-          </Link>
-        </nav>
-        <div className="topbar-actions">
-          <FunnelSwitcher isAdmin={user.role === 'admin'} />
-          <Link to="/leads/new" className="button-link new-lead" aria-label="New lead">
-            <PlusIcon />
-            <span className="new-lead-text">New lead</span>
-          </Link>
-          {!host.replacesAccountMenu && <AccountMenu user={user} onSignOut={onSignOut} />}
-          {host.slotRef !== null && <div ref={host.slotRef} className="host-slot" />}
-        </div>
-      </header>
-      <main>
-        {offerInstall && path !== '/install' && (
-          <p className="notice notice-warn install-banner">
-            <span>Add Philo to your Home Screen to open it full screen and get notifications.</span>
-            <Link to="/install">How</Link>
-            <button type="button" onClick={handleDismissInstall}>
-              Dismiss
-            </button>
-          </p>
-        )}
-        {screenFor(path, { user, onSignOut, onSessionExpired, onUserChanged })}
-      </main>
-    </div>
+          <nav className="topnav" aria-label="Sections">
+            <Link to="/" aria-current={tab === '/' ? 'page' : undefined}>
+              Leads
+            </Link>
+            <Link to={FOLLOW_UPS_PATH} aria-current={tab === FOLLOW_UPS_PATH ? 'page' : undefined}>
+              Follow-ups
+              {overdue !== undefined && overdue > 0 && (
+                <span className="badge" aria-label={`${overdue} overdue`}>
+                  {overdue > 99 ? '99+' : overdue}
+                </span>
+              )}
+            </Link>
+            <Link to="/board" aria-current={tab === '/board' ? 'page' : undefined}>
+              Board
+            </Link>
+            <Link to="/spam" aria-current={tab === '/spam' ? 'page' : undefined}>
+              Spam
+            </Link>
+            <Link to={UNFILED_PATH} aria-current={tab === UNFILED_PATH ? 'page' : undefined}>
+              Email
+            </Link>
+          </nav>
+          {/* Lead list screens portal the search box here (ol-design app bar). */}
+          <div className="topbar-search" ref={setSearchSlot} />
+          <div className="topbar-actions">
+            <FunnelSwitcher isAdmin={user.role === 'admin'} />
+            <Link to="/leads/new" className="button-link new-lead" aria-label="New lead">
+              <PlusIcon />
+              <span className="new-lead-text">New lead</span>
+            </Link>
+            {!host.replacesAccountMenu && <AccountMenu user={user} onSignOut={onSignOut} />}
+            {host.slotRef !== null && <div ref={host.slotRef} className="host-slot" />}
+          </div>
+        </header>
+        <main>
+          {offerInstall && path !== '/install' && (
+            <p className="notice notice-warn install-banner">
+              <span>Add Philo to your Home Screen to open it full screen and get notifications.</span>
+              <Link to="/install">How</Link>
+              <button type="button" onClick={handleDismissInstall}>
+                Dismiss
+              </button>
+            </p>
+          )}
+          {screenFor(path, { user, onSignOut, onSessionExpired, onUserChanged })}
+        </main>
+      </div>
+    </TopbarSearchSlotProvider>
   )
 }
