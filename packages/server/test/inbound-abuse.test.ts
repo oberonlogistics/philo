@@ -99,7 +99,7 @@ async function setup(
         if (arrived >= 2) releaseGate?.()
         await gate
       }
-      return false
+      return 'none' as const
     },
   })
   return { testApp, sender, user, port: receiver.port }
