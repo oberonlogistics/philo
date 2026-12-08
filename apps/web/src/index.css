@@ -420,15 +420,23 @@ main {
   border-bottom-color: var(--accent);
 }
 
-/* Lead search mounts here from LeadList (ol-design app bar). Empty when idle. */
-.topbar-search {
-  flex: 1 1 14rem;
+/* Right-hand tools: lead search (when the list mounts it), then Philo's actions,
+   then the shared chrome. Mirrors ol-design §5 (search first among the tools). */
+.topbar-tools {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
   min-width: 0;
-  max-width: 28rem;
+}
+
+/* Field-shaped control matching <ol-search-button>: 352×36, sunken surface. */
+.topbar-search {
+  flex: none;
+  width: min(352px, 34vw);
   display: flex;
   align-items: center;
   position: relative;
-  align-self: center;
 }
 
 .topbar-search:empty {
@@ -436,7 +444,6 @@ main {
 }
 
 .topbar-actions {
-  margin-left: auto;
   display: flex;
   align-items: center;
   gap: 0.625rem;
@@ -824,7 +831,7 @@ main {
   gap: 0.5rem;
 }
 
-/* Compact form for the app bar: one control height, label for screen readers. */
+/* App-bar form of the lead search: one shell like the shared chrome search button. */
 .lead-search--nav {
   flex: 1 1 auto;
   width: 100%;
@@ -832,7 +839,33 @@ main {
 }
 
 .lead-search--nav .lead-search-row {
+  box-sizing: border-box;
   align-items: center;
+  gap: 0.5rem;
+  height: 36px;
+  padding: 0 0.25rem 0 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-sunken);
+  color: var(--muted);
+}
+
+.lead-search--nav .lead-search-row:focus-within {
+  border-color: var(--accent);
+  outline: 3px solid var(--accent);
+  outline-offset: 0;
+}
+
+.lead-search--nav .lead-search-glyph {
+  display: grid;
+  flex: none;
+  place-items: center;
+  color: var(--muted);
+}
+
+.lead-search--nav .lead-search-glyph .icon {
+  width: 1rem;
+  height: 1rem;
 }
 
 .lead-search--nav .field-label {
@@ -847,28 +880,59 @@ main {
   border: 0;
 }
 
-.lead-search--nav .lead-search-help-toggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 2.25rem;
-  height: 2.25rem;
+.lead-search--nav .lead-search-field {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: block;
+}
+
+.lead-search--nav .lead-search-field input[type='search'] {
+  width: 100%;
+  min-height: 0;
+  height: 34px;
   padding: 0;
-  border: 1px solid var(--border);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.933rem; /* 14 px on Philo's 15 px root */
+  line-height: 1.3;
+}
+
+.lead-search--nav .lead-search-field input[type='search']:focus,
+.lead-search--nav .lead-search-field input[type='search']:focus-visible {
+  border: 0;
+  outline: none;
+}
+
+.lead-search--nav .lead-search-field input[type='search']::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+/* Quiet icon button inside the shell (ol-icon-btn), not a second bordered control. */
+.lead-search--nav .lead-search-help-toggle {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
   border-radius: var(--radius);
-  background: var(--surface);
+  background: transparent;
   color: var(--muted);
   cursor: pointer;
 }
 
 .lead-search--nav .lead-search-help-toggle:hover {
+  background: var(--surface-hover);
   color: var(--text);
-  border-color: var(--text);
 }
 
 .lead-search--nav .lead-search-help-toggle[aria-expanded='true'] {
-  color: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
 }
 
 .lead-search--nav .lead-search-help,
@@ -886,6 +950,13 @@ main {
   padding: 0.5rem;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
+}
+
+.lead-search--nav .lead-search-suggestions {
+  left: 0;
+  right: 0;
+  min-width: 0;
+  max-width: none;
 }
 
 .lead-search-row {
@@ -2213,14 +2284,21 @@ fieldset.field > legend {
     padding: 0.6rem 0.625rem;
   }
 
+  /* Tools unwrap so search can take the full second row under the tabs. */
+  .topbar-tools {
+    display: contents;
+  }
+
   .topbar-search {
     order: 2;
     flex: 0 0 100%;
+    width: auto;
     max-width: none;
     padding: 0.5rem 0 0.65rem;
   }
 
   .topbar-actions {
+    margin-left: auto;
     gap: 0.5rem;
   }
 

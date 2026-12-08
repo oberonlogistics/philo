@@ -19,11 +19,10 @@ cannot: this repository is public and common is private ([`oberon/AGENTS.md`](..
   colour roles on Philo's components, below). Common's `components.css` and `outsider.css` are not served by OL Auth,
   so Philo cannot load them.
 
-**Scope until Oberon Design v3.** Philo takes the shared colours, theme and chrome, not the shared sizes. It is a dense
-operational CRM on a fixed 15 px root with one compact control height (about 36 px), and v2.4's 40 px buttons, 44 px
-fields and 28 px headings made it bulkier and misaligned its forms. v3's 36 px unified
-control scale and its `components.css` replace this approach; until then `philo-ol.css` sets no size except the two
-app-bar actions.
+**Oberon Design v3 (draft on common `main`).** Philo takes the shared colours, theme and chrome. It is a dense
+operational CRM on a fixed 15 px root; v3's 36 px control scale is what the app bar's search and actions follow.
+`components.css` is still not served by OL Auth, so `philo-ol.css` keeps mapping Philo's own classes onto the guide
+rather than loading the shared component sheet.
 
 ## 2. What follows the guide
 
@@ -33,7 +32,7 @@ app-bar actions.
 | §2.2 theme | The `ol-theme` cookie under `themeDomain`, applied before the first paint by `philo-theme.js`, written by the chrome's menu ([`chrome.md`](chrome.md) §4). |
 | §2.3 type | Plus Jakarta Sans from `fonts.css`; headings in the heading colour at 700. Sizes stay Philo's (H1 20.6 px, a card's H2 14.3 px, body 15 px). |
 | §1.6 focus | One 3 px ring in the focus colour; a field shows the focus colour on its border instead of a second outline. |
-| §3.2 app bar (pattern B) | The 3 px green rule along its top, the current tab underlined in the link colour, the chrome at the right. The lead search box (ADR-0022) sits in the bar between the tabs and the actions, with a question-mark help glyph beside it instead of a labelled Filters button; help and chips drop under the bar. The funnel switcher and *New lead* are the guide's compact default button: 32 px, 12 px padding, the shared radius, 14 px at 600, a bordered surface (*New lead* opens a form, so it is not filled). On a phone *New lead* is a 32 px square and the search spans the full second row. |
+| §3.2 / §5 app bar (pattern B) | The 3 px green rule along its top, the current tab underlined in the link colour, the chrome at the right. The lead search box (ADR-0022) sits with the bar's right-hand tools (ol-design §5 order: search first), ahead of the funnel switcher and *New lead*: one field-shaped control matching `<ol-search-button>` (352×36, sunken surface, search glyph, quiet `?` for operators). Help and chips drop under the bar. The funnel switcher and *New lead* are the guide's default button at the 36 px control scale: control-edge border, shared radius, 14 px at 600, a bordered surface (*New lead* opens a form, so it is not filled). On a phone *New lead* is a 36 px square and the search spans the full second row. |
 | §4 buttons | A destructive action starts as quiet red text (*Delete lead…*, *Delete funnel*, each behind a confirmation) and only the step that confirms it (*Delete for good*) is filled red. Heights stay Philo's. |
 | §2.1 selected, §7.1 notices | The current settings section on the selected tint with a link-coloured edge; "That worked" in the good tone. |
 
@@ -43,8 +42,9 @@ app-bar actions.
   bottom bar below 900 px. Moving them is an upstream layout change; the second row keeps every tab one tap away.
 - **No logo chip.** The bar starts with the *Philo* wordmark. The guide's logo chip needs the brand logo, which this
   repository may carry only once it is public on the Oberon website (`oberon/AGENTS.md`).
-- **Control sizes.** Fields and buttons keep Philo's one height (35.75 px: 15 px text, 1.45 line height), so a field
-  and its button always line up; the guide's 40/44 px pair does not. v3's 36 px scale is the shared answer.
+- **Control sizes.** Page fields and buttons keep Philo's one height (35.75 px: 15 px text, 1.45 line height), so a
+  field and its button always line up. The app bar's search and actions use v3's 36 px control scale; the chrome's
+  own tools stay 40 px until chrome v2.
 - **The chrome's own tools** (app launcher, account pill) size in rem, so on Philo's 15 px root they draw at 37.5 px,
   not 40. The fix is in the chrome (v2.4.1, sizing that ignores the host's root), not here.
 - **Signed-out screens** keep Philo's centred card with the shared tokens and type, not the guide's §8 brand panel.

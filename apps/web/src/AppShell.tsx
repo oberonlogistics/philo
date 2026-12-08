@@ -288,16 +288,18 @@ export function AppShell({
               Email
             </Link>
           </nav>
-          {/* Lead list screens portal the search box here (ol-design app bar). */}
-          <div className="topbar-search" ref={setSearchSlot} />
-          <div className="topbar-actions">
-            <FunnelSwitcher isAdmin={user.role === 'admin'} />
-            <Link to="/leads/new" className="button-link new-lead" aria-label="New lead">
-              <PlusIcon />
-              <span className="new-lead-text">New lead</span>
-            </Link>
-            {!host.replacesAccountMenu && <AccountMenu user={user} onSignOut={onSignOut} />}
-            {host.slotRef !== null && <div ref={host.slotRef} className="host-slot" />}
+          {/* Shared tools at the right (ol-design §5): search, then Philo's actions, then the chrome. */}
+          <div className="topbar-tools">
+            <div className="topbar-search" ref={setSearchSlot} />
+            <div className="topbar-actions">
+              <FunnelSwitcher isAdmin={user.role === 'admin'} />
+              <Link to="/leads/new" className="button-link new-lead" aria-label="New lead">
+                <PlusIcon />
+                <span className="new-lead-text">New lead</span>
+              </Link>
+              {!host.replacesAccountMenu && <AccountMenu user={user} onSignOut={onSignOut} />}
+              {host.slotRef !== null && <div ref={host.slotRef} className="host-slot" />}
+            </div>
           </div>
         </header>
         <main>

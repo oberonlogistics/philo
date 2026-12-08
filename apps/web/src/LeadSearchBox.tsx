@@ -1,5 +1,5 @@
 import { useId, useRef, useState, type KeyboardEvent } from 'react'
-import { QuestionIcon } from './icons.tsx'
+import { QuestionIcon, SearchIcon } from './icons.tsx'
 import { OPERATOR_HELP, suggest, type SearchChip, type SearchContext, type SuggestionList } from './leadSearch.ts'
 
 export interface LeadSearchBoxProps {
@@ -90,6 +90,9 @@ export function LeadSearchBox({ value, onChange, context, chips, showErrors, onR
   return (
     <div className="lead-search lead-search--nav">
       <div className="lead-search-row">
+        <span className="lead-search-glyph" aria-hidden="true">
+          <SearchIcon />
+        </span>
         <label className="field lead-search-field">
           <span className="field-label">Search</span>
           <input

@@ -481,8 +481,8 @@ same contract, written from DESIGN §2.2 and tested in `oberon/web/test/philo-th
   edit for one colour.
 - **Components.** After the tokens, the file gives Philo's own components the shared colour roles (headings, commits,
   danger, focus ring, the app bar's green rule and current tab, the selected settings section, notices) and keeps
-  Philo's sizes, except the app bar's two actions at the guide's 32 px compact height. What it changes and where
-  Philo deliberately differs from the guide is in [`design.md`](design.md).
+  Philo's sizes, except the app bar's search (shared search-button look) and its two actions at the v3 36 px control
+  scale. What it changes and where Philo deliberately differs from the guide is in [`design.md`](design.md).
 - **Without `tokens.css`** (OL Auth down) every `--ol-*` read falls back: Philo's tokens to Philo's own value for the
   scheme, the components to Philo's tokens. The page keeps Philo's colours.
 
