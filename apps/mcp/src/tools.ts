@@ -6,6 +6,7 @@ import {
   CHECKLIST_RESULTS,
   CHECKLIST_STATUSES,
   CONTACT_KINDS,
+  CONVERSION_CONTACT_FIELDS,
   CONVERSION_PROVIDERS,
   MAX_CONVERSION_INTAKE_KEY_LENGTH,
   MAX_META_EVENT_NAME_LENGTH,
@@ -48,6 +49,8 @@ import {
   MAX_TIMER_HOURS,
   MAX_UTM_LENGTH,
   MAX_WEBHOOK_URL_LENGTH,
+  MAX_VIEW_NAME_LENGTH,
+  MAX_VIEW_QUERY_LENGTH,
   TEMPLATE_TRIGGERS,
   type FieldFilter,
   type PhiloClient,
@@ -131,16 +134,25 @@ async function call(key: string | null, request: () => Promise<unknown>): Promis
 }
 
 /**
- * Parsed the way the REST surface parses the same filter — `new Date(raw)`, so
- * `2026-01-01` and a full timestamp both work. Undefined means "no bound";
- * INVALID is a value that named a date and did not parse, which is refused
- * rather than dropped: a filter that quietly widens itself is how a quarantined
- * lead ends up in the funnel view.
+ * Parsed the way the REST surface parses the same filter. A bare `YYYY-MM-DD`
+ * goes through as written, so the API reads it as that whole day on the
+ * business's clock — inclusive at both ends, in its time zone. A full
+ * timestamp is read by `new Date(raw)`. Undefined means "no bound"; INVALID is
+ * a value that named a date and did not parse, which is refused rather than
+ * dropped: a filter that quietly widens itself is how a quarantined lead ends
+ * up in the funnel view.
  */
 const INVALID_DATE = Symbol('invalid_date')
 
-function parseDate(raw: string | undefined): Date | undefined | typeof INVALID_DATE {
+function parseDate(raw: string | undefined): string | Date | undefined | typeof INVALID_DATE {
   if (raw === undefined) return undefined
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw)
+  if (day !== null) {
+    const [year, month, date] = [Number(day[1]), Number(day[2]) - 1, Number(day[3])]
+    const check = new Date(Date.UTC(year, month, date))
+    const real = check.getUTCFullYear() === year && check.getUTCMonth() === month && check.getUTCDate() === date
+    return real ? raw : INVALID_DATE
+  }
   const date = new Date(raw)
   return Number.isNaN(date.getTime()) ? INVALID_DATE : date
 }
@@ -275,8 +287,20 @@ export function createMcpServer(philo: PhiloClient, role: Role): McpServer {
           .optional()
           .describe('Return the spam quarantine instead of the funnel. Defaults to false.'),
         search: z.string().max(MAX_SEARCH_LENGTH).optional().describe('Words to search for.'),
-        createdAfter: z.string().optional().describe('ISO date or timestamp, inclusive lower bound.'),
-        createdBefore: z.string().optional().describe('ISO date or timestamp, inclusive upper bound.'),
+        createdAfter: z
+          .string()
+          .optional()
+          .describe(
+            'Inclusive lower bound: YYYY-MM-DD for the start of that day on the business\'s clock ' +
+              '(its time zone setting), or a full ISO timestamp.',
+          ),
+        createdBefore: z
+          .string()
+          .optional()
+          .describe(
+            'Inclusive upper bound: YYYY-MM-DD for the end of that day on the business\'s clock ' +
+              '(its time zone setting), so the same day in both bounds is that whole day; or a full ISO timestamp.',
+          ),
         inStageOver: z
           .number()
           .int()
@@ -1390,6 +1414,8 @@ export const ADMIN_TOOLS: ReadonlySet<string> = new Set([
   'update_conversion_connection',
   'test_conversion_connection',
   'delete_conversion_connection',
+  'list_conversion_suppressions',
+  'delete_conversion_suppression',
 ])
 
 /**
@@ -1412,6 +1438,14 @@ const FUNNEL_SETTINGS = {
     .max(MAX_SETTINGS_NAME_LENGTH)
     .optional()
     .describe("Sender display name for this funnel's email. Empty inherits the instance's."),
+  fromAddress: z
+    .string()
+    .max(MAX_EMAIL_LENGTH)
+    .optional()
+    .describe(
+      "From address for this funnel's email. Empty inherits the instance's. The mail provider has to " +
+        'allow sending as it (a verified domain or an allowed send-as address).',
+    ),
   replyTo: z
     .string()
     .max(MAX_EMAIL_LENGTH)
@@ -1432,8 +1466,8 @@ function registerFunnelTools(server: McpServer, philo: PhiloClient): void {
       title: 'List funnels',
       description:
         "Every funnel: its name, whether it is the default, its sender settings, how many leads it " +
-        "holds, and its intake forms with the URL a website posts to. The mail server, From address " +
-        'and business name are instance-wide; a funnel overrides only what it names.',
+        "holds, and its intake forms with the URL a website posts to. The mail server and business " +
+        'name are instance-wide; a funnel overrides only the sender settings it names.',
       inputSchema: {},
       annotations: { readOnlyHint: true },
     },
@@ -1620,7 +1654,10 @@ const CONNECTION_SHAPE = {
       'Platform id type to the intake key in `fields` that holds it. Meta: lead_id (Instant Forms leadgen id), fbc. ' +
         'Google: gclid, gbraid, wbraid (also read from the lead\'s captured attribution).',
     ),
-  sendContact: z.boolean().optional().describe('Add SHA-256 hashes of email and phone. Default true.'),
+  contactFields: z
+    .array(z.enum(CONVERSION_CONTACT_FIELDS))
+    .optional()
+    .describe('Which contact identifiers go along, as SHA-256 hashes. Default ["email","phone"]; [] sends platform ids only.'),
   requirePlatformId: z
     .boolean()
     .optional()
@@ -1654,8 +1691,8 @@ function registerConversionTools(server: McpServer, philo: PhiloClient): void {
       title: 'Connect a funnel to an ad platform',
       description:
         'Adds a connection, always off. Once on, each lead entering a listed stage is sent to the platform ' +
-        'as its platform ids and SHA-256 hashes of email and phone; names, details and field values never ' +
-        'are. Hashed contact details are still personal data: confirm with the person before turning it on ' +
+        'once per event, as its platform ids and SHA-256 hashes of the identifiers in contactFields; names, ' +
+        'details and field values never are, and a lead on the opt-out list never is. Hashed contact details are still personal data: confirm with the person before turning it on ' +
         'with update_conversion_connection. Sent events cannot be taken back.',
       inputSchema: { funnelId: FUNNEL_ID, provider: z.enum(CONVERSION_PROVIDERS), ...CONNECTION_SHAPE },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
@@ -1706,5 +1743,123 @@ function registerConversionTools(server: McpServer, philo: PhiloClient): void {
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     },
     (args) => call('connections', () => philo.funnels.conversions.delete(args.funnelId, args.connectionId)),
+  )
+
+  server.registerTool(
+    'suppress_conversions',
+    {
+      title: 'Never share a person with ad platforms',
+      description:
+        'Puts an email, a phone, or a lead\'s own email and phone on the opt-out list (ADR-0023). No conversion ' +
+        'is sent for anyone matching it, on any connection, whatever their consent answer, and it outlives the ' +
+        'lead. Stored as hashes only. Use when someone asks not to be shared with ad platforms.',
+      inputSchema: {
+        leadId: LEAD_ID.optional().describe('Suppress this lead\'s email and phone. Leave email and phone out.'),
+        email: z.string().max(320).optional(),
+        phone: z.string().max(40).optional(),
+        countryCode: z
+          .string()
+          .max(5)
+          .optional()
+          .describe('Calling code for a phone written without +, when no connection has one, e.g. "1".'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+    (args) =>
+      call('suppressions', () =>
+        philo.conversionSuppressions.add(args as Parameters<typeof philo.conversionSuppressions.add>[0]),
+      ),
+  )
+
+  server.registerTool(
+    'list_conversion_suppressions',
+    {
+      title: 'List the ad-platform opt-out list',
+      description: 'The opt-out list: each entry\'s kind (email or phone), hash, who added it and when. Never the address itself.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    },
+    () => call('suppressions', () => philo.conversionSuppressions.list()),
+  )
+
+  server.registerTool(
+    'delete_conversion_suppression',
+    {
+      title: 'Remove an entry from the ad-platform opt-out list',
+      description: 'Lets conversions for that email or phone go again, from the next stage change. Answers the remaining entries.',
+      inputSchema: { suppressionId: z.number().int().positive().describe('From list_conversion_suppressions.') },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    },
+    (args) => call('suppressions', () => philo.conversionSuppressions.delete(args.suppressionId)),
+  )
+
+  // Saved views — ADR-0024. The query is the PWA's search syntax (ADR-0022),
+  // which only the PWA reads; these tools keep its user's tabs tidy.
+  const VIEW_FIELDS = {
+    name: z.string().min(1).max(MAX_VIEW_NAME_LENGTH).describe('The tab label.'),
+    query: z
+      .string()
+      .max(MAX_VIEW_QUERY_LENGTH)
+      .optional()
+      .describe(
+        'The lead list search box text, e.g. `stage:"Phone screen" no-contact:2d` or `next:overdue`. Empty is the ' +
+          'whole list. Without `funnel:` the view follows the funnel in view.',
+      ),
+    sort: z.enum(LEAD_SORTS).nullable().optional().describe('null or left out: newest first.'),
+    order: z.enum(['asc', 'desc']).nullable().optional().describe('Needs sort; null takes the sort\'s default.'),
+    shared: z.boolean().optional().describe('Shown to everyone; otherwise only to your user. Default false.'),
+  }
+  const VIEW_ID = z.number().int().positive().describe('From list_views.')
+
+  server.registerTool(
+    'list_views',
+    {
+      title: 'List saved views',
+      description:
+        'The saved views on the lead list your user sees: shared ones first, then their own. Each has a name, the ' +
+        'search box text (PWA syntax, not run here; use list_leads with the matching filters to read the leads), ' +
+        'an optional sort, and canEdit.',
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    },
+    () => call('views', () => philo.views.list()),
+  )
+
+  server.registerTool(
+    'create_view',
+    {
+      title: 'Save a view on the lead list',
+      description: 'Adds a one-click tab above the lead list. Personal unless shared is true.',
+      inputSchema: VIEW_FIELDS,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    (args) => call('view', () => philo.views.create(args)),
+  )
+
+  server.registerTool(
+    'update_view',
+    {
+      title: 'Change a saved view',
+      description:
+        'Changes what is given and keeps the rest. A shared view can be changed by the user who saved it or an ' +
+        'admin; only the user who saved it moves it between personal and shared.',
+      inputSchema: { viewId: VIEW_ID, ...VIEW_FIELDS, name: VIEW_FIELDS.name.optional() },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+    ({ viewId, ...input }) => call('view', () => philo.views.update(viewId, input)),
+  )
+
+  server.registerTool(
+    'delete_view',
+    {
+      title: 'Delete a saved view',
+      description: 'Removes the tab, for everyone if it is shared.',
+      inputSchema: { viewId: VIEW_ID },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    },
+    (args) => call(null, async () => {
+      await philo.views.delete(args.viewId)
+      return { deleted: true }
+    }),
   )
 }

@@ -179,7 +179,7 @@ Full rationale for the generality decision:
   ([ADR-0009](adr/0009-multiple-funnels.md)). Seeded with one Default row;
   more are created in settings, each born with the default stages, both
   templates and an intake form. Carries the funnel-scoped sender overrides
-  `from_name`, `reply_to` and `notify_recipients` (empty inherits the
+  `from_name`, `from_address`, `reply_to` and `notify_recipients` (empty inherits the
   instance's), and `approval` (`off` | `agents` | `everyone`, ADR-0019). The lowest-numbered funnel is the default, which every call
   that names no funnel acts on.
 - **`funnel_fields`** — a funnel's typed field definitions (ADR-0014): `id`,
@@ -225,6 +225,17 @@ Full rationale for the generality decision:
   [ADR-0011](adr/0011-webhook-auth-header.md)), `actor`, `created_at`,
   and the last delivery's `last_attempt_at`, `last_status`, `last_error`
   ([ADR-0010](adr/0010-change-feed-and-webhooks.md)).
+- **`conversion_sends`** — `connection_id`, `lead_id` (both cascade),
+  `event_name`, `sent_at` (null: in flight), `created_at`; primary key on the
+  first three. What each ad-platform connection already reported
+  ([ADR-0023](adr/0023-conversions-send-once-opt-outs.md)).
+- **`conversion_suppressions`** — `id`, `kind` (`email` | `phone`), `hash`
+  (SHA-256 hex), `actor`, `created_at`; unique on kind and hash. The ad opt-out
+  list: hashes only, no link to a lead (ADR-0023).
+- **`saved_views`** — `id`, `name`, `query` (the lead list's search box
+  text, never parsed by the server), `sort`, `sort_order`, `owner_id` (null:
+  shared; cascades), `created_by` (set null), `created_at`, `updated_at`
+  ([ADR-0024](adr/0024-saved-views-and-close-reason.md)).
 - **`users`** — `id`, `email`, `password_hash`, `name`, `external_subject`,
   `role` (`user` | `admin`; null is no access), `role_confirmed_at`,
   `disabled_at` ([ADR-0012](adr/0012-several-users-with-roles.md)),
@@ -270,7 +281,9 @@ whatever lead events it was delivered, details included. Deleting sends
 `lead.deleted` so a receiver can drop its own copy, and a delivery still
 waiting to retry is dropped rather than re-sending the deleted lead. The same
 holds for ad platforms (ADR-0015): conversions waiting to send or retry are
-dropped, and what a platform already received, hashed, stays with it.
+dropped, and what a platform already received, hashed, stays with it. The
+lead's send records go with it; an entry it put on the ad opt-out list stays,
+since it holds only hashes and exists to outlive the lead (ADR-0023).
 
 Gone from the tables is not gone from the file. Three things, all of them
 needed (measured: drop any one and the deleted values can still be read out of
@@ -327,7 +340,9 @@ DEPLOYMENT.md (Backup).
   `utmSource`, `utmMedium` and `utmCampaign`, exact and ignoring case.
   The PWA offers these and every other lead-list filter as operators in one
   search box, parsed into the same query parameters
-  ([ADR-0022](adr/0022-lead-search-operators.md)).
+  ([ADR-0022](adr/0022-lead-search-operators.md)), and keeps searches as
+  saved views, personal or shared, shown as tabs above the list
+  ([ADR-0024](adr/0024-saved-views-and-close-reason.md)).
   Philo cannot see the landing page, so the website captures these.
 - **Spam:** hidden honeypot field (`_hp`) + per-caller rate limit (in-process;
   single instance) + request size cap. Honeypot hits are **accepted with
@@ -367,6 +382,11 @@ Full rationale: [ADR-0004](adr/0004-push-best-effort-email-guaranteed.md).
   Add to Home Screen, request permission from a tap).
 - Subscriptions stored in `push_subscriptions`; pruned on 404/410. A new lead
   goes to every subscription of an account that has access (ADR-0012).
+  A password change, a used reset link and deactivation delete every
+  subscription the account holds, in the write that revokes its grants: a
+  device needs no credential to keep receiving leads, so one registered with
+  a stolen token would otherwise outlive it. The person's own browsers
+  register again on their next signed-in load.
   Each row is an outbound request to a URL a signed-in user chose, so rows
   are capped per account and per instance, at most a few sends are open at
   once across all leads, and each send has a hard deadline.
@@ -440,20 +460,37 @@ Full rationale: [ADR-0010](adr/0010-change-feed-and-webhooks.md).
 
 ## Conversion tracking
 
-Full rationale: [ADR-0015](adr/0015-conversion-tracking-integrations.md).
+Full rationale: [ADR-0015](adr/0015-conversion-tracking-integrations.md);
+send-once, the opt-out list and `contactFields` in
+[ADR-0023](adr/0023-conversions-send-once-opt-outs.md).
 
 - **A third consumer of the change feed**, in `packages/server/src/conversions`.
   A funnel's admin adds a connection to an ad platform account
   (`/funnels/{id}/conversions`), lists the stages to report, and turns it on.
   Each lead entering a listed stage, by any actor including a rule, becomes one
   conversion, gathered for 5 seconds per connection and sent in a batch.
+- **Once per lead, connection and event.** `conversion_sends` records
+  `(connection_id, lead_id, event_name)`: claimed when the conversion is
+  queued, stamped `sent_at` when it went, released when it finally fails or is
+  dropped (and at boot, for claims still unsent). A lead re-entering a stage, or
+  a second stage with the same event name, sends nothing. The event id is
+  stable: `philo-<lead id>-<16 hex of sha256("<connection id>:<event name>")>`.
+  Turning a connection on, back on, or adding a stage never backfills.
+- **The opt-out list** (`conversion_suppressions`, instance-wide): SHA-256 of
+  the email (core normalization plus the Gmail rule, always) or of the phone's
+  E.164 digits, with no link to a lead, so an entry outlives it. Checked first
+  for every connection, before consent, and again before each send and retry;
+  a match sends nothing at all. Anyone signed in adds (`POST
+  /conversions/suppressions` with `email`, `phone` + optional `countryCode`, or
+  `leadId`); admins list and remove. A local-format phone is hashed with each
+  `phoneCountryCode` the connections use.
 - **What may be read is fixed in the core** (`dispatch.ts`), not by adapters or
   settings: the platform's own ids from the intake keys the connection names,
   or else built by the adapter from a click id in `attribution` (Meta's `fbc`
   from `fbclid` and the time the lead was filed, ADR-0018),
   SHA-256 hashes of `leads.email` (trimmed, lowercased) and `leads.phone` (E.164
   digits; a number without `+` gets the connection's country code, or is not
-  sent), a hash of a per-instance salt and the lead id as the external id, and
+  sent), each only if the connection's `contactFields` lists it, a hash of a per-instance salt and the lead id as the external id, and
   the consent answer if a consent key is named. Names, `details`, typed field
   values, checklist answers, attachments, IP addresses and user agents are never
   sent. By default a lead without an id the platform issued is skipped.
@@ -508,7 +545,10 @@ Full rationale: [ADR-0015](adr/0015-conversion-tracking-integrations.md).
   dataset ID and token, tick the stages to report and name their events, set
   the intake keys for Meta's ids, and turn it on through a confirm that says
   what will be shared. It shows the last outcome and the counts, and a Test
-  button. The token field never shows the saved value.
+  button. The token field never shows the saved value. Email and Phone boxes
+  choose `contactFields`. Server settings, Ad opt-outs lists the opt-out list
+  (admins); a lead's page has a "Don't share with ad platforms" button
+  (everyone).
 - **Erasure** drops what is waiting for a deleted lead. What a platform already
   received stays there; none of these APIs can take an event back.
 
@@ -528,13 +568,16 @@ Full rationale: [ADR-0015](adr/0015-conversion-tracking-integrations.md).
   business address as before. The receiver (smtp-server, mailparser,
   mailauth; in process, off by default) accepts only `inbox@` and token
   addresses that name a lead, refusing the rest with 550 at RCPT; caps
-  connections (10), messages per sender per hour (30) and size (25 MB);
+  connections (10, half per connecting address), messages per connecting
+  address per hour (30, IPv6 by /64), unmatched queue (40) and size (25 MB);
   answers 250 only after the message is committed, 451 on a write failure.
   Matching: the token, then `In-Reply-To`/`References` against stored
   Message-IDs, else the review queue. A matched message writes
   `message_received` and moves `last_reply_at` (not for auto-replies);
   attachments become lead attachments under ADR-0008's limits. DMARC
-  failures are filed with an `unverified` flag. The review queue
+  failures are filed with an `unverified` flag, as is mail from a business
+  address that does not pass DMARC, which is never imported as a staff
+  forward (only a pass is trusted). The review queue
   (`GET /messages/unmatched`, `POST /messages/{id}/assign`,
   `DELETE /messages/{id}`, any user) keeps mail 30 days, with its
   attachments in `held_attachments` until it is assigned
@@ -562,10 +605,11 @@ Full rationale: [ADR-0015](adr/0015-conversion-tracking-integrations.md).
   `{{lead.fields.*}}`, `{{business.name}}`, `{{funnel.name}}`,
   `{{lead_url}}`. Each funnel has its own notify + ack pair, seeded with it.
 - **Instance-wide vs funnel-scoped** ([ADR-0009](adr/0009-multiple-funnels.md)).
-  The SMTP server and credentials, the From address and the business name are
-  the instance's. A funnel may override the From display name, the reply-to,
-  and who receives the new-lead notification (default: every active admin,
-  ADR-0012).
+  The SMTP server and credentials and the business name are the instance's.
+  A funnel may override the From display name, the From address (#157; the
+  provider must allow sending as it), the reply-to, and who receives the
+  new-lead notification (default: every active admin, ADR-0012). The
+  instance From address is still what makes email "configured".
 - **Triggers: lead creation** (notify owner + acknowledge submitter), and
   **stage emails a person sends** ([ADR-0019](adr/0019-two-way-email.md)).
   A funnel may keep one template per stage (`stage_changed:<stage id>`, none
@@ -778,7 +822,12 @@ MVP tool set:
 - **Conversion tracking:** `list_conversion_connections`,
   `create_conversion_connection`, `update_conversion_connection`,
   `test_conversion_connection`, `delete_conversion_connection` (ADR-0015; all
-  but the list admin-only)
+  but the list admin-only); the opt-out list: `suppress_conversions` (anyone),
+  `list_conversion_suppressions`, `delete_conversion_suppression` (admins,
+  ADR-0023)
+- **Saved views:** `list_views`, `create_view`, `update_view`, `delete_view`
+  (anyone; a shared view changes only by its creator or an admin, ADR-0024).
+  The query is the PWA's search text, which MCP does not run.
 - **Stages:** `list_stages`, `create_stage`, `update_stage` (rename,
   terminal flag), `reorder_stages` (whole funnel), `delete_stage` (empty,
   non-last stages only) — scoped by an optional `funnelId`

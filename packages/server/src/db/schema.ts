@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm'
-import { blob, check, index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
+import { blob, check, index, integer, primaryKey, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
 
 /**
  * Integer primary keys are rowid aliases, so they survive `VACUUM` — the
@@ -38,6 +38,11 @@ export const pipelines = sqliteTable('pipelines', {
   name: text('name').notNull(),
   /** From display name for this funnel's mail. Empty inherits `email.from_name`. */
   fromName: text('from_name').notNull().default(''),
+  /**
+   * From address for this funnel's mail. Empty inherits `email.from_address`.
+   * The provider has to allow sending as it — docs/EMAIL.md.
+   */
+  fromAddress: text('from_address').notNull().default(''),
   /** Where replies to this funnel's acknowledgment land. Empty inherits `email.reply_to`. */
   replyTo: text('reply_to').notNull().default(''),
   /** JSON array of addresses for the new-lead notification. Empty: everyone who can sign in. */
@@ -683,7 +688,8 @@ export const conversionConnections = sqliteTable(
     stageEvents: text('stage_events').notNull().default('[]'),
     /** JSON object: the adapter's id type to the intake key in `fields` that holds it. */
     clickIdKeys: text('click_id_keys').notNull().default('{}'),
-    sendContact: integer('send_contact', { mode: 'boolean' }).notNull().default(true),
+    /** JSON array of the contact identifiers sent, hashed: `"email"`, `"phone"` — ADR-0023. */
+    contactFields: text('contact_fields').notNull().default('["email","phone"]'),
     requirePlatformId: integer('require_platform_id', { mode: 'boolean' }).notNull().default(true),
     /** Intake key whose answer must be true for a lead to be sent. Empty: not checked. */
     consentKey: text('consent_key').notNull().default(''),
@@ -697,4 +703,67 @@ export const conversionConnections = sqliteTable(
     lastError: text('last_error'),
   },
   (table) => [uniqueIndex('conversion_connections_pipeline_provider_idx').on(table.pipelineId, table.provider)],
+)
+
+/**
+ * What each connection already reported — ADR-0023: one row per lead, event and
+ * connection, claimed when the conversion is queued and stamped when it went.
+ * A row whose `sent_at` is null is a send in flight.
+ */
+export const conversionSends = sqliteTable(
+  'conversion_sends',
+  {
+    connectionId: integer('connection_id')
+      .notNull()
+      .references(() => conversionConnections.id, { onDelete: 'cascade' }),
+    leadId: integer('lead_id')
+      .notNull()
+      .references(() => leads.id, { onDelete: 'cascade' }),
+    eventName: text('event_name').notNull(),
+    sentAt: timestamp('sent_at'),
+    createdAt: createdAt(),
+  },
+  (table) => [primaryKey({ columns: [table.connectionId, table.leadId, table.eventName] })],
+)
+
+/**
+ * People who asked not to be shared with ad platforms — ADR-0023. Hashes only,
+ * and no link to a lead, so an entry outlives the lead it came from.
+ */
+export const conversionSuppressions = sqliteTable(
+  'conversion_suppressions',
+  {
+    id: id(),
+    /** `email` or `phone`. */
+    kind: text('kind').notNull(),
+    /** SHA-256 hex of the normalized email or the E.164 digits. */
+    hash: text('hash').notNull(),
+    actor: text('actor').notNull(),
+    createdAt: createdAt(),
+  },
+  (table) => [uniqueIndex('conversion_suppressions_kind_hash_idx').on(table.kind, table.hash)],
+)
+
+/**
+ * A saved view on the lead list — ADR-0024: a name, a search string in the
+ * ADR-0022 syntax and an optional sort. The server stores the string and never
+ * parses it. `ownerId` null means shared; `createdBy` is who may change it
+ * besides an admin, and outlives a deleted user as null.
+ */
+export const savedViews = sqliteTable(
+  'saved_views',
+  {
+    id: id(),
+    name: text('name').notNull(),
+    query: text('query').notNull(),
+    /** A `GET /leads` sort key, or null for the list's default order. */
+    sort: text('sort'),
+    /** `asc` or `desc`; null takes the sort's own default. */
+    sortOrder: text('sort_order'),
+    ownerId: integer('owner_id').references(() => users.id, { onDelete: 'cascade' }),
+    createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (table) => [index('saved_views_owner_idx').on(table.ownerId)],
 )
