@@ -367,6 +367,11 @@ Full rationale: [ADR-0004](adr/0004-push-best-effort-email-guaranteed.md).
   Add to Home Screen, request permission from a tap).
 - Subscriptions stored in `push_subscriptions`; pruned on 404/410. A new lead
   goes to every subscription of an account that has access (ADR-0012).
+  A password change, a used reset link and deactivation delete every
+  subscription the account holds, in the write that revokes its grants: a
+  device needs no credential to keep receiving leads, so one registered with
+  a stolen token would otherwise outlive it. The person's own browsers
+  register again on their next signed-in load.
   Each row is an outbound request to a URL a signed-in user chose, so rows
   are capped per account and per instance, at most a few sends are open at
   once across all leads, and each send has a hard deadline.
