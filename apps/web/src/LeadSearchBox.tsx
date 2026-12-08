@@ -1,4 +1,5 @@
 import { useId, useRef, useState, type KeyboardEvent } from 'react'
+import { QuestionIcon } from './icons.tsx'
 import { OPERATOR_HELP, suggest, type SearchChip, type SearchContext, type SuggestionList } from './leadSearch.ts'
 
 export interface LeadSearchBoxProps {
@@ -87,7 +88,7 @@ export function LeadSearchBox({ value, onChange, context, chips, showErrors, onR
   const visibleChips = chips.filter((chip) => showErrors || chip.error === undefined)
 
   return (
-    <div className="lead-search">
+    <div className="lead-search lead-search--nav">
       <div className="lead-search-row">
         <label className="field lead-search-field">
           <span className="field-label">Search</span>
@@ -123,9 +124,11 @@ export function LeadSearchBox({ value, onChange, context, chips, showErrors, onR
           className="lead-search-help-toggle"
           aria-expanded={helpOpen}
           aria-controls={helpId}
+          aria-label="Search operators"
+          title="Search operators"
           onClick={() => setHelpOpen((previous) => !previous)}
         >
-          Filters
+          <QuestionIcon />
         </button>
         {open && (
           <ul className="lead-search-suggestions" id={listId} role="listbox" aria-label="Suggestions">

@@ -420,6 +420,21 @@ main {
   border-bottom-color: var(--accent);
 }
 
+/* Lead search mounts here from LeadList (ol-design app bar). Empty when idle. */
+.topbar-search {
+  flex: 1 1 14rem;
+  min-width: 0;
+  max-width: 28rem;
+  display: flex;
+  align-items: center;
+  position: relative;
+  align-self: center;
+}
+
+.topbar-search:empty {
+  display: none;
+}
+
 .topbar-actions {
   margin-left: auto;
   display: flex;
@@ -807,6 +822,70 @@ main {
   flex: 1 1 28rem;
   display: grid;
   gap: 0.5rem;
+}
+
+/* Compact form for the app bar: one control height, label for screen readers. */
+.lead-search--nav {
+  flex: 1 1 auto;
+  width: 100%;
+  gap: 0;
+}
+
+.lead-search--nav .lead-search-row {
+  align-items: center;
+}
+
+.lead-search--nav .field-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.lead-search--nav .lead-search-help-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.lead-search--nav .lead-search-help-toggle:hover {
+  color: var(--text);
+  border-color: var(--text);
+}
+
+.lead-search--nav .lead-search-help-toggle[aria-expanded='true'] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.lead-search--nav .lead-search-help,
+.lead-search--nav .lead-search-chips {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 0.35rem);
+  z-index: 40;
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+}
+
+.lead-search--nav .lead-search-chips {
+  padding: 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
 }
 
 .lead-search-row {
@@ -2132,6 +2211,13 @@ fieldset.field > legend {
 
   .topnav a {
     padding: 0.6rem 0.625rem;
+  }
+
+  .topbar-search {
+    order: 2;
+    flex: 0 0 100%;
+    max-width: none;
+    padding: 0.5rem 0 0.65rem;
   }
 
   .topbar-actions {

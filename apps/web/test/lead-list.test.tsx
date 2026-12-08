@@ -304,12 +304,12 @@ describe('LeadList', () => {
     expect(await screen.findByText('Stage: Contacted')).toBeDefined()
   })
 
-  it('lists the operators under Filters, and adds one when picked', async () => {
+  it('lists the operators under the help glyph, and adds one when picked', async () => {
     installFakeApi({ leads: leads() })
     render(<LeadList isSpam={false} onSessionExpired={vi.fn()} />)
     await screen.findByText('Sam Reyes')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Filters' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Search operators' }))
     fireEvent.click(screen.getByRole('button', { name: 'next:overdue' }))
     expect((searchBox() as HTMLInputElement).value).toBe('next:')
   })

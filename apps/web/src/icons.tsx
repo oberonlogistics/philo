@@ -89,6 +89,15 @@ export const SettingsIcon = () => (
   </Icon>
 )
 
+/** Question mark in a circle — help next to the lead search box. */
+export const QuestionIcon = () => (
+  <Icon>
+    <circle cx="8" cy="8" r="6.25" />
+    <path d="M6.2 6.1a1.9 1.9 0 0 1 3.5 1c0 1.2-1.8 1.5-1.8 2.7" />
+    <circle cx="8" cy="12" r="0.6" fill="currentColor" stroke="none" />
+  </Icon>
+)
+
 /** The app icon — public/favicon.svg — for the screens that come before the shell. */
 export const BrandMark = () => (
   <svg

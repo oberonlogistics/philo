@@ -19,6 +19,7 @@ import { Link } from './router.tsx'
 import { useResource, useSessionGuard } from './useResource.ts'
 import { funnelInView, removeToken, resolveSearch, tokenize, type SearchContext } from './leadSearch.ts'
 import { LeadSearchBox } from './LeadSearchBox.tsx'
+import { TopbarSearchPortal } from './TopbarSearchSlot.tsx'
 import { LeadViews, type CurrentSearch } from './LeadViews.tsx'
 import type { SavedView } from './api.ts'
 
@@ -305,7 +306,7 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
         />
       )}
 
-      <div className="toolbar lead-toolbar">
+      <TopbarSearchPortal>
         <LeadSearchBox
           value={searchInput}
           onChange={setSearchInput}
@@ -318,8 +319,10 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
             setSearchInput(next)
           }}
         />
+      </TopbarSearchPortal>
 
-        {!isSpam && (
+      {!isSpam && (
+        <div className="toolbar lead-toolbar">
           <label className="field">
             <span className="field-label">Sort</span>
             <select value={sortKey} onChange={(event) => setSortKey(event.target.value)}>
@@ -330,8 +333,8 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
               ))}
             </select>
           </label>
-        )}
-      </div>
+        </div>
+      )}
 
       {error !== undefined && (
         <p className="notice notice-error" role="alert">
