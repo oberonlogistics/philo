@@ -148,7 +148,9 @@ email and webhook tools are for admins):
   \`test_webhook\`, \`delete_webhook\`
 - Ad-platform conversion tracking: \`list_conversion_connections\`,
   \`create_conversion_connection\`, \`update_conversion_connection\`,
-  \`test_conversion_connection\`, \`delete_conversion_connection\`
+  \`test_conversion_connection\`, \`delete_conversion_connection\`;
+  the opt-out list: \`suppress_conversions\`,
+  \`list_conversion_suppressions\`, \`delete_conversion_suppression\`
 
 ## The REST surface
 
@@ -157,7 +159,8 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
 
 - GET /funnels, POST /funnels, GET /funnels/{id}, PATCH /funnels/{id},
   DELETE /funnels/{id} — intake flows, each with its forms' intake URLs and its
-  \`fromName\`, \`replyTo\` and \`notifyRecipients\` overrides (empty inherits),
+  \`fromName\`, \`fromAddress\`, \`replyTo\` and \`notifyRecipients\` overrides
+  (empty inherits; the mail provider has to allow sending as \`fromAddress\`),
   and \`approval\` (\`off\`, \`agents\` or \`everyone\`): email held for a
   person to approve. Only a person signed in to Philo changes \`approval\`.
   A funnel holding leads will not delete, and neither will the last one left.
@@ -204,6 +207,10 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   one names (409 \`checklist_item_in_use\`).
 - GET /leads — \`?funnel=&stage=&form=&spam=&search=&createdAfter=&createdBefore=&inStageOver=&noContactOver=&noReplyOver=&utmSource=&utmMedium=&utmCampaign=&sort=&order=&limit=&offset=\`.
   \`utmSource\`, \`utmMedium\` and \`utmCampaign\` match \`attribution\` exactly, ignoring case.
+  \`createdAfter\` and \`createdBefore\` are inclusive. Each takes a full ISO
+  timestamp, or \`YYYY-MM-DD\` for a whole day on the business's clock (its
+  time zone setting): the day's start for \`createdAfter\`, its end for
+  \`createdBefore\`, so the same day in both is that day.
   Newest first, with a total. \`limit\` defaults to 50, maximum 200. \`spam\`
   defaults to false, so the quarantine is opt-in. \`inStageOver\`,
   \`noContactOver\` and \`noReplyOver\` are whole hours (1 to 8760); a lead
@@ -260,7 +267,7 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
 - GET /leads/{id}/messages — the lead's emails, newest first:
   \`{"messages": [...], "nextBefore"}\`. Page with \`?limit=\` (1-100) and
   \`?before=<nextBefore>\`.
-  A message's \`flags\` may hold \`unverified\` (failed DMARC), \`unsplit\`
+  A message's \`flags\` may hold \`unverified\` (failed DMARC, or claims a business address without passing it), \`unsplit\`
   (a forward kept whole) or \`sensitive\` with \`id_number\`, \`birth_date\`
   or \`document\`: inbound mail that looks like it holds that. A label only;
   nothing is hidden.
@@ -334,9 +341,21 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   the \`url\` from POST .../{connectionId}/google/authorize in a browser.
   Created off; PATCH
   \`{"enabled": true}\` turns one on. A lead entering a listed stage is sent
-  as the platform's own ids and SHA-256 hashes of its email and phone, never
-  its name, details or field values, and by default only if it carries an id
-  the platform issued. The secret is never answered back.
+  once per event, as the platform's own ids and SHA-256 hashes of the
+  identifiers in \`contactFields\` (\`["email", "phone"]\` by default; \`[]\`
+  for ids only), never its name, details or field values, and by default only
+  if it carries an id the platform issued. The secret is never answered back.
+- GET /conversions/suppressions, POST, DELETE /conversions/suppressions/{id}
+  — the ad-platform opt-out list, hashes only. POST \`{"email": "..."}\`,
+  \`{"phone": "+1 ...", "countryCode": "1"}\` or \`{"leadId": n}\` (any
+  user); nobody matching it is ever sent, whatever their consent answer, and
+  entries outlive the lead. Listing and removing need an admin.
+- GET /views, POST, PATCH /views/{id}, DELETE /views/{id} — saved views on
+  the lead list (any user): \`{"name": "...", "query": "<search box text>",
+  "sort": "nextStep", "order": "asc", "shared": false}\`. GET answers the
+  shared views and the caller's own. The query is the PWA's search syntax,
+  stored and never run by the server. A shared view changes only by the user
+  who saved it or an admin.
 
 ## Changes, as they happen
 

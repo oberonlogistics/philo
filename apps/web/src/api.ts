@@ -10,6 +10,9 @@ import {
   MAX_STAGE_NAME_LENGTH,
   MAX_TEMPLATE_BODY_LENGTH,
   MAX_TEMPLATE_SUBJECT_LENGTH,
+  MAX_VIEW_NAME_LENGTH,
+  MAX_VIEW_QUERY_LENGTH,
+  MAX_VIEWS,
   MIN_PASSWORD_LENGTH,
   type Account,
   type AccountPatch,
@@ -63,6 +66,10 @@ import {
   type StageRecord,
   type WebhookDelivery,
   type WebhookRecord,
+  type ConversionSuppression,
+  type ConversionSuppressionInput,
+  type SavedView,
+  type SavedViewInput,
 } from '@philo/sdk'
 import { philo } from './client.ts'
 
@@ -86,6 +93,8 @@ export type {
   ConversionConnection,
   ConversionOutcome,
   ConversionProvider,
+  ConversionSuppression,
+  SavedView,
   NewLead,
   NewWebhookResult,
   WebhookDelivery,
@@ -183,6 +192,7 @@ export {
   MAX_TEMPLATE_SUBJECT_LENGTH,
   MAX_MESSAGE_BODY_LENGTH,
   MAX_MESSAGE_SUBJECT_LENGTH,
+  MAX_VIEW_NAME_LENGTH,
   MIN_PASSWORD_LENGTH,
 } from '@philo/sdk'
 
@@ -625,6 +635,7 @@ const FUNNEL_MESSAGES: Record<string, string> = {
   not_found: 'That funnel no longer exists. Reload to see the current list.',
   invalid_name: `A funnel needs a name of ${MAX_FUNNEL_NAME_LENGTH} characters or fewer.`,
   invalid_from_name: `A sender name has to fit within ${MAX_SETTINGS_NAME_LENGTH} characters.`,
+  invalid_from_address: 'The From address has to be a valid email address.',
   invalid_reply_to: 'The reply-to address has to be a valid email address.',
   invalid_notify_recipients: `List up to ${MAX_NOTIFY_RECIPIENTS} valid email addresses, one per line.`,
   too_many_funnels: 'That is as many funnels as one instance can hold.',
@@ -953,4 +964,68 @@ export function testConversionConnection(funnelId: number, connectionId: number)
 
 export function deleteConversionConnection(funnelId: number, connectionId: number): Promise<ConversionConnection[]> {
   return philo.funnels.conversions.delete(funnelId, connectionId)
+}
+
+const SUPPRESSION_MESSAGES: Record<string, string> = {
+  invalid_email: 'That does not look like an email address.',
+  invalid_phone: 'That does not look like a phone number. Include the country code, such as +1 650 555 1212.',
+  phone_needs_country_code: 'Write the number with its country code, such as +1 650 555 1212.',
+  invalid_phone_country_code: 'The country code is digits only, such as 1 or 44.',
+  nothing_to_suppress: 'Nothing to add: this lead has no email, and no phone with a country code.',
+  lead_not_found: 'That lead no longer exists.',
+  suppression_not_found: 'That entry has already been removed. Reload to see the current list.',
+}
+
+export function suppressionErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    const message = SUPPRESSION_MESSAGES[error.code]
+    if (message !== undefined) return message
+  }
+  return apiErrorMessage(error)
+}
+
+/** The ad-platform opt-out list — ADR-0023. Hashes only. */
+export function fetchSuppressions(signal?: AbortSignal): Promise<ConversionSuppression[]> {
+  return philo.conversionSuppressions.list(signal)
+}
+
+export function addSuppression(input: ConversionSuppressionInput): Promise<ConversionSuppression[]> {
+  return philo.conversionSuppressions.add(input)
+}
+
+export function deleteSuppression(id: number): Promise<ConversionSuppression[]> {
+  return philo.conversionSuppressions.delete(id)
+}
+
+const VIEW_MESSAGES: Record<string, string> = {
+  invalid_name: `Give the view a name of up to ${MAX_VIEW_NAME_LENGTH} characters.`,
+  invalid_query: `A saved search can be up to ${MAX_VIEW_QUERY_LENGTH} characters.`,
+  too_many_views: `That is the limit of ${MAX_VIEWS} views. Delete one first.`,
+  view_not_found: 'That view has been deleted. Reload to see the current list.',
+  view_forbidden: 'Only the person who saved this view, or an admin, can change it.',
+}
+
+export function viewErrorMessage(error: unknown): string {
+  if (error instanceof ApiError) {
+    const message = VIEW_MESSAGES[error.code]
+    if (message !== undefined) return message
+  }
+  return apiErrorMessage(error)
+}
+
+/** Saved views on the lead list — ADR-0024: shared first, then the user's own. */
+export function fetchViews(signal?: AbortSignal): Promise<SavedView[]> {
+  return philo.views.list(signal)
+}
+
+export function createView(input: SavedViewInput): Promise<SavedView> {
+  return philo.views.create(input)
+}
+
+export function updateView(id: number, input: Partial<SavedViewInput>): Promise<SavedView> {
+  return philo.views.update(id, input)
+}
+
+export function deleteView(id: number): Promise<void> {
+  return philo.views.delete(id)
 }
