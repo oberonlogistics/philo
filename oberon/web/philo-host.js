@@ -48,6 +48,13 @@
 
   /** One load of ol-chrome.js per page, shared by every mount; cleared on failure so a later mount can try again. */
   let pendingChrome = null
+  /**
+   * One silent getToken at a time for this page. The bell (notify:read) and the app switcher (auth:apps) both ask
+   * at mount; without a queue they open two hidden /oauth2/auth frames for the same client, and an IdP that keeps
+   * one login CSRF cookie per client (Hydra) rejects one with request_forbidden. Philo's extra-token helper then
+   * caches that as a refusal until the next sign-in (oberonlogistics/philo#53).
+   */
+  let tokenChain = Promise.resolve()
 
   function mappingCssUrl(current) {
     const src = current && typeof current.src === 'string' ? current.src : ''
@@ -244,18 +251,27 @@
     // 3. Configure the chrome before any element connects, so a reused chrome never draws the last session's
     //    cached account. Tokens only for OL Auth's API and Notify's resource, which are the operator's allow-list
     //    (PHILO_WEB_HOST_TOKEN_RESOURCES); Philo refuses anything else anyway. No prompt: OL Auth answers a first
-    //    silent request for a new audience only without one.
+    //    silent request for a new audience only without one. Asks share the page-level tokenChain so auth and
+    //    notify never run two silent flows at once.
     let live = true
     undo.push(() => {
       live = false
     })
-    const ask = async (request) => {
-      if (!live) return null
-      try {
-        return (await ctx.getToken(request)) || null
-      } catch {
-        return null
-      }
+    const ask = (request) => {
+      const result = tokenChain.then(async () => {
+        if (!live) return null
+        try {
+          return (await ctx.getToken(request)) || null
+        } catch {
+          return null
+        }
+      })
+      // Keep the chain moving after settle (including a throw that somehow escaped ask).
+      tokenChain = result.then(
+        () => undefined,
+        () => undefined,
+      )
+      return result
     }
     const getToken = async ({ audience } = {}) => {
       if (audience === 'auth') return ask({ resource: `${issuer}/api`, scope: AUTH_SCOPE })
