@@ -1372,7 +1372,10 @@ git show $REL3_COMMIT:package.json | grep '"version"'                           
 
 If the diff lists anything but `0022_lead_attribution.sql`, `0023_follow_up_digest.sql`, `0024_lead_messages.sql`,
 `0025_inbound_replies.sql`, `0026_approve_before_send.sql` and `0027_email_import.sql`, or the newest journal entry
-is not 0027's, stop: this section, its rehearsal and its rollback were written for exactly those.
+is not 0027's, stop: this section, its rehearsal and its rollback were written for exactly those. A later release
+that adds other migrations is covered by its own section below (for example "Release 5" for `ol-v0.10.0-1`), with
+its own cut-and-check, rehearsal and rollback. Follow that section instead; if the release you are deploying adds
+migrations and has no section here yet, stop and write one before the window.
 
 ### Release 3: as run on 2026-12-06
 
@@ -1567,3 +1570,248 @@ oberonlogistics-web `b7a7580` (2026-12-06), so this runbook has the version that
 date. It includes the careers page's title check (`check "$base/jobs.html" "Careers | Oberon Logistics"`). It only
 reads: `GET`s and a CORS preflight (`OPTIONS`) for each intake URL, no form post. The website repository's copy
 stays the one to run; refresh this copy when that one changes.
+
+## Release 5 (send-once conversions, per-funnel From, saved views, `ol-v0.10.0-1`)
+
+**Draft.** An image-only upgrade on top of release 4, with three data migrations, `0028`–`0030` (see "Release 5:
+the migrations it applies"). No env key, port or mount changes; the only setting that moves is the `?v=` bump. Like
+releases 2 and 3, the way back is a restore of the named pre-upgrade backup (DEPLOY.md §6 R2, "Otherwise" path;
+DEPLOY.md §7's "with one, §6 R2 applies"), not a reversal of a migration: `0029` drops
+`conversion_connections.send_contact`, which `ol-v0.9.0-1` still reads. Intake is down only while the container is
+swapped (45 s on 2026-12-07). This section records what ran on 2026-12-07; re-check it against the release's own
+commit before using it again.
+
+Release 4 (`ol-v0.9.0-1`, `ee73a64`, upstream v0.9.0) added no migrations and has no section here: it was an image
+swap and `?v=` bump that left the migration line at `28|1796583109691`.
+
+| | After release 4 | After release 5 |
+|---|---|---|
+| Image | `ol-v0.9.0-1` (`ee73a64`, `sha256:aae00fb6…`), version `0.9.0` | `ol-v0.10.0-1` (`a9e0a76`, `sha256:dfd04017…`), version `0.10.0` |
+| Data | 28 migrations (`28\|1796583109691`) | **The same volume**, migrated in place by `0028`–`0030` to 31 (`31\|1796695929911`) |
+| Conversions | `send_contact` on each connection | `contact_fields` per connection (`["email","phone"]` where `send_contact` was 1, `[]` where it was 0), plus a send-once ledger and an ad opt-out list |
+| MCP | 62 tools | 69 tools |
+| Health | `/version` reports `0.9.0` | `/version` reports `0.10.0` |
+
+### Release 5: cut and check the release
+
+`ol-v0.10.0-1` points at `a9e0a76` (fork PR #48, the sync of upstream v0.10.0, plus #49). From a checkout of the
+fork:
+
+```sh
+git fetch origin --tags
+REL5_COMMIT=$(git rev-parse ol-v0.10.0-1^{commit})                                    # a9e0a7600630…
+git merge-base --is-ancestor $REL5_COMMIT origin/main && echo on-main                     # on-main
+git diff --name-only ol-v0.9.0-1 $REL5_COMMIT -- 'packages/server/drizzle/*.sql'          # exactly 0028_funnel_from_address.sql … 0030_saved_views.sql (3 files)
+git ls-tree --name-only $REL5_COMMIT packages/server/drizzle/ | grep -c '\.sql$'           # 31
+git show $REL5_COMMIT:packages/server/drizzle/meta/_journal.json | grep -c '"when": 1796695929911'   # 1 (0030's, the newest)
+git show $REL5_COMMIT:package.json | grep '"version"'                                     # "version": "0.10.0"
+```
+
+If the diff lists anything but `0028_funnel_from_address.sql`, `0029_conversion_send_once.sql` and
+`0030_saved_views.sql`, or the newest journal entry is not 0030's, stop: this section, its rehearsal and its rollback
+were written for exactly those.
+
+### Release 5: as run on 2026-12-07
+
+All times ET. The working directory was a fresh `<working dir>` beside release 4's, set up like release 3's: `vars.sh` with `IMG` (the new tag and digest), `R4_IMG` (the running one), the helper image `H`,
+and `PRE='28|1796583109691'` / `POST='31|1796695929911'`; `wait.sh` and the identity env copied from release 4's.
+A small `fp.sh` hashes the config rows (webhooks, conversion connections, settings, funnels) so the run can show they
+didn't change without printing any value. Its `log.md` on the host is the record; real names, paths and addresses
+stay there, not here.
+
+- **Before the backup, the same evening:** the rehearsal on a copy passed every check below, the restore and an
+  `ol-v0.9.0-1` boot on it included. The copy was deleted straight after.
+- **Right before the swap:** upgrade step 1's backup: integrity `ok`, `28|1796583109691`, 34 leads, 0 attachments,
+  conversion connections `1|1`, 2 funnels, 1 webhook, 7 files hashed, `sha256sum -c` ok. A second copy was taken
+  off the host and verified against the same hashes.
+- **10:27:22–10:28:07 PM:** the swap, healthy after 45 s.
+- **After the swap:** the post-boot check and post-checks below all passed: `31|1796695929911`, config fingerprints
+  unchanged, `scripts/health-check.sh` 86 OK / 0 failed, 69 MCP tools. A throwaway funnel and lead (an internal
+  inbox, no consent key, no phone) got the acknowledgement and a delivered `send_message`, and an inbound reply on
+  the listener was threaded onto it; both were then deleted, leaving production at 34 leads and 2 funnels.
+
+### Release 5: the migrations it applies
+
+The first boot applies these in one transaction (§8 R2), so a failed
+boot leaves all of them or none. The `when` values are from `packages/server/drizzle/meta/_journal.json`.
+
+| Migration | `when` | What it does |
+|---|---|---|
+| `0028_funnel_from_address` | `1796693183756` | Adds `pipelines.from_address` (`''`, not null). Empty means the funnel keeps using the instance From address |
+| `0029_conversion_send_once` | `1796694977303` | Adds the empty `conversion_sends` table (the send-once ledger, keyed on connection, lead and event, cascading on either delete) and the empty `conversion_suppressions` table (the ad opt-out list: kind and hash, unique together). Adds `conversion_connections.contact_fields` (default `["email","phone"]`), sets it to `[]` where `send_contact` was 0 (ADR-0023), then **drops `send_contact`** |
+| `0030_saved_views` | `1796695929911` | Adds the empty `saved_views` table (owner and creator cascade / set null on user delete) and its owner index |
+
+Only 0029 rewrites existing rows, and only `conversion_connections`. A connection that sent contact hashes keeps
+sending both email and phone; one that sent none keeps sending none. No funnel gets a From address. Webhooks,
+settings and funnels are untouched.
+
+### Release 5: settings it adds or changes
+
+- **`PHILO_WEB_HOST_SCRIPT_URL`**: the `?v=` bump from `ol-v0.9.0-1` to `ol-v0.10.0-1`, in both
+  `philo-ol.env.public` and `philo-ol.env`, as in releases 2 and 3.
+- **`image:`** in `compose.yaml`: `"$R4_IMG"` → `"$IMG"`. Ports, mounts and the receiver's certificate are unchanged.
+- Nothing else. After the edit the key names are unchanged (compare names only, never values):
+
+```sh
+diff <(sed -E 's/=.*//' <deploy dir>/philo-ol.env.pre-r5) <(sed -E 's/=.*//' <deploy dir>/philo-ol.env) && echo "env keys unchanged"
+```
+
+Changes after the upgrade are product settings, made in the UI, not part of the release: unticking Phone on the Meta
+connection's Ad tracking screen, or setting a funnel's From address (which needs the outbound relay allowed to send as
+that address). Neither was changed on 2026-12-07.
+
+### Release 5: rehearse on a copy
+
+Release 3's rehearsal, with release 5's `vars.sh`. The copy is scrubbed before its first boot so it can't send mail,
+push, call a webhook or send a conversion: `DELETE FROM settings WHERE key LIKE 'email.%'; DELETE FROM
+push_subscriptions; DELETE FROM webhooks; UPDATE conversion_connections SET enabled=0;`. The copy runs as
+`philo-scratch` on its own volume (the run checks that its mountpoint isn't the data volume's) on `<scratch port>`,
+with no listener (release 5 doesn't change it).
+
+1. **Before the first boot:** take an online backup of production into the working directory and copy it onto the
+   scratch volume. Write down `conversion_connections` as `count|enabled|send_contact` (C0) before the scrub, then
+   after it: `PRAGMA integrity_check` is `ok`, the migration line is `28|1796583109691`, and **U0** (users), **L0**
+   (leads), **F0** (funnels), **M0** (`lead_messages`) and the config fingerprints (conversions, settings, funnels).
+2. **Boot `"$IMG"`.** The wait reports `running healthy`; `curl /version` on the scratch port says `0.10.0`.
+3. **After stopping it**, 0028–0030 have applied and nothing else changed:
+   - `SELECT count(*)||'|'||max(created_at) FROM __drizzle_migrations` is `31|1796695929911`;
+   - `SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('conversion_sends','conversion_suppressions','saved_views')`
+     is 3, and all three have 0 rows;
+   - `pipelines.from_address` exists, and `SELECT count(*) FROM pipelines WHERE from_address<>''` is 0;
+   - `conversion_connections` has `contact_fields` and no `send_contact` (`0|1`), and the number of connections
+     with `contact_fields='["email","phone"]'` equals C0's `send_contact` sum;
+   - the conversion, settings and funnel fingerprints match step 1's;
+   - U0, L0, F0 and M0 are unchanged; `PRAGMA integrity_check` is `ok` and `PRAGMA foreign_key_check` prints nothing.
+4. **The restore works:** restore the copy from the step 1 backup, scrub it again, boot `"$R4_IMG"`, and after
+   stopping it the migration line is `28|1796583109691`, `send_contact` is back on `conversion_connections` and
+   `PRAGMA integrity_check` is `ok`.
+5. **Delete the copy**, its volume and the rehearsal backup straight away.
+
+Any check in steps 1, 3 and 4 failing is a stop. All of them passed on 2026-12-07, before the backup and swap.
+
+### Release 5: the upgrade
+
+1. **Back up to a named file and verify it, right before the swap:** release 3's upgrade step 1 with `prerelease5`
+   and `philo-prerelease5.db`, reading the backup with `file:…?immutable=1`. Copy both key files,
+   `compose.yaml`, `philo-ol.env.public`, `philo-ol.env` and `<deploy dir>/philo.env` beside it, hash all seven files
+   into `prerelease5.sha256` and run `sha256sum -c`. Expect `ok`, `28|1796583109691`, then the lead, attachment,
+   conversion (`count|enabled`), funnel, webhook and `lead_messages` counts. Save the config fingerprints as
+   `fp.pre`. No backup, or any check failing, is a stop. Keep a verified copy off the host as well.
+2. **Swap the container** (Compose launch). Check that production runs `"$R4_IMG"` and that both images are
+   present. Keep `compose.yaml.r4`, `philo-ol.env.public.pre-r5` and `philo-ol.env.pre-r5` beside the originals,
+   with owner-only perms and their times kept. Edit `image:` to `"$IMG"`, make the `?v=` bump, confirm the env key
+   names are unchanged and that only the `image:` line differs from `compose.yaml.r4`, and run
+   `docker-compose -p philo -f compose.yaml up -d`. Then the bounded wait (240 s). If the wait fails, go straight
+   to the rollback below.
+3. **The post-boot check**, read-only with the helper, against the files and the database:
+   - the migration line is **`31|1796695929911`**, `PRAGMA integrity_check` is `ok` and `PRAGMA foreign_key_check`
+     prints nothing;
+   - the config fingerprints match `fp.pre` (webhooks, conversion connections, settings, funnels), so the **Meta
+     connection** (still enabled, same consent key, `contact_fields` as mapped by 0029), **webhook 1**, the
+     **instance From settings** and the **reply domain** are unchanged;
+   - no funnel has a `from_address`, and `conversion_sends`, `conversion_suppressions` and `saved_views` are empty;
+   - the lead, funnel, user, webhook and `lead_messages` counts match the backup's;
+   - the boot lines (identity, notify, MCP, web host, replies, email, conversions) look as before, and
+     `ss -ltn` still shows `<internal IP>:25`.
+
+   Anything else goes to the rollback.
+4. **Post-checks:**
+   - `GET /version` reports `0.10.0` (DEPLOY.md §7: it shows the upstream version, not the fork tag);
+   - `scripts/health-check.sh` at 0 failures (86 OK on 2026-12-07);
+   - sign-in redirects (`302`) to OL Auth with no `invalid_scope`; `/mcp` answers `401` with its protected-resource
+     metadata; the image registers **69 MCP tools** (62 in `ol-v0.9.0-1`);
+   - both intake forms answer `204` to the preflight and `422` to an empty post;
+   - **inbound email**: STARTTLS on `<internal IP>:25` offers the receiver's own certificate (same fingerprint as
+     before), and a reply to the throwaway lead lands on its thread;
+   - a throwaway funnel and lead on an internal inbox, with no consent key and no phone, get the acknowledgement and
+     a delivered `send_message`; `conversion_sends` stays 0. Never use a real applicant. Delete the test lead and
+     funnel afterwards and check the counts are back to the backup's;
+   - the container log has no errors since the start.
+
+### Release 5: rollback
+
+DEPLOY.md §6 R2's restore path, as release 3's rollback: no hand reversal of `0029` (which drops
+`send_contact`) was written or rehearsed, so the way back is the named backup.
+
+1. Stop Philo (`docker-compose -p philo -f compose.yaml stop`), so there is one writer.
+2. Move the release-5 database aside, unread, to a `failed-r5/` directory on the data volume. Keep it: it holds any
+   leads, replies and edits made after the backup.
+3. Copy `prerelease5/philo-prerelease5.db` in as `philo.db` (check it with `immutable=1` first), and fix ownership
+   for the container user. The key files on the volume didn't change; restore them from `prerelease5/` only if they
+   did.
+4. Put back `compose.yaml.r4`, `philo-ol.env.public.pre-r5` and `philo-ol.env.pre-r5` (times kept), run
+   `docker-compose -p philo -f compose.yaml up -d` and wait for healthy on `"$R4_IMG"`.
+5. Re-run the post-checks: the migration line is `28|1796583109691`, `/version` reports `0.9.0`,
+   `scripts/health-check.sh` at 0 failures, sign-in, one test lead on an internal inbox.
+
+Leads and replies that arrived after the backup are lost from the restored database; carry them over from
+`failed-r5/` by hand as DEPLOY.md §6 R2 describes (there is no merge tool). On 2026-12-07 the restore and an
+`ol-v0.9.0-1` boot on it were **rehearsed on a copy** (step 4 above) before the window; a production rollback of
+release 5 has not been run. The swap script carried this rollback inline for a failed wait; it wasn't needed.
+
+Keep `prerelease5/` (on the host and off it) and the `.r4` / `.pre-r5` files until the next release has run cleanly.
+
+## Release 6 (lead search chrome, `ol-v0.10.0-2`, image only)
+
+**Draft.** `ol-v0.10.0-2` points at `3c84322` (fork PR #50, lead search aligned with the ol-design v3 chrome). Its diff
+from `ol-v0.10.0-1` touches only `apps/web/`, `oberon/web/` and `oberon/docs/`: **no migrations** and no server, env or
+compose changes beyond the image and `?v=`. The version stays `0.10.0`, so `/version` doesn't change (DEPLOY.md §7), and
+the migration line stays `31|1796695929911`. Because nothing migrates, rollback is DEPLOY.md §7's "without a
+migration" path: put back the previous compose and env files, with no database restore.
+
+| | After release 5 | After release 6 |
+|---|---|---|
+| Image | `ol-v0.10.0-1` (`a9e0a76`, `sha256:dfd04017…`) | `ol-v0.10.0-2` (`3c84322`, `sha256:e8846312b8f9e55c6dff3152a167dc36cf26c6030265053e591ae96867e4c1ea`), version `0.10.0` |
+| Data | `31\|1796695929911` | Unchanged |
+| Env | `?v=ol-v0.10.0-1` | `?v=ol-v0.10.0-2`; key names unchanged |
+
+### Release 6: cut and check the release
+
+```sh
+git fetch origin --tags
+REL6_COMMIT=$(git rev-parse ol-v0.10.0-2^{commit})                                    # 3c84322d3c61…
+git merge-base --is-ancestor $REL6_COMMIT origin/main && echo on-main                     # on-main
+git diff --name-only ol-v0.10.0-1 $REL6_COMMIT -- 'packages/server/drizzle/'              # nothing
+git show $REL6_COMMIT:package.json | grep '"version"'                                     # "version": "0.10.0"
+```
+
+If the drizzle diff lists anything, stop: this is not an image-only release, and it needs a section with a rehearsal
+and a restore rollback like release 5's.
+
+### Release 6: as run on 2026-12-09
+
+All times ET. A fresh `<working dir>` beside release 5's, with `vars.sh` holding `IMG` (the new tag and digest),
+`R5_IMG` (the running one), the helper image `H` and `PRE='31|1796695929911'`; `wait.sh`, the identity env and
+`fp.sh` were carried over. Its `log.md` on the host is the record.
+
+- **Before the swap:** backup `prerelease6/` (integrity `ok`, `31|1796695929911`, 37 leads, 1 attachment,
+  conversions `1|1`, 2 funnels, 1 webhook, 7 files hashed, `sha256sum -c` ok), plus a verified copy off the host.
+  Config fingerprints saved as `fp.pre`.
+- **1:08:17–1:09:00 PM:** the swap, about 43 s down.
+- **After:** migration line, integrity and FK unchanged; config fingerprints unchanged (Meta connection, webhook 1,
+  settings including the instance From and reply domain, funnels); `/version` `0.10.0`; `scripts/health-check.sh`
+  86 OK / 0 failed; 69 MCP tools; `/mcp` `401` with its protected-resource metadata; the host script answers with
+  the new `?v=`; the receiver's certificate and `<internal IP>:25` intact; 0 log errors; 37 leads, 2 funnels.
+- **No smoke test** (no throwaway funnel or lead): the change touched only the web UI, so no data was created.
+
+### Release 6: the upgrade
+
+1. **Back up** as in release 5's step 1, with `prerelease6` and `philo-prerelease6.db` (seven files hashed into
+   `prerelease6.sha256`), and save `fp.pre`. The rollback below doesn't need it; it's there in case something
+   unexpected touched the data.
+2. **Keep the previous files**, owner-only, times kept. The pattern is `compose.yaml.r<previous release>` and
+   `<env file>.pre-r<this release>`; for release 6 that is `compose.yaml.r5`, `philo-ol.env.public.pre-r6` and
+   `philo-ol.env.pre-r6`.
+3. **Edit** `image:` to `"$IMG"`, and bump `?v=` in `PHILO_WEB_HOST_SCRIPT_URL` from `ol-v0.10.0-1` to `ol-v0.10.0-2`
+   in both env files. Check that the env key names are unchanged and that `compose.yaml` differs from
+   `compose.yaml.r5` only in the `image:` line (2 changed lines in the diff).
+4. **Swap:** `docker-compose -p philo -f compose.yaml up -d`, then the bounded wait (240 s).
+5. **Checks:** the "After" list above. Anything wrong goes to the rollback.
+
+### Release 6: rollback (no database restore)
+
+Neither image adds a migration, so `ol-v0.10.0-1` runs on the same database. Put back `compose.yaml.r5`,
+`philo-ol.env.public.pre-r6` and `philo-ol.env.pre-r6` (times kept), run `docker-compose -p philo -f compose.yaml up -d`
+and wait for healthy on `"$R5_IMG"`. Nothing is restored, so no lead is lost. Then re-run the checks with `?v=ol-v0.10.0-1`.
+Keep `prerelease6/` for the case where the data itself turns out to be damaged; restoring it is release 5's restore
+path and loses anything written after the backup.
