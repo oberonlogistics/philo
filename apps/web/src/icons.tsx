@@ -89,7 +89,15 @@ export const SettingsIcon = () => (
   </Icon>
 )
 
-/** Question mark in a circle — help next to the lead search box. */
+/** Magnifying glass — lead search in the app bar (matches the shared chrome search). */
+export const SearchIcon = () => (
+  <Icon>
+    <circle cx="7" cy="7" r="4.25" />
+    <path d="m13 13-3.2-3.2" />
+  </Icon>
+)
+
+/** Question mark in a circle — operators help beside the lead search box. */
 export const QuestionIcon = () => (
   <Icon>
     <circle cx="8" cy="8" r="6.25" />

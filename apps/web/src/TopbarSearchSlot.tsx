@@ -2,9 +2,9 @@ import { createContext, useContext, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 
 /**
- * A mount point in the app bar for the lead search box (ol-design app bar,
- * pattern B). Lead list screens portal into it so the box sits with the tabs
- * rather than in the page toolbar.
+ * A mount point in the app bar for the lead search box (ol-design §3.2 / §5).
+ * Lead list screens portal into it so the box sits with the bar's right-hand
+ * tools, ahead of the funnel switcher and New lead.
  */
 const TopbarSearchSlotContext = createContext<HTMLElement | null>(null)
 

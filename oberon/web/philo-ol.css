@@ -12,7 +12,7 @@
  *    the action colour, the danger tones, the 3 px focus ring, the 3 px green rule on the app bar and the current tab
  *    in the link colour. Philo keeps its own sizes, spacing and 15 px root: its controls are one compact height, and
  *    the shared 40/44 px scale would make them taller than the dense screens they sit on. The one exception is the
- *    app bar, where the funnel switcher and New lead are the guide's 32 px compact default buttons.
+ *    app bar, where search matches `<ol-search-button>` and the funnel / New lead actions use the 36 px control scale.
  *
  * Nothing here is copied from oberonlogistics-common; the values are the guide's, read through its tokens.
  */
@@ -186,17 +186,43 @@ button.danger[type='button']:hover:not(:disabled) {
 }
 
 /*
- * The funnel switcher and New lead are the app bar's two actions: one geometry, the guide's compact default button
- * (§4, 32 px in headers). New lead opens a form, so it is a default button, not a filled commit. In px: Philo's root is
- * a fixed 15 px, so rem would miss the guide's numbers.
+ * App-bar search (DESIGN §5 `<ol-search-button>` look): 352×36, sunken fill, control-edge. The lead list portals the
+ * real ADR-0022 input into `.topbar-search`; this only paints the shell when OL tokens are loaded.
+ */
+.lead-search--nav .lead-search-row {
+  border-color: var(--ol-color-control-edge, var(--border));
+  border-radius: var(--ol-radius, var(--radius));
+  background: var(--ol-color-surface-2, var(--surface-sunken));
+  color: var(--ol-color-muted, var(--muted));
+}
+
+.lead-search--nav .lead-search-row:focus-within {
+  border-color: var(--ol-color-focus, var(--accent));
+  outline-color: var(--ol-color-focus, var(--accent));
+}
+
+.lead-search--nav .lead-search-help-toggle:hover {
+  background: var(--ol-color-surface-hover, var(--surface-hover));
+  color: var(--ol-color-heading, var(--text));
+}
+
+.lead-search--nav .lead-search-help-toggle[aria-expanded='true'] {
+  background: var(--ol-color-primary-soft, var(--accent-soft));
+  color: var(--ol-color-heading, var(--text));
+}
+
+/*
+ * The funnel switcher and New lead are the app bar's actions: one geometry at the v3 36 px control scale (§2.7 / §4).
+ * New lead opens a form, so it is a default button, not a filled commit. In px: Philo's root is a fixed 15 px, so rem
+ * would miss the guide's numbers. Control edges use `--ol-color-control-edge` (WCAG 1.4.11).
  */
 .switcher-trigger,
 a.new-lead {
   box-sizing: border-box;
   gap: 6px;
-  min-height: 32px;
-  padding: 0 12px;
-  border: 1px solid var(--ol-color-border-strong, var(--border-strong));
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--ol-color-control-edge, var(--border-strong));
   border-radius: var(--ol-radius, var(--radius));
   background: var(--ol-color-surface, var(--surface));
   color: var(--ol-color-text, var(--text));
@@ -207,8 +233,8 @@ a.new-lead {
 
 .switcher-trigger:hover:not(:disabled),
 a.new-lead:hover {
-  background: var(--ol-color-surface-2, var(--surface-hover));
-  border-color: var(--ol-color-border-strong, var(--border-strong));
+  background: var(--ol-color-surface-hover, var(--surface-hover));
+  border-color: var(--ol-color-control-edge, var(--border-strong));
   filter: none;
 }
 
@@ -237,10 +263,10 @@ ol-account-menu > a[slot='item'] {
     box-shadow: inset 0 -2px 0 var(--ol-color-link, var(--accent));
   }
 
-  /* Icon only on a phone: a 32 px square, the height of the switcher beside it. */
+  /* Icon only on a phone: a 36 px square, the height of the switcher beside it. */
   a.new-lead {
     justify-content: center;
-    min-width: 32px;
+    min-width: 36px;
     padding: 0;
   }
 }

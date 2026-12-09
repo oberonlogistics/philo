@@ -119,15 +119,22 @@ describe('philo-ol.css', () => {
     }
   })
 
-  it('gives the funnel switcher and New lead one compact 32 px geometry, New lead a default button', () => {
+  it('gives the funnel switcher and New lead one 36 px geometry, New lead a default button', () => {
     const bar = declarations(componentRules(), isAppBar)
-    expect(bar.get('min-height')).toBe('32px')
+    expect(bar.get('min-height')).toBe('36px')
     for (const property of ['box-sizing', 'padding', 'border', 'border-radius', 'background', 'font-size', 'font-weight', 'line-height']) {
       expect(bar.get(property), property).toBeDefined()
     }
     expect(bar.get('background')).toMatch(/^var\(--ol-color-surface,/)
+    expect(bar.get('border')).toMatch(/--ol-color-control-edge/)
     const fills = componentRules().filter(([selector, body]) => /new-lead|button-link/.test(selector) && /--ol-color-action/.test(body))
     expect(fills).toEqual([])
+  })
+
+  it('paints the lead search shell like the shared search button (sunken, control-edge)', () => {
+    const shell = declarations(componentRules(), (selector) => selector === '.lead-search--nav .lead-search-row')
+    expect(shell.get('background')).toMatch(/^var\(--ol-color-surface-2,/)
+    expect(shell.get('border-color')).toMatch(/--ol-color-control-edge/)
   })
 
   it('keeps New lead a square of the same height on a phone, with a selector that outranks a.button-link', () => {
