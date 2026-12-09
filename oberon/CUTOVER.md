@@ -1815,3 +1815,193 @@ Neither image adds a migration, so `ol-v0.10.0-1` runs on the same database. Put
 and wait for healthy on `"$R5_IMG"`. Nothing is restored, so no lead is lost. Then re-run the checks with `?v=ol-v0.10.0-1`.
 Keep `prerelease6/` for the case where the data itself turns out to be damaged; restoring it is release 5's restore
 path and loses anything written after the backup.
+
+## Release 7 (stage ask-field, MCP skills, silent-token fixes, `ol-v0.11.0-1`)
+
+**Draft.** `ol-v0.11.0-1` points at `5491b30` (fork PR #55, the sync of upstream v0.11.0, plus fork PR #54). It adds
+**one migration**, `0031_stage_ask_field` (see "Release 7: the migrations it applies"), so it is not image-only and
+release 6's procedure doesn't cover it. No env key, port or mount changes; the only setting that moves is the `?v=`
+bump. The Dockerfile gains one line that copies `apps/mcp/skills/` into the image (ADR-0025). `0031` only adds a
+nullable column, and `ol-v0.10.0-2` was rehearsed booting on a restored pre-upgrade copy. Even so, the way back is
+release 5's: a restore of the named pre-upgrade backup (DEPLOY.md §6 R2, "Otherwise" path; DEPLOY.md §7's "with one,
+§6 R2 applies"), not a reversal of the migration. This section records the rehearsal run on 2026-12-09; re-check it
+against the release's own commit before using it again.
+
+What the release changes for people:
+
+- **The PWA** (staff only): a stage can name one typed field of its funnel that the PWA asks for when a person moves
+  a lead in (ADR-0024; on a terminal stage, the close reason). It's skippable, and never asked of a rule, the API or
+  an agent. Typed-field choice filters take a value or a label (#168), `after:` / `before:` read the business clock
+  (#169), and the funnel switcher counts only listed leads (#166).
+- **MCP:** five workflow skills served over the MCP Skills extension (#171). The tool list is unchanged.
+- **Silent tokens** (oberonlogistics/philo#53): the host script's silent `getToken` asks share one page-level queue
+  (fork PR #54), and Philo's extra-token helper runs its hidden frames one at a time and no longer keeps
+  `request_forbidden`, `server_error` or `temporarily_unavailable` as refusals (#167).
+- **Applicants, Meta and outbound mail:** nothing changes. Intake, the acknowledgement, conversions and the From
+  settings are untouched.
+
+| | After release 6 | After release 7 |
+|---|---|---|
+| Image | `ol-v0.10.0-2` (`3c84322`, `sha256:e8846312…`), version `0.10.0` | `ol-v0.11.0-1` (`5491b30`, `sha256:7cea935aba2d18d2ad821459cfebff2c426473cef71c06bf8ece72bca77cb4db`), version `0.11.0` |
+| Data | 31 migrations (`31\|1796695929911`) | **The same volume**, migrated in place by `0031` to 32 (`32\|1796848684552`) |
+| Stages | no `ask_field_id` | `stages.ask_field_id`, null on every existing stage |
+| Env | `?v=ol-v0.10.0-2` | `?v=ol-v0.11.0-1`; key names unchanged |
+| MCP | 69 tools | **69 tools** (the same names), plus 5 skills in `apps/mcp/skills/` |
+| Health | `/version` reports `0.10.0` | `/version` reports `0.11.0` |
+
+### Release 7: cut and check the release
+
+From a checkout of the fork:
+
+```sh
+git fetch origin --tags
+REL7_COMMIT=$(git rev-parse ol-v0.11.0-1^{commit})                                    # 5491b3010ecd…
+git merge-base --is-ancestor $REL7_COMMIT origin/main && echo on-main                     # on-main
+git diff --name-only ol-v0.10.0-2 $REL7_COMMIT -- 'packages/server/drizzle/*.sql'          # exactly 0031_stage_ask_field.sql
+git ls-tree --name-only $REL7_COMMIT packages/server/drizzle/ | grep -c '\.sql$'           # 32
+git show $REL7_COMMIT:packages/server/drizzle/meta/_journal.json | grep -c '"when": 1796848684552'   # 1 (0031's, the newest)
+git show $REL7_COMMIT:package.json | grep '"version"'                                     # "version": "0.11.0"
+git diff --name-only ol-v0.10.0-2 $REL7_COMMIT -- Dockerfile '*compose*' '*.env*'          # Dockerfile only
+```
+
+If the drizzle diff lists anything but `0031_stage_ask_field.sql`, the newest journal entry is not 0031's, or the
+last diff lists more than the Dockerfile, stop: this section, its rehearsal and its rollback were written for exactly
+those. The Dockerfile diff should be the one `COPY` of `apps/mcp/skills`.
+
+Then check the image itself (the helper reads nothing on the data volume):
+
+```sh
+docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMG"   # 5491b3010ecd…
+docker run --rm --entrypoint node "$IMG" -e 'console.log(require("/app/package.json").version)'    # 0.11.0
+docker run --rm --entrypoint sh "$IMG" -c 'ls /app/apps/mcp/skills'    # email-leads find-leads follow-up screen-lead set-up-funnel
+docker run --rm --entrypoint sh "$IMG" -c 'grep -rhoE "registerTool\(\s*[\"'"'"'][a-z_]+" /app/apps/mcp/dist | sort -u | wc -l'   # 69
+```
+
+Run the last line on `"$R6_IMG"` too: both give 69, and the sorted names are identical.
+
+### Release 7: the migrations it applies
+
+The first boot applies it on its own (§8 R2). The `when` value is from `packages/server/drizzle/meta/_journal.json`.
+
+| Migration | `when` | What it does |
+|---|---|---|
+| `0031_stage_ask_field` | `1796848684552` | `ALTER TABLE stages ADD ask_field_id integer REFERENCES funnel_fields(id) ON DELETE set null`. Nullable, no default, so every existing stage gets null and asks for nothing |
+
+It is additive: no table is dropped or rewritten and no existing row changes. Deleting a funnel field later clears
+any stage that names it. Webhooks, conversion connections, settings, funnels, leads and messages are untouched.
+
+### Release 7: settings it adds or changes
+
+- **`PHILO_WEB_HOST_SCRIPT_URL`**: the `?v=` bump from `ol-v0.10.0-2` to `ol-v0.11.0-1`, in both
+  `philo-ol.env.public` and `philo-ol.env`. It matters this time: `philo-host.js` changed (fork PR #54).
+- **`image:`** in `compose.yaml`: `"$R6_IMG"` → `"$IMG"`. Ports, mounts and the receiver's certificate are unchanged.
+- Nothing else. After the edit the key names are unchanged (compare names only, never values), as in release 5:
+
+```sh
+diff <(sed -E 's/=.*//' <deploy dir>/philo-ol.env.pre-r7) <(sed -E 's/=.*//' <deploy dir>/philo-ol.env) && echo "env keys unchanged"
+```
+
+Which stages ask for a field is a product setting, made per stage in the UI after the upgrade, not part of the release.
+
+### Release 7: rehearse on a copy
+
+Release 5's rehearsal, with release 7's `vars.sh`: `IMG` (the new tag and digest), `R6_IMG` (the running one), the
+helper image `H`, `PRE='31|1796695929911'` and `POST='32|1796848684552'`; `wait.sh`, the identity env and `fp.sh`
+carried over from release 6's working directory. The copy is scrubbed before each boot so it can't send mail, push,
+call a webhook or send a conversion: `DELETE FROM settings WHERE key LIKE 'email.%'; DELETE FROM push_subscriptions;
+DELETE FROM webhooks; UPDATE conversion_connections SET enabled=0;`. The copy runs as `philo-scratch` on its own
+volume (the run checks that its mountpoint isn't the data volume's) on `<scratch port>`, with no listener. Production
+is only read, by the online `.backup`.
+
+1. **Before the first boot:** take an online backup of production into the working directory and copy it onto the
+   scratch volume. Write down `conversion_connections` as `count|enabled` (C0) before the scrub, then after it:
+   `PRAGMA integrity_check` is `ok`, the migration line is `31|1796695929911`, `stages` has no `ask_field_id`, and
+   **U0** (users), **L0** (leads), **F0** (funnels), **M0** (`lead_messages`), **S0** (`stages`), **FF0**
+   (`funnel_fields`) and the config fingerprints (conversions, settings, funnels).
+2. **Boot `"$IMG"`.** The wait reports `running healthy`; `curl /version` on the scratch port says `0.11.0`; the log
+   has no errors.
+3. **After stopping it**, 0031 has applied and nothing else changed:
+   - `SELECT count(*)||'|'||max(created_at) FROM __drizzle_migrations` is `32|1796848684552`;
+   - `SELECT count(*) FROM pragma_table_info('stages') WHERE name='ask_field_id'` is 1, and
+     `SELECT count(*) FROM stages WHERE ask_field_id IS NOT NULL` is 0;
+   - `pragma_foreign_key_list('stages')` has `ask_field_id` → `funnel_fields(id)`, `ON DELETE SET NULL`;
+   - the conversion, settings and funnel fingerprints match step 1's;
+   - U0, L0, F0, M0, S0 and FF0 are unchanged; `PRAGMA integrity_check` is `ok` and `PRAGMA foreign_key_check`
+     prints nothing.
+4. **The restore works:** restore the copy from the step 1 backup, scrub it again, boot `"$R6_IMG"`. It turns
+   healthy and `/version` says `0.10.0`; after stopping it the migration line is `31|1796695929911`, `stages` has no
+   `ask_field_id`, the lead and stage counts are L0 and S0, and `PRAGMA integrity_check` is `ok`.
+5. **Delete the copy**, its volume and the rehearsal backup straight away.
+
+Any check in steps 1, 3 and 4 failing is a stop. **As run on 2026-12-09** (evening, before any window): every check
+passed. `ol-v0.11.0-1` was healthy on the copy in 33 s with 0 log errors, the copy went `31|1796695929911` →
+`32|1796848684552` with `ask_field_id` null on all 13 stages and the users, leads, funnels, messages, stages and
+fields counts unchanged, and `ol-v0.10.0-2` was healthy on the restored copy in 33 s, back at `31|1796695929911`.
+Production's image, migration line and config fingerprints were the same before and after. The copy was deleted
+straight after.
+
+### Release 7: the upgrade
+
+1. **Back up to a named file and verify it, right before the swap:** release 5's upgrade step 1 with `prerelease7`
+   and `philo-prerelease7.db`, reading the backup with `file:…?immutable=1`. Copy both key files, `compose.yaml`,
+   `philo-ol.env.public`, `philo-ol.env` and `<deploy dir>/philo.env` beside it, hash all seven files into
+   `prerelease7.sha256` and run `sha256sum -c`. Expect `ok`, `31|1796695929911`, then the lead, attachment,
+   conversion (`count|enabled`), funnel, webhook and `lead_messages` counts; note the `stages` count as well. Save
+   the config fingerprints as `fp.pre`. No backup, or any check failing, is a stop. Keep a verified copy off the
+   host as well.
+2. **Swap the container** (Compose launch). Check that production runs `"$R6_IMG"` and that both images are
+   present. Keep `compose.yaml.r6`, `philo-ol.env.public.pre-r7` and `philo-ol.env.pre-r7` beside the originals,
+   with owner-only perms and their times kept. Edit `image:` to `"$IMG"`, bump `?v=` from `ol-v0.10.0-2` to
+   `ol-v0.11.0-1` in both env files, confirm the env key names are unchanged and that only the `image:` line differs
+   from `compose.yaml.r6` (2 changed lines in the diff), and run `docker-compose -p philo -f compose.yaml up -d`.
+   Then the bounded wait (240 s). If the wait fails, go straight to the rollback below.
+3. **The post-boot check**, read-only with the helper, against the files and the database:
+   - the migration line is **`32|1796848684552`**, `PRAGMA integrity_check` is `ok` and `PRAGMA foreign_key_check`
+     prints nothing;
+   - **stages:** `stages.ask_field_id` exists, `SELECT count(*) FROM stages WHERE ask_field_id IS NOT NULL` is 0, and
+     the `stages` count matches the backup's;
+   - the config fingerprints match `fp.pre` (webhooks, conversion connections, settings, funnels), so the **Meta
+     connection** (enabled, same consent key and `contact_fields`), **webhook 1**, the **instance From settings**
+     and the **reply domain** are unchanged;
+   - the lead, funnel, user, webhook and `lead_messages` counts match the backup's;
+   - the boot lines (identity, notify, MCP, web host, replies, email, conversions) look as before, and
+     `ss -ltn` still shows `<internal IP>:25`.
+
+   Anything else goes to the rollback.
+4. **Post-checks:**
+   - `GET /version` reports `0.11.0` (DEPLOY.md §7);
+   - `scripts/health-check.sh` at 0 failures;
+   - sign-in redirects (`302`) to OL Auth with no `invalid_scope`; `/mcp` answers `401` with its protected-resource
+     metadata; the running image registers **69 MCP tools** and has the five skills in `/app/apps/mcp/skills`;
+   - the host script answers `200` at the new `?v=ol-v0.11.0-1`;
+   - both intake forms answer `204` to the preflight and `422` to an empty post;
+   - **inbound email**: STARTTLS on `<internal IP>:25` offers the receiver's own certificate (same fingerprint as
+     before);
+   - signed in to the PWA, the notifications bell and the app switcher both load on first paint (#53);
+   - the container log has no errors since the start.
+
+   A smoke test is optional: the release changes no intake, mail or conversion path. If one is run, use a throwaway
+   funnel and lead on an internal inbox, with no consent key and no phone, never a real applicant; a test lead also
+   sends the new-lead notice to the maintainer. Delete both afterwards and check the counts are back to the backup's.
+
+### Release 7: rollback
+
+DEPLOY.md §6 R2's restore path, as release 5's rollback. `0031` is additive and `ol-v0.10.0-2` was rehearsed on the
+restored copy, but no hand reversal of `0031` was written, so the way back is the named backup.
+
+1. Stop Philo (`docker-compose -p philo -f compose.yaml stop`), so there is one writer.
+2. Move the release-7 database aside, unread, to a `failed-r7/` directory on the data volume. Keep it: it holds any
+   leads, replies and edits made after the backup.
+3. Copy `prerelease7/philo-prerelease7.db` in as `philo.db` (check it with `immutable=1` first), and fix ownership
+   for the container user. The key files on the volume didn't change; restore them from `prerelease7/` only if they
+   did.
+4. Put back `compose.yaml.r6`, `philo-ol.env.public.pre-r7` and `philo-ol.env.pre-r7` (times kept), run
+   `docker-compose -p philo -f compose.yaml up -d` and wait for healthy on `"$R6_IMG"`.
+5. Re-run the post-checks: the migration line is `31|1796695929911`, `stages` has no `ask_field_id`, `/version`
+   reports `0.10.0`, the host script answers at `?v=ol-v0.10.0-2`, `scripts/health-check.sh` at 0 failures, sign-in.
+
+Leads and replies that arrived after the backup are lost from the restored database; carry them over from
+`failed-r7/` by hand as DEPLOY.md §6 R2 describes (there is no merge tool). Step 4 was rehearsed on a copy on
+2026-12-09; a production rollback of release 7 has not been run.
+
+Keep `prerelease7/` (on the host and off it) and the `.r6` / `.pre-r7` files until the next release has run cleanly.
