@@ -410,6 +410,12 @@ export interface StageRecord {
   name: string
   position: number
   isTerminal: boolean
+  /**
+   * A typed field of this funnel the PWA asks for when a person moves a lead
+   * in, or null. On a terminal stage it is the close reason. Rules, the API
+   * and agents are never asked.
+   */
+  askFieldId: number | null
   leadCount: number
 }
 
@@ -444,7 +450,13 @@ export interface FunnelRecord {
    * connector writes waits for a person; or `everyone`.
    */
   approval: 'off' | 'agents' | 'everyone'
+  /** Every lead in the funnel, spam included: 0 means the funnel can be deleted. */
   leadCount: number
+  /**
+   * The part of `leadCount` in the spam quarantine. The lead list leaves those
+   * out, so a funnel's list holds `leadCount - spamCount` leads.
+   */
+  spamCount: number
   forms: FunnelForm[]
   createdAt: string
 }
