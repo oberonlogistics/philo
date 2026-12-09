@@ -391,6 +391,43 @@ describe('philo-host.js', () => {
       await expect(lastOptions(stub).getToken({ audience: 'auth' })).resolves.toBeNull()
       expect(ctx.getToken).not.toHaveBeenCalled()
     })
+
+    // oberonlogistics/philo#53: concurrent auth + notify must not open two silent IdP frames at once.
+    it('serializes concurrent auth and notify asks so they do not overlap', async () => {
+      const { ctx } = makeCtx()
+      let inFlight = 0
+      let maxInFlight = 0
+      const releases: Array<() => void> = []
+      ctx.getToken = vi.fn(async () => {
+        inFlight++
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        await new Promise<void>((resolve) => {
+          releases.push(resolve)
+        })
+        inFlight--
+        return 'token'
+      })
+      const { stub } = await mountWithChrome(ctx)
+      const { getToken } = lastOptions(stub)
+
+      const auth = getToken({ audience: 'auth' })
+      const notify = getToken({ audience: 'notify' })
+      await flush()
+      expect(ctx.getToken).toHaveBeenCalledTimes(1)
+      expect(maxInFlight).toBe(1)
+
+      releases[0]!()
+      await flush()
+      expect(ctx.getToken).toHaveBeenCalledTimes(2)
+      expect(ctx.getToken.mock.calls).toEqual([
+        [{ resource: `${ISSUER}/api`, scope: 'auth:apps' }],
+        [{ resource: NOTIFY, scope: 'notify:read' }],
+      ])
+      releases[1]!()
+      await expect(auth).resolves.toBe('token')
+      await expect(notify).resolves.toBe('token')
+      expect(maxInFlight).toBe(1)
+    })
   })
 
   it("puts Philo's account items in the menu and routes them in the app", async () => {
