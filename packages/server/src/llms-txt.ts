@@ -112,6 +112,10 @@ unattended client cannot complete the flow.
 
 ## What you can do over MCP
 
+Workflow guides that span these tools ship as MCP skills (\`skills/list\`,
+or read \`skill://philo/<name>/SKILL.md\`): find-leads, follow-up, screen-lead,
+email-leads and set-up-funnel. The server instructions name each one.
+
 Call \`tools/list\` for the schemas. In outline (the funnel and stage changes,
 email and webhook tools are for admins):
 
@@ -222,7 +226,8 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   the lead replies by email; auto-replies do not count). Typed fields filter
   as \`f.<key>=value\` (a multi-select: holds that choice), \`f.<key>.gte=\` and
   \`f.<key>.lte=\` (numbers and dates), \`f.<key>.in=a,b\` (choices) and
-  \`f.<key>.empty=true|false\`; \`fieldIssues=true\` keeps leads with an answer
+  \`f.<key>.empty=true|false\`; a choice is named by its value or label, any
+  case, and one the field does not offer is refused; \`fieldIssues=true\` keeps leads with an answer
   that did not fit; \`sort=field:<key>\` sorts by one, empties last.
   \`checklist=pass|flag|pending|none\` filters by the overall result (\`none\`:
   the funnel has no checklist) and \`check.<key>=pass|flag|unknown\` by one
@@ -308,6 +313,11 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   POST /stages/reorder — a funnel's stages; \`?funnel=\` picks which, default
   otherwise. A stage holding leads will not delete, and neither will the last one left;
   one a rule names is a 409 \`stage_in_use\` with the rule ids in \`rules\`.
+  A stage's \`askFieldId\` (null, or a typed field of its own funnel; another
+  is a 400 \`invalid_ask_field\`) is the field the PWA asks a person to fill
+  when they move a lead in, such as a close reason on a terminal stage. It can
+  be skipped, and moves by rules, the API or agents are never asked. Deleting
+  the field clears it.
 - GET /settings/email/templates, GET and PATCH /settings/email/templates/{trigger},
   DELETE /settings/email/templates/{trigger},
   POST /settings/email/templates/{trigger}/preview — a funnel's templates:

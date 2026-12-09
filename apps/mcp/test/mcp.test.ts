@@ -1,7 +1,4 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
+import { Client, InMemoryTransport, StreamableHTTPClientTransport, type Transport } from '@modelcontextprotocol/client'
 import { createPhiloClient } from '@philo/sdk'
 import { asc, eq } from 'drizzle-orm'
 import { Hono } from 'hono'
@@ -862,6 +859,28 @@ describe('mcp stage tools', () => {
       const deleted = await call('delete_stage', { stageId: stage.id })
       expect(deleted.isError).toBe(false)
       expect((deleted.data['stages'] as Stage[]).map((s) => s.id)).toEqual(order.slice(1))
+    })
+  })
+
+  it('sets and clears the field a stage asks for on entry — ADR-0024', async () => {
+    const testApp = createTestApp()
+    const { key } = agentKey(testApp)
+
+    await withMcpClient(testApp, key, async (call) => {
+      const funnelId = ((await call('list_funnels')).data['funnels'] as { id: number }[])[0]!.id
+      const field = (
+        await call('create_field', { funnelId, key: 'close_reason', label: 'Close reason', type: 'select', options: ['No CDL'] })
+      ).data['field'] as { id: number }
+      const closed = ((await call('list_stages')).data['stages'] as (Stage & { askFieldId: number | null })[]).at(-1)!
+      expect(closed.askFieldId).toBeNull()
+
+      const set = await call('update_stage', { stageId: closed.id, askFieldId: field.id })
+      expect(set.data['stage']).toMatchObject({ id: closed.id, askFieldId: field.id })
+      const refused = await call('update_stage', { stageId: closed.id, askFieldId: 9999 })
+      expect(refused.isError).toBe(true)
+      expect(refused.data).toEqual({ error: 'invalid_ask_field' })
+      const cleared = await call('update_stage', { stageId: closed.id, askFieldId: null })
+      expect(cleared.data['stage']).toMatchObject({ askFieldId: null })
     })
   })
 

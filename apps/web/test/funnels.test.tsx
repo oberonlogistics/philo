@@ -35,8 +35,8 @@ function twoFunnels(overrides: Partial<FakeApi> = {}): FakeApi {
     ],
     stages: [
       ...TEST_STAGES,
-      { id: 10, name: 'Lease review', position: 0, isTerminal: false, leadCount: 0, funnelId: 2 },
-      { id: 11, name: 'Signed', position: 1, isTerminal: true, leadCount: 0, funnelId: 2 },
+      { id: 10, name: 'Lease review', position: 0, isTerminal: false, askFieldId: null, leadCount: 0, funnelId: 2 },
+      { id: 11, name: 'Signed', position: 1, isTerminal: true, askFieldId: null, leadCount: 0, funnelId: 2 },
     ],
     ...overrides,
   })
@@ -58,6 +58,30 @@ describe('the funnel switcher', () => {
     expect(current.getAttribute('aria-current')).toBe('true')
     expect(current.textContent).toContain('1')
     expect(screen.getByRole('link', { name: 'Add or remove funnels' }).getAttribute('href')).toBe('/settings/funnels')
+  })
+
+  it('counts the leads the funnel’s list shows, leaving spam out', async () => {
+    twoFunnels({
+      leads: [makeLead({ id: 1 }), makeLead({ id: 2 }), makeLead({ id: 3, isSpam: true })],
+    })
+    render(<FunnelSwitcher isAdmin />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Funnel: Default' }))
+    expect(screen.getByRole('button', { name: /^Default/ }).textContent).toMatch(/2$/)
+  })
+
+  it('reads the counts again each time it opens', async () => {
+    const api = twoFunnels({ leads: [makeLead({ id: 1 })] })
+    render(<FunnelSwitcher isAdmin />)
+
+    const trigger = await screen.findByRole('button', { name: 'Funnel: Default' })
+    fireEvent.click(trigger)
+    expect(screen.getByRole('button', { name: /^Default/ }).textContent).toMatch(/1$/)
+    fireEvent.click(trigger)
+
+    api.leads.push(makeLead({ id: 2 }))
+    fireEvent.click(trigger)
+    await waitFor(() => expect(screen.getByRole('button', { name: /^Default/ }).textContent).toMatch(/2$/))
   })
 
   it('still opens, with a retry, when the funnels fail to load', async () => {
