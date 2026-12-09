@@ -1751,38 +1751,67 @@ release 5 has not been run. The swap script carried this rollback inline for a f
 
 Keep `prerelease5/` (on the host and off it) and the `.r4` / `.pre-r5` files until the next release has run cleanly.
 
-### Release 5: `ol-v0.10.0-2` (image only)
+## Release 6 (lead search chrome, `ol-v0.10.0-2`, image only)
 
-`ol-v0.10.0-2` points at `3c84322` (fork PR #50, which aligns lead search with the ol-design v3 chrome). The diff from `ol-v0.10.0-1` touches only
-`apps/web/` and `oberon/web/` / `oberon/docs/`, with **no migrations** and no server, env or compose changes. The version stays
-`0.10.0`, so `/version` doesn't change (DEPLOY.md §7), and the migration line stays `31|1796695929911`. It went live on
-2026-12-09. That run's times and digest are in its log on the host.
+**Draft.** `ol-v0.10.0-2` points at `3c84322` (fork PR #50, lead search aligned with the ol-design v3 chrome). Its diff
+from `ol-v0.10.0-1` touches only `apps/web/`, `oberon/web/` and `oberon/docs/`: **no migrations** and no server, env or
+compose changes beyond the image and `?v=`. The version stays `0.10.0`, so `/version` doesn't change (DEPLOY.md §7), and
+the migration line stays `31|1796695929911`. Because nothing migrates, rollback is DEPLOY.md §7's "without a
+migration" path: put back the previous compose and env files, with no database restore.
 
-Cut and check:
+| | After release 5 | After release 6 |
+|---|---|---|
+| Image | `ol-v0.10.0-1` (`a9e0a76`, `sha256:dfd04017…`) | `ol-v0.10.0-2` (`3c84322`, `sha256:e8846312b8f9e55c6dff3152a167dc36cf26c6030265053e591ae96867e4c1ea`), version `0.10.0` |
+| Data | `31\|1796695929911` | Unchanged |
+| Env | `?v=ol-v0.10.0-1` | `?v=ol-v0.10.0-2`; key names unchanged |
+
+### Release 6: cut and check the release
 
 ```sh
-git diff --name-only ol-v0.10.0-1 'ol-v0.10.0-2^{commit}' -- 'packages/server/drizzle/'   # nothing
-git show 'ol-v0.10.0-2^{commit}':package.json | grep '"version"'                     # "version": "0.10.0"
+git fetch origin --tags
+REL6_COMMIT=$(git rev-parse ol-v0.10.0-2^{commit})                                    # 3c84322d3c61…
+git merge-base --is-ancestor $REL6_COMMIT origin/main && echo on-main                     # on-main
+git diff --name-only ol-v0.10.0-1 $REL6_COMMIT -- 'packages/server/drizzle/'              # nothing
+git show $REL6_COMMIT:package.json | grep '"version"'                                     # "version": "0.10.0"
 ```
 
-If the first command lists anything, stop: this is not an image-only release, so it needs its own section.
+If the drizzle diff lists anything, stop: this is not an image-only release, and it needs a section with a rehearsal
+and a restore rollback like release 5's.
 
-The upgrade is DEPLOY.md §7's "without a migration" path:
+### Release 6: as run on 2026-12-09
 
-1. Record the running image (`ol-v0.10.0-1@sha256:dfd04017…`). Pull `ol-v0.10.0-2@sha256:<digest>` and check that both
-   images are present. A named database backup is still taken first, as for any release, but the rollback below
-   doesn't use it.
-2. Keep `compose.yaml.r5-1`, `philo-ol.env.public.pre-r5-2` and `philo-ol.env.pre-r5-2` beside the originals, with
-   owner-only perms and their times kept.
-3. Edit `image:` to the new tag and digest, and bump `?v=` in `PHILO_WEB_HOST_SCRIPT_URL` from `ol-v0.10.0-1` to
-   `ol-v0.10.0-2` in both env files. That is the only env change: the env key names and every line of `compose.yaml`
-   except `image:` are unchanged.
-4. Run `docker-compose -p philo -f compose.yaml up -d`, then do the bounded wait.
-5. Checks: the migration line is still `31|1796695929911`, and the config fingerprints match the ones taken before the
-   swap. `/version` reports `0.10.0`, `scripts/health-check.sh` has 0 failures, sign-in redirects (`302`), and the
-   host script loads with the new `?v=`. Then look at the lead search in the app bar.
+All times ET. A fresh `<working dir>` beside release 5's, with `vars.sh` holding `IMG` (the new tag and digest),
+`R5_IMG` (the running one), the helper image `H` and `PRE='31|1796695929911'`; `wait.sh`, the identity env and
+`fp.sh` were carried over. Its `log.md` on the host is the record.
 
-**Rollback (no database restore):** neither image adds a migration, so `ol-v0.10.0-1` runs on the same database.
-Put back `compose.yaml.r5-1`, `philo-ol.env.public.pre-r5-2` and `philo-ol.env.pre-r5-2` (times kept), run
-`docker-compose -p philo -f compose.yaml up -d` and wait for healthy on `ol-v0.10.0-1`. Nothing is restored, so no lead
-is lost. Re-run step 5's checks.
+- **Before the swap:** backup `prerelease6/` (integrity `ok`, `31|1796695929911`, 37 leads, 1 attachment,
+  conversions `1|1`, 2 funnels, 1 webhook, 7 files hashed, `sha256sum -c` ok), plus a verified copy off the host.
+  Config fingerprints saved as `fp.pre`.
+- **1:08:17–1:09:00 PM:** the swap, about 43 s down.
+- **After:** migration line, integrity and FK unchanged; config fingerprints unchanged (Meta connection, webhook 1,
+  settings including the instance From and reply domain, funnels); `/version` `0.10.0`; `scripts/health-check.sh`
+  86 OK / 0 failed; 69 MCP tools; `/mcp` `401` with its protected-resource metadata; the host script answers with
+  the new `?v=`; the receiver's certificate and `<internal IP>:25` intact; 0 log errors; 37 leads, 2 funnels.
+- **No smoke test** (no throwaway funnel or lead): the change touched only the web UI, so no data was created.
+
+### Release 6: the upgrade
+
+1. **Back up** as in release 5's step 1, with `prerelease6` and `philo-prerelease6.db` (seven files hashed into
+   `prerelease6.sha256`), and save `fp.pre`. The rollback below doesn't need it; it's there in case something
+   unexpected touched the data.
+2. **Keep the previous files**, owner-only, times kept. The pattern is `compose.yaml.r<previous release>` and
+   `<env file>.pre-r<this release>`; for release 6 that is `compose.yaml.r5`, `philo-ol.env.public.pre-r6` and
+   `philo-ol.env.pre-r6`.
+3. **Edit** `image:` to `"$IMG"`, and bump `?v=` in `PHILO_WEB_HOST_SCRIPT_URL` from `ol-v0.10.0-1` to `ol-v0.10.0-2`
+   in both env files. Check that the env key names are unchanged and that `compose.yaml` differs from
+   `compose.yaml.r5` only in the `image:` line (2 changed lines in the diff).
+4. **Swap:** `docker-compose -p philo -f compose.yaml up -d`, then the bounded wait (240 s).
+5. **Checks:** the "After" list above. Anything wrong goes to the rollback.
+
+### Release 6: rollback (no database restore)
+
+Neither image adds a migration, so `ol-v0.10.0-1` runs on the same database. Put back `compose.yaml.r5`,
+`philo-ol.env.public.pre-r6` and `philo-ol.env.pre-r6` (times kept), run `docker-compose -p philo -f compose.yaml up -d`
+and wait for healthy on `"$R5_IMG"`. Nothing is restored, so no lead is lost. Then re-run the checks with `?v=ol-v0.10.0-1`.
+Keep `prerelease6/` for the case where the data itself turns out to be damaged; restoring it is release 5's restore
+path and loses anything written after the backup.
