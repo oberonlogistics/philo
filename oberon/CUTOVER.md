@@ -1750,3 +1750,39 @@ Leads and replies that arrived after the backup are lost from the restored datab
 release 5 has not been run. The swap script carried this rollback inline for a failed wait; it wasn't needed.
 
 Keep `prerelease5/` (on the host and off it) and the `.r4` / `.pre-r5` files until the next release has run cleanly.
+
+### Release 5: `ol-v0.10.0-2` (image only)
+
+`ol-v0.10.0-2` points at `3c84322` (fork PR #50, which aligns lead search with the ol-design v3 chrome). The diff from `ol-v0.10.0-1` touches only
+`apps/web/` and `oberon/web/` / `oberon/docs/`, with **no migrations** and no server, env or compose changes. The version stays
+`0.10.0`, so `/version` doesn't change (DEPLOY.md §7), and the migration line stays `31|1796695929911`. It went live on
+2026-12-09. That run's times and digest are in its log on the host.
+
+Cut and check:
+
+```sh
+git diff --name-only ol-v0.10.0-1 'ol-v0.10.0-2^{commit}' -- 'packages/server/drizzle/'   # nothing
+git show 'ol-v0.10.0-2^{commit}':package.json | grep '"version"'                     # "version": "0.10.0"
+```
+
+If the first command lists anything, stop: this is not an image-only release, so it needs its own section.
+
+The upgrade is DEPLOY.md §7's "without a migration" path:
+
+1. Record the running image (`ol-v0.10.0-1@sha256:dfd04017…`). Pull `ol-v0.10.0-2@sha256:<digest>` and check that both
+   images are present. A named database backup is still taken first, as for any release, but the rollback below
+   doesn't use it.
+2. Keep `compose.yaml.r5-1`, `philo-ol.env.public.pre-r5-2` and `philo-ol.env.pre-r5-2` beside the originals, with
+   owner-only perms and their times kept.
+3. Edit `image:` to the new tag and digest, and bump `?v=` in `PHILO_WEB_HOST_SCRIPT_URL` from `ol-v0.10.0-1` to
+   `ol-v0.10.0-2` in both env files. That is the only env change: the env key names and every line of `compose.yaml`
+   except `image:` are unchanged.
+4. Run `docker-compose -p philo -f compose.yaml up -d`, then do the bounded wait.
+5. Checks: the migration line is still `31|1796695929911`, and the config fingerprints match the ones taken before the
+   swap. `/version` reports `0.10.0`, `scripts/health-check.sh` has 0 failures, sign-in redirects (`302`), and the
+   host script loads with the new `?v=`. Then look at the lead search in the app bar.
+
+**Rollback (no database restore):** neither image adds a migration, so `ol-v0.10.0-1` runs on the same database.
+Put back `compose.yaml.r5-1`, `philo-ol.env.public.pre-r5-2` and `philo-ol.env.pre-r5-2` (times kept), run
+`docker-compose -p philo -f compose.yaml up -d` and wait for healthy on `ol-v0.10.0-1`. Nothing is restored, so no lead
+is lost. Re-run step 5's checks.
