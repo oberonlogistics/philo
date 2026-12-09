@@ -1,6 +1,19 @@
-import { useId, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import { QuestionIcon, SearchIcon } from './icons.tsx'
 import { OPERATOR_HELP, suggest, type SearchChip, type SearchContext, type SuggestionList } from './leadSearch.ts'
+
+/** The shared chrome search shortcut (ol-design §5). */
+export const SEARCH_SHORTCUT = '/'
+
+/**
+ * True when `/` must type into the focused control instead of jumping to search —
+ * same rule as `<ol-search-button>` in ol-chrome.js.
+ */
+export function isTypingTarget(target: EventTarget | null | undefined): boolean {
+  if (target === null || target === undefined || !(target instanceof HTMLElement)) return false
+  if (target.isContentEditable) return true
+  return /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)
+}
 
 export interface LeadSearchBoxProps {
   value: string
@@ -26,6 +39,20 @@ export function LeadSearchBox({ value, onChange, context, chips, showErrors, onR
   const [active, setActive] = useState(0)
   const [dismissed, setDismissed] = useState(false)
   const [helpOpen, setHelpOpen] = useState(false)
+
+  // ol-design §5: `/` focuses search unless the person is already typing in a field.
+  useEffect(() => {
+    function onDocumentKeyDown(event: globalThis.KeyboardEvent) {
+      if (event.key !== SEARCH_SHORTCUT || event.metaKey || event.ctrlKey || event.altKey) return
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : []
+      const target = (path[0] ?? event.target) as EventTarget | null
+      if (isTypingTarget(target)) return
+      event.preventDefault()
+      input.current?.focus()
+    }
+    document.addEventListener('keydown', onDocumentKeyDown)
+    return () => document.removeEventListener('keydown', onDocumentKeyDown)
+  }, [])
 
   const list: SuggestionList | undefined =
     caret === undefined || dismissed ? undefined : suggest(value, caret, context)
@@ -104,6 +131,7 @@ export function LeadSearchBox({ value, onChange, context, chips, showErrors, onR
             aria-autocomplete="list"
             aria-activedescendant={open ? `${listId}-${activeIndex}` : undefined}
             aria-describedby={helpOpen ? helpId : undefined}
+            aria-keyshortcuts={SEARCH_SHORTCUT}
             autoComplete="off"
             spellCheck={false}
             value={value}
@@ -122,6 +150,11 @@ export function LeadSearchBox({ value, onChange, context, chips, showErrors, onR
             onFocus={() => setDismissed(false)}
           />
         </label>
+        {value === '' && (
+          <kbd className="lead-search-shortcut" aria-hidden="true">
+            {SEARCH_SHORTCUT}
+          </kbd>
+        )}
         <button
           type="button"
           className="lead-search-help-toggle"

@@ -314,6 +314,29 @@ describe('LeadList', () => {
     expect((searchBox() as HTMLInputElement).value).toBe('next:')
   })
 
+  it('focuses search on / unless the person is already typing in a field (ol-design §5)', async () => {
+    installFakeApi({ leads: leads() })
+    render(<LeadList isSpam={false} onSessionExpired={vi.fn()} />)
+    await screen.findByText('Sam Reyes')
+
+    const box = searchBox() as HTMLInputElement
+    expect(box.getAttribute('aria-keyshortcuts')).toBe('/')
+    expect(document.activeElement).not.toBe(box)
+
+    fireEvent.keyDown(document.body, { key: '/' })
+    expect(document.activeElement).toBe(box)
+
+    const sort = sortBox()
+    sort.focus()
+    expect(document.activeElement).toBe(sort)
+    fireEvent.keyDown(sort, { key: '/' })
+    expect(document.activeElement).toBe(sort)
+
+    box.focus()
+    fireEvent.keyDown(box, { key: '/' })
+    expect(document.activeElement).toBe(box)
+  })
+
   it('takes typed-field and checklist filters the toolbar never had — ADR-0014', async () => {
     const api = installFakeApi({ leads: leads() })
     api.fields.push({
