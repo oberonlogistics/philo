@@ -910,6 +910,18 @@ main {
   opacity: 1;
 }
 
+/* Shortcut hint matching <ol-search-button>'s kbd (ol-design §5). */
+.lead-search--nav .lead-search-shortcut {
+  flex: none;
+  padding: 0 0.35rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  font: inherit;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
 /* Quiet icon button inside the shell (ol-icon-btn), not a second bordered control. */
 .lead-search--nav .lead-search-help-toggle {
   display: inline-grid;
