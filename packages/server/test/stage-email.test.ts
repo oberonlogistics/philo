@@ -147,6 +147,7 @@ describe('GET /api/v1/leads/:id/stage-email/:stageId', () => {
         to: 'dana@example.com',
         subject: 'About your application, Dana',
         body: '<p>Hi Dana</p>',
+        text: 'Hi Dana',
         hash: expect.stringMatching(/^[0-9a-f]{32}$/),
       },
       reason: null,

@@ -325,6 +325,10 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   POST /settings/email/templates/{trigger}/preview — a funnel's templates:
   the two arrival emails and any \`stage_changed:<stage id>\` emails, which a PATCH
   creates (subject and body both) and a DELETE removes. \`?funnel=\` as above.
+  Each email goes with a plain-text part: made from the rendered HTML, links
+  as \`label (url)\`, unless \`textBody\` holds its own Handlebars source
+  (not escaped; null goes back to the made text). A preview answers \`text\`,
+  \`textGenerated\` and \`generatedTextSource\` (the body's source as text).
 - GET /events — every change as Server-Sent Events while you hold it open,
   \`?funnel=\` to narrow it. Each event is named by its type and its data is the
   JSON a webhook would receive. The server ends the stream after 15 minutes;

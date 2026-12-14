@@ -152,7 +152,14 @@ describe('LeadDetail', () => {
         leads: [applicant()],
         emailTemplates: [
           ...structuredClone(TEST_EMAIL_TEMPLATES),
-          { trigger: 'stage_changed:2', subject: 'Next steps', body: '<p>Hello</p>', enabled: true, updatedAt: '' },
+          {
+            trigger: 'stage_changed:2',
+            subject: 'Next steps',
+            body: '<p>Hello</p>',
+            textBody: null,
+            enabled: true,
+            updatedAt: '',
+          },
         ],
       })
     }

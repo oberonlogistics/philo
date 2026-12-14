@@ -97,7 +97,7 @@ export interface FakeApi {
   testEmailsSent: string[]
   emailTemplates: EmailTemplate[]
   /** Every template test-send that went out, rendered as the server would have. */
-  templateEmailsSent: { trigger: string; subject: string; body: string }[]
+  templateEmailsSent: { trigger: string; subject: string; body: string; text: string }[]
   /** Every stage email a move asked for — ADR-0019. */
   stageEmailsSent: { leadId: number; stageId: number; to: string }[]
   /** Rows in `lead_messages` — ADR-0019. Composed ones are stored as already sent. */
@@ -192,6 +192,7 @@ export const TEST_EMAIL_TEMPLATES: EmailTemplate[] = [
     trigger: 'new_lead_notify',
     subject: 'New lead: {{lead.name}}',
     body: '<p>A new lead just came in.</p>\n<p><a href="{{lead_url}}">Open the lead</a></p>',
+    textBody: null,
     enabled: true,
     updatedAt: '2026-07-01T12:00:00.000Z',
   },
@@ -199,6 +200,7 @@ export const TEST_EMAIL_TEMPLATES: EmailTemplate[] = [
     trigger: 'new_lead_ack',
     subject: 'Thanks for getting in touch',
     body: '<p>Hi {{lead.name}},</p>\n<p>&mdash; {{business.name}}</p>',
+    textBody: null,
     enabled: true,
     updatedAt: '2026-07-01T12:00:00.000Z',
   },
@@ -224,6 +226,15 @@ const SAMPLE_CONTEXT: Record<string, string> = {
  * what these tests check is which request the screen sends and what it does
  * with the answer.
  */
+/** The fake's text made from HTML: tags dropped, link targets kept — the server's is email/text.ts. */
+function fakeText(html: string): string {
+  return html
+    .replace(/<a [^>]*href="([^"]*)"[^>]*>([^<]*)<\/a>/g, '$2 ($1)')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&mdash;/g, '\u2014')
+    .trim()
+}
+
 function renderFake(source: string): string | undefined {
   const opened = (source.match(/\{\{#[\w.]+/g) ?? []).length
   const closed = (source.match(/\{\{\/[\w.]+/g) ?? []).length
@@ -1013,7 +1024,7 @@ function handleEmailTemplates(
   const stageOfFunnel =
     isStage && api.stages.some((stage) => `stage_changed:${stage.id}` === trigger && funnelOfStage(stage) === funnelId)
   if (template === undefined && stageOfFunnel) {
-    template = { trigger, subject: '', body: '', enabled: true, updatedAt: '' }
+    template = { trigger, subject: '', body: '', textBody: null, enabled: true, updatedAt: '' }
     if (method === 'PATCH' && match[2] === undefined) {
       const payload = (body ?? {}) as Record<string, unknown>
       if (typeof payload['subject'] === 'string' && typeof payload['body'] === 'string') templates.push(template)
@@ -1035,10 +1046,21 @@ function handleEmailTemplates(
   if (renderedBody === undefined) {
     return jsonResponse(400, { error: 'invalid_body_template', detail: 'Parse error.' })
   }
+  const textBody =
+    'textBody' in payload
+      ? typeof payload['textBody'] === 'string' && payload['textBody'].trim() !== ''
+        ? payload['textBody']
+        : null
+      : template.textBody
+  const renderedText = textBody === null ? fakeText(renderedBody) : renderFake(textBody)
+  if (renderedText === undefined) {
+    return jsonResponse(400, { error: 'invalid_text_body_template', detail: 'Parse error.' })
+  }
 
   if (method === 'PATCH' && match[2] === undefined) {
     template.subject = subject.trim()
     template.body = draftBody
+    template.textBody = textBody
     if (typeof payload['enabled'] === 'boolean') template.enabled = payload['enabled']
     return jsonResponse(200, { template })
   }
@@ -1048,7 +1070,14 @@ function handleEmailTemplates(
       return jsonResponse(400, { error: 'invalid_lead' })
     }
     return jsonResponse(200, {
-      preview: { subject: renderedSubject, body: renderedBody, leadId },
+      preview: {
+        subject: renderedSubject,
+        body: renderedBody,
+        text: renderedText,
+        textGenerated: textBody === null,
+        generatedTextSource: fakeText(draftBody),
+        leadId,
+      },
     })
   }
   if (method === 'POST' && match[2] === '/test') {
@@ -1062,6 +1091,7 @@ function handleEmailTemplates(
       trigger: template.trigger,
       subject: renderedSubject,
       body: renderedBody,
+      text: renderedText,
     })
     return jsonResponse(200, { ok: true, to: TEMPLATE_TEST_RECIPIENT })
   }

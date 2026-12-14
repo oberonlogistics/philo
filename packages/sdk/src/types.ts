@@ -515,6 +515,8 @@ export interface StageEmailPreview {
   subject: string
   /** HTML, as the template renders it. Frame it like a template preview. */
   body: string
+  /** The plain-text part sent beside it — #175. */
+  text: string
   /** Pass back as `emailHash` on the move, so only this exact email is sent. */
   hash: string
 }
@@ -611,6 +613,11 @@ export interface EmailTemplate {
   trigger: string
   subject: string
   body: string
+  /**
+   * The plain-text part's own Handlebars source, or null: the text part is
+   * made from the rendered HTML, links kept as `label (url)` — #175.
+   */
+  textBody: string | null
   enabled: boolean
   updatedAt: string
 }
@@ -618,6 +625,8 @@ export interface EmailTemplate {
 export interface EmailTemplatePatch {
   subject?: string | undefined
   body?: string | undefined
+  /** Null, or blank, goes back to text made from the HTML. */
+  textBody?: string | null | undefined
   enabled?: boolean | undefined
 }
 
@@ -628,12 +637,20 @@ export interface EmailTemplatePatch {
 export interface EmailTemplateDraft {
   subject?: string | undefined
   body?: string | undefined
+  /** Left out: what is stored. Null: the text made from the HTML. */
+  textBody?: string | null | undefined
   leadId?: number | undefined
 }
 
 export interface EmailTemplatePreview {
   subject: string
   body: string
+  /** The plain-text part as it would be sent. */
+  text: string
+  /** True when `text` was made from the HTML, because there is no own text source. */
+  textGenerated: boolean
+  /** The body's source as text, variables intact: a starting point for an own text source. */
+  generatedTextSource: string
   /** Null when the built-in sample lead was used. */
   leadId: number | null
 }

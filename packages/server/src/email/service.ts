@@ -7,6 +7,7 @@ import { emailTemplates, leadEvents, leads } from '../db/schema.ts'
 import { getLead, CREATED_VIA_API, type LeadDetail, type LeadEventRecord } from '../leads/service.ts'
 import type { LeadCreatedHook } from '../notify.ts'
 import { buildContext, renderBody, renderSubject, type TemplateContext } from './render.ts'
+import { templateText } from './text.ts'
 import {
   maxAttempts,
   retryDelayMs,
@@ -51,6 +52,7 @@ export interface EmailDeps {
 interface TemplateRow {
   subject: string
   body: string
+  textBody: string | null
   enabled: boolean
 }
 
@@ -61,6 +63,7 @@ function readTemplates(db: Db, funnelId: number): Map<string, TemplateRow> {
       trigger: emailTemplates.trigger,
       subject: emailTemplates.subject,
       body: emailTemplates.body,
+      textBody: emailTemplates.textBody,
       enabled: emailTemplates.enabled,
     })
     .from(emailTemplates)
@@ -247,8 +250,10 @@ async function sendOne(
   const subject = renderSubject(template.subject, context)
   const html = renderBody(template.body, context)
   if (subject === undefined || html === undefined) return SKIPPED
+  // Both parts, so it leaves as multipart/alternative like a composed message — #175.
+  const text = templateText(template.textBody, html, context)
 
-  const { accepted } = await send({ to: plan.to, subject, html, replyTo: plan.replyTo })
+  const { accepted } = await send({ to: plan.to, subject, html, text, replyTo: plan.replyTo })
   // Only the addresses the server took — an event for a message that never
   // left would make the timeline claim something that did not happen. A send
   // where it took none is a failure even though the transport did not say so.
@@ -457,6 +462,7 @@ function failureDetail(error: unknown): string | undefined {
 const SMTP_TEST_MESSAGE = {
   subject: 'Philo test email',
   html: '<p>This is a test message from Philo. Your SMTP settings work.</p>',
+  text: 'This is a test message from Philo. Your SMTP settings work.',
 }
 
 /**
@@ -474,7 +480,7 @@ export async function sendTestEmail(
   config: EmailSettings,
   rawTo: unknown,
   /** A rendered template, when the thing being tested is the template rather than SMTP. */
-  message: { subject: string; html: string; replyTo?: string | undefined } = SMTP_TEST_MESSAGE,
+  message: { subject: string; html: string; text: string; replyTo?: string | undefined } = SMTP_TEST_MESSAGE,
 ): Promise<TestEmailResult> {
   if (typeof rawTo !== 'string') return { ok: false, error: 'invalid_email' }
   const to = normalizeEmailAddress(rawTo)

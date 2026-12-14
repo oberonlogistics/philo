@@ -5,7 +5,8 @@ import { emailTemplates, stages } from '../db/schema.ts'
 import { readFunnelEmailSettings } from '../funnels/service.ts'
 import { findLead } from '../leads/service.ts'
 import { buildContext, renderBody, renderSubject } from './render.ts'
-import { approvalForLead, needsApproval, queueMessage, textOfHtml, type MessageRecord } from '../messages/service.ts'
+import { approvalForLead, needsApproval, queueMessage, type MessageRecord } from '../messages/service.ts'
+import { templateText } from './text.ts'
 import {
   isEmailConfigured,
   normalizeEmailAddress,
@@ -49,6 +50,8 @@ export interface StageEmailPreview {
   to: string
   subject: string
   body: string
+  /** The plain-text part it goes with — #175. */
+  text: string
   /**
    * Names this exact email. A move that passes it back sends only if the
    * email would still be the same, so the person sends what they read.
@@ -56,9 +59,9 @@ export interface StageEmailPreview {
   hash: string
 }
 
-/** Recipient, subject and body, so any change to what goes out changes it. */
-function hashOf(to: string, subject: string, body: string): string {
-  return createHash('sha256').update(`${to}\n${subject}\n${body}`).digest('hex').slice(0, 32)
+/** Recipient, subject and both parts, so any change to what goes out changes it. */
+function hashOf(to: string, subject: string, body: string, text: string): string {
+  return createHash('sha256').update(`${to}\n${subject}\n${body}\n${text}`).digest('hex').slice(0, 32)
 }
 
 export interface StageEmailPlan extends StageEmailPreview {
@@ -82,7 +85,12 @@ export function planStageEmail(
   if (lead.isSpam) return { ok: false, reason: 'spam' }
 
   const [template] = db
-    .select({ subject: emailTemplates.subject, body: emailTemplates.body, enabled: emailTemplates.enabled })
+    .select({
+      subject: emailTemplates.subject,
+      body: emailTemplates.body,
+      textBody: emailTemplates.textBody,
+      enabled: emailTemplates.enabled,
+    })
     .from(emailTemplates)
     .where(and(eq(emailTemplates.pipelineId, lead.funnelId), eq(emailTemplates.trigger, stageTrigger(stageId))))
     .limit(1)
@@ -107,11 +115,12 @@ export function planStageEmail(
   const subject = renderSubject(template.subject, context)
   const body = renderBody(template.body, context)
   if (subject === undefined || body === undefined) return { ok: false, reason: 'no_template' }
+  const text = templateText(template.textBody, body, context)
 
   const [stage] = db.select({ name: stages.name }).from(stages).where(eq(stages.id, stageId)).limit(1).all()
   return {
     ok: true,
-    plan: { to, subject, body, hash: hashOf(to, subject, body), config, stageName: stage?.name ?? 'stage' },
+    plan: { to, subject, body, text, hash: hashOf(to, subject, body, text), config, stageName: stage?.name ?? 'stage' },
   }
 }
 
@@ -124,8 +133,8 @@ export function previewStageEmail(
 ): { email: StageEmailPreview; reason: null } | { email: null; reason: StageEmailSkip } {
   const planned = planStageEmail(db, appUrl, leadId, stageId)
   if (!planned.ok) return { email: null, reason: planned.reason }
-  const { to, subject, body, hash } = planned.plan
-  return { email: { to, subject, body, hash }, reason: null }
+  const { to, subject, body, text, hash } = planned.plan
+  return { email: { to, subject, body, text, hash }, reason: null }
 }
 
 /**
@@ -142,7 +151,7 @@ export function queueStageEmail(db: Db, leadId: number, plan: StageEmailPlan, ac
     from: plan.config.fromAddress,
     to: plan.to,
     subject: plan.subject,
-    bodyText: textOfHtml(plan.body),
+    bodyText: plan.text,
     bodyHtml: plan.body,
     actor,
   })

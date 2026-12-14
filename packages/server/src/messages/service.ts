@@ -179,25 +179,40 @@ function newMessageId(fromAddress: string): string {
 /** Block-level closers that read as a line break. */
 const BREAK_TAGS = new Set(['br', 'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'tr'])
 
+/** In an email's text part, closers that end a paragraph rather than a line. */
+const PARAGRAPH_TAGS = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'table', 'blockquote'])
+
 /**
  * HTML reduced to something readable, for the thread view and the plain-text
  * part of a template email. A scan rather than a regex strip: every `<...>`
  * is dropped whole, and a script or style element with all it holds. The
  * result is shown and sent as text, never as HTML.
+ *
+ * With `email`, it is laid out as a text email (#175): whitespace in the
+ * source collapses as a browser would, paragraphs are separated by a blank
+ * line, list items start with "- ", and a link keeps where it goes:
+ * `label (https://…)`, or the address alone when the label already is it.
+ * The thread view of inbound mail keeps the plain reduction.
  */
-export function textOfHtml(html: string): string {
+export function textOfHtml(html: string, options: { email?: boolean } = {}): string {
+  const email = options.email === true
   let text = ''
   let i = 0
+  /** Open links: where each label starts in `text`, and its target. */
+  const anchors: { start: number; href: string | undefined }[] = []
+  const append = (segment: string) => {
+    text += email ? segment.replace(/\s+/g, ' ') : segment
+  }
   // Once, not per element: lowercasing inside the loop would cost the length
   // of the whole message for every script tag in it.
   const lower = html.toLowerCase()
   while (i < html.length) {
     const open = html.indexOf('<', i)
     if (open === -1) {
-      text += html.slice(i)
+      append(html.slice(i))
       break
     }
-    text += html.slice(i, open)
+    append(html.slice(i, open))
     const close = html.indexOf('>', open + 1)
     if (close === -1) break
     const tag = /^\/?\s*([a-z0-9]+)/i.exec(html.slice(open + 1, close))?.[1]?.toLowerCase() ?? ''
@@ -208,19 +223,85 @@ export function textOfHtml(html: string): string {
       if (end === -1) break
       const after = html.indexOf('>', end)
       i = after === -1 ? html.length : after + 1
+    } else if (!email) {
+      if (BREAK_TAGS.has(tag) && (closing || tag === 'br')) text += '\n'
+    } else if (tag === 'a') {
+      if (!closing) anchors.push({ start: text.length, href: hrefOf(html.slice(open + 1, close)) })
+      else {
+        const anchor = anchors.pop()
+        if (anchor?.href !== undefined) text += linkSuffix(decodeEntities(text.slice(anchor.start)), anchor.href)
+      }
+    } else if (tag === 'li') {
+      // The opener starts the line, so a closer adds nothing between items.
+      if (!closing) text += '\n- '
+    } else if (PARAGRAPH_TAGS.has(tag)) {
+      text += '\n\n'
     } else if (BREAK_TAGS.has(tag) && (closing || tag === 'br')) {
       text += '\n'
     }
   }
+  const decoded = decodeEntities(text)
+  return (email ? decoded.replace(/[ \t]*\n[ \t]*/g, '\n') : decoded).replace(/\n{3,}/g, '\n\n').trim()
+}
+
+/** Named entities an operator's template is likely to hold, beyond the five every HTML has. */
+const NAMED_ENTITIES: Record<string, string> = {
+  mdash: '\u2014',
+  ndash: '\u2013',
+  hellip: '\u2026',
+  lsquo: '\u2018',
+  rsquo: '\u2019',
+  ldquo: '\u201c',
+  rdquo: '\u201d',
+  bull: '\u2022',
+  middot: '\u00b7',
+  copy: '\u00a9',
+  reg: '\u00ae',
+  trade: '\u2122',
+}
+
+/** A numeric reference, or undefined for one that names no character. */
+function codePoint(raw: string, radix: number): string | undefined {
+  const value = Number.parseInt(raw, radix)
+  return Number.isInteger(value) && value > 0 && value <= 0x10ffff && !(value >= 0xd800 && value <= 0xdfff)
+    ? String.fromCodePoint(value)
+    : undefined
+}
+
+function decodeEntities(text: string): string {
   return text
+    .replace(/&([a-z]+);/g, (whole, name: string) => NAMED_ENTITIES[name] ?? whole)
+    .replace(/&#x([0-9a-f]{1,6});/gi, (whole, hex: string) => codePoint(hex, 16) ?? whole)
+    .replace(/&#([0-9]{1,7});/g, (whole, dec: string) => codePoint(dec, 10) ?? whole)
     .replace(/&nbsp;/g, ' ')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&amp;/g, '&')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
+}
+
+/** An `<a …>` tag's href, quoted or bare, or undefined when it has none worth showing. */
+function hrefOf(tag: string): string | undefined {
+  const match = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(tag)
+  const raw = (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').trim()
+  if (raw === '' || raw.startsWith('#')) return undefined
+  // A target that is itself markup cannot be kept as text without leaking tags.
+  return raw.includes('<') ? undefined : raw
+}
+
+/**
+ * What follows a link's label: ` (target)`, or nothing when the label already
+ * says it, so `<a href="https://x">https://x</a>` is not written twice. The
+ * target goes in still entity-encoded, like the text around it, for the
+ * caller's one decode pass; only the comparison reads it decoded.
+ */
+function linkSuffix(label: string, href: string): string {
+  const raw = href.replace(/^mailto:/i, '')
+  const target = decodeEntities(href)
+  const shown = label.trim()
+  if (shown === target || shown === decodeEntities(raw)) return ''
+  return shown === '' ? raw : ` (${raw})`
 }
 
 /** A composed message's text as the HTML part: escaped, line breaks kept. */

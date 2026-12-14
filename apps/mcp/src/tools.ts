@@ -1332,12 +1332,20 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
         'does not compile is refused with the message Handlebars gave, and nothing is saved. ' +
         'This changes what real leads are sent from the next one onwards — preview first. ' +
         'Saving a stage_changed:<stage id> template that does not exist yet creates it, and needs ' +
-        'both subject and body.',
+        'both subject and body. Every template email also has a plain-text part: made from the ' +
+        'rendered HTML (links as "label (url)") unless textBody gives its own source, not HTML-escaped; ' +
+        'textBody null goes back to the made text.',
       inputSchema: z.object({
         funnelId: SCOPE,
         trigger: TRIGGER,
         subject: z.string().min(1).max(MAX_TEMPLATE_SUBJECT_LENGTH).optional(),
         body: z.string().min(1).max(MAX_TEMPLATE_BODY_LENGTH).optional().describe('HTML body.'),
+        textBody: z
+          .string()
+          .max(MAX_TEMPLATE_BODY_LENGTH)
+          .nullable()
+          .optional()
+          .describe('Plain-text part source; null to make it from the HTML again.'),
         enabled: z.boolean().optional().describe('False stops this email being sent at all.'),
       }),
       // The previous source is gone, there is no version history, and
@@ -1372,6 +1380,7 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
       description:
         'Renders a template and saves nothing, so you can iterate without sending anything. ' +
         'Pass subject and body to preview a draft; leave them out to render what is stored. ' +
+        'The answer includes the plain-text part (text) and whether it was made from the HTML. ' +
         'Without leadId it renders against a built-in sample lead, so it works on an instance ' +
         'that has no leads yet.',
       inputSchema: z.object({
@@ -1379,6 +1388,7 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
         trigger: TRIGGER,
         subject: z.string().min(1).max(MAX_TEMPLATE_SUBJECT_LENGTH).optional(),
         body: z.string().min(1).max(MAX_TEMPLATE_BODY_LENGTH).optional(),
+        textBody: z.string().max(MAX_TEMPLATE_BODY_LENGTH).nullable().optional(),
         leadId: z.number().int().positive().optional().describe('Render against this real lead.'),
       }),
       annotations: { readOnlyHint: true },

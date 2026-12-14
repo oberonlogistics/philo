@@ -496,6 +496,8 @@ const SETTINGS_MESSAGES: Record<string, string> = {
   // "Parse error on line 2" is the half that says where to look.
   invalid_subject_template: 'The subject is not valid Handlebars, so nothing was saved.',
   invalid_body_template: 'The body is not valid Handlebars, so nothing was saved.',
+  invalid_text_body: `The plain text has to fit within ${MAX_TEMPLATE_BODY_LENGTH} characters.`,
+  invalid_text_body_template: 'The plain text is not valid Handlebars, so nothing was saved.',
   invalid_lead: 'That lead no longer exists, so there was nothing to preview against.',
   not_found: 'That template no longer exists. Reload and try again.',
   // Reachable before the body's own cap bites: the server bounds the request in
@@ -618,7 +620,7 @@ export function fetchEmailTemplates(signal?: AbortSignal, funnelId?: number): Pr
 /** Refused outright if the source does not render, so nothing saves silently. */
 export function updateEmailTemplate(
   trigger: string,
-  patch: { subject?: string; body?: string; enabled?: boolean },
+  patch: { subject?: string; body?: string; textBody?: string | null; enabled?: boolean },
   funnelId?: number,
 ): Promise<EmailTemplate> {
   return philo.emailTemplates.update(trigger, patch, funnelId)

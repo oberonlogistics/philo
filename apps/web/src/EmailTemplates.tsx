@@ -68,7 +68,7 @@ function labelOf(trigger: string, stages: StageRecord[]): { title: string; when:
 
 /** A stage email added on this screen and not saved yet. */
 function blankTemplate(trigger: string): EmailTemplate {
-  return { trigger, subject: '', body: '', enabled: true, updatedAt: '' }
+  return { trigger, subject: '', body: '', textBody: null, enabled: true, updatedAt: '' }
 }
 
 export interface EmailTemplatesProps {
@@ -178,6 +178,11 @@ interface TemplateEditorProps {
 function TemplateEditor({ template, funnelId, label, onDeleted }: TemplateEditorProps) {
   const [subject, setSubject] = useState(template.subject)
   const [body, setBody] = useState(template.body)
+  /** The plain-text part's own source, or null: made from the HTML when sent — #175. */
+  const [textBody, setTextBody] = useState<string | null>(template.textBody)
+  const [tab, setTab] = useState<'html' | 'text'>('html')
+  /** What the Plain text tab shows while the text is made from the HTML. */
+  const [madeText, setMadeText] = useState<EmailTemplatePreview | undefined>(undefined)
   const [enabled, setEnabled] = useState(template.enabled)
   /** Empty means the server's sample lead. A string, so a half-typed id is not a number. */
   const [leadId, setLeadId] = useState('')
@@ -194,6 +199,7 @@ function TemplateEditor({ template, funnelId, label, onDeleted }: TemplateEditor
     return {
       subject,
       body,
+      textBody,
       ...(leadId.trim() !== '' && Number.isInteger(id) && id > 0 ? { leadId: id } : {}),
     }
   }
@@ -215,11 +221,12 @@ function TemplateEditor({ template, funnelId, label, onDeleted }: TemplateEditor
   function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     void run(async () => {
-      const stored = await updateEmailTemplate(template.trigger, { subject, body, enabled }, funnelId)
+      const stored = await updateEmailTemplate(template.trigger, { subject, body, textBody, enabled }, funnelId)
       // Answered with what was stored, so the boxes show the trimmed subject the
       // server actually kept rather than what was typed at it.
       setSubject(stored.subject)
       setBody(stored.body)
+      setTextBody(stored.textBody)
       setEnabled(stored.enabled)
       setSaved(true)
       // A preview describes the boxes it was taken from. Leaving one up next to
@@ -237,6 +244,40 @@ function TemplateEditor({ template, funnelId, label, onDeleted }: TemplateEditor
       setPreview(await previewEmailTemplate(template.trigger, draft(), funnelId))
       return 'Preview updated.'
     })
+  }
+
+  /**
+   * The text made from the boxes as they stand. Asked of the server rather
+   * than worked out here, so the tab shows exactly what would be sent.
+   */
+  async function makeText(): Promise<EmailTemplatePreview> {
+    const made = await previewEmailTemplate(template.trigger, { ...draft(), textBody: null }, funnelId)
+    setMadeText(made)
+    return made
+  }
+
+  function showTab(next: 'html' | 'text') {
+    setTab(next)
+    if (next !== 'text' || textBody !== null) return
+    setMadeText(undefined)
+    setError(undefined)
+    makeText().catch(setError)
+  }
+
+  function handleEditText() {
+    void run(async () => {
+      // Started from the body's source, so every {{variable}} is still in it.
+      setTextBody((madeText ?? (await makeText())).generatedTextSource)
+      return 'Editing the plain text. It is sent as written once you save.'
+    })
+  }
+
+  function handleUseMadeText() {
+    setTextBody(null)
+    setStatus(undefined)
+    setMadeText(undefined)
+    setError(undefined)
+    makeText().catch(setError)
   }
 
   function handleDelete() {
@@ -290,16 +331,91 @@ function TemplateEditor({ template, funnelId, label, onDeleted }: TemplateEditor
             onChange={(event) => setSubject(event.target.value)}
           />
         </label>
-        <label className="field">
-          <span className="field-label">Body (HTML)</span>
-          <textarea
-            className="template-body"
-            value={body}
-            rows={10}
-            maxLength={MAX_TEMPLATE_BODY_LENGTH}
-            onChange={(event) => setBody(event.target.value)}
-          />
-        </label>
+        <div className="template-parts">
+          <div className="template-tabs" role="tablist" aria-label="Body">
+            <button
+              type="button"
+              role="tab"
+              id={`${template.trigger}-tab-html`}
+              aria-selected={tab === 'html'}
+              aria-controls={`${template.trigger}-panel`}
+              onClick={() => showTab('html')}
+            >
+              HTML
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id={`${template.trigger}-tab-text`}
+              aria-selected={tab === 'text'}
+              aria-controls={`${template.trigger}-panel`}
+              onClick={() => showTab('text')}
+            >
+              Plain text
+            </button>
+          </div>
+          <div
+            role="tabpanel"
+            id={`${template.trigger}-panel`}
+            aria-labelledby={`${template.trigger}-tab-${tab}`}
+            className="template-part"
+          >
+            {tab === 'html' ? (
+              <label className="field">
+                <span className="field-label">Body (HTML)</span>
+                <textarea
+                  className="template-body"
+                  value={body}
+                  rows={10}
+                  maxLength={MAX_TEMPLATE_BODY_LENGTH}
+                  onChange={(event) => setBody(event.target.value)}
+                />
+              </label>
+            ) : textBody === null ? (
+              <>
+                <p className="hint">
+                  Every email goes with a plain-text copy, for spam filters and text-only mail apps. This one is
+                  made from the HTML body each time it is sent, with links written out. Shown for the{' '}
+                  {madeText?.leadId == null ? 'sample lead' : `lead #${madeText.leadId}`}.
+                </p>
+                {madeText === undefined ? (
+                  <p className="empty">Making the text…</p>
+                ) : (
+                  <pre className="template-text" aria-label="Plain text as sent">
+                    {madeText.text}
+                  </pre>
+                )}
+                <div>
+                  <button type="button" disabled={busy} onClick={handleEditText}>
+                    Edit plain text
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <label className="field">
+                  <span className="field-label">Plain text</span>
+                  <textarea
+                    className="template-body"
+                    value={textBody}
+                    rows={10}
+                    maxLength={MAX_TEMPLATE_BODY_LENGTH}
+                    onChange={(event) => setTextBody(event.target.value)}
+                  />
+                </label>
+                <p className="hint">
+                  Sent as written beside the HTML, with the same variables. Not HTML: tags show as typed. Edits to
+                  the HTML body no longer change it.
+                </p>
+                <div>
+                  <button type="button" className="link-button" disabled={busy} onClick={handleUseMadeText}>
+                    Make it from the HTML again
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
         <label className="field template-lead">
           <span className="field-label">Preview against lead</span>
           <input
@@ -342,6 +458,10 @@ function Preview({ preview, title }: { preview: EmailTemplatePreview; title: str
       <p className="preview-subject">{preview.subject}</p>
       <p className="field-label">Body</p>
       <PreviewFrame html={preview.body} title={`${title} preview`} />
+      <p className="field-label">Plain text{preview.textGenerated ? ' (made from the HTML)' : ''}</p>
+      <pre className="template-text" aria-label={`${title} plain text`}>
+        {preview.text}
+      </pre>
       <p className="hint">
         {preview.leadId === null
           ? 'Rendered against a sample lead.'

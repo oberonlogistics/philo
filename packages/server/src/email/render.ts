@@ -130,3 +130,12 @@ export function renderSubjectResult(source: string, context: TemplateContext): R
 export function renderSubject(source: string, context: TemplateContext): string | undefined {
   return swallow(renderSubjectResult(source, context))
 }
+
+/**
+ * A template's own plain-text part (#175). Not escaped — it is sent as
+ * `text/plain`, where `&amp;` would be shown literally — and, unlike a
+ * subject, free to keep its line breaks.
+ */
+export function renderTextResult(source: string, context: TemplateContext): RenderResult {
+  return render(source, context, true)
+}
