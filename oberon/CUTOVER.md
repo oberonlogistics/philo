@@ -2005,3 +2005,142 @@ Leads and replies that arrived after the backup are lost from the restored datab
 2026-12-09; a production rollback of release 7 has not been run.
 
 Keep `prerelease7/` (on the host and off it) and the `.r6` / `.pre-r7` files until the next release has run cleanly.
+
+## Release 8 (Meta website `Lead` for consented website leads, `ol-v0.11.0-2`)
+
+**Draft.** Release 8 is fork PR #58 (issue #57), still a draft when this section was written. The tag `ol-v0.11.0-2`
+does not exist yet: it is cut on the merge commit once the PR is merged and `main` is green. The package version stays
+`0.11.0`, so the tag follows `ol-v0.11.0-1` with the next build number. It adds **one migration**,
+`0032_conversion_website_contexts`, so it is not image-only and follows release 7's procedure. No env key, port,
+mount or Dockerfile change. The way back is release 7's: restore the named pre-upgrade backup (DEPLOY.md §6 R2).
+
+What the release changes:
+
+- **Meta conversions, consented website leads only (`web_lead=true`):** a new lead's first event is `Lead`, sent as a
+  website event (`action_source: "website"`) with `event_source_url`, `user_data.client_user_agent` and, when known,
+  `client_ip_address`. Its `event_id` is the form's optional `event_id`, else the stable `philo-<lead id>-<hash>`.
+  A stored first-stage mapping of `CRMLead` is read as `Lead` in code, so `CRMLead` is never sent and no data
+  migration or connection update is needed.
+- **Stage events** (Offer, Hired, Rejected) stay CRM events: `action_source: "system_generated"` with the CRM
+  `custom_data`. There is no CLOSED stage or mapping in the driver funnel, and none is added.
+- **No phone hash** goes to Meta, whatever `contact_fields` says.
+- **Lead Ads leads and leads without `web_lead=true`** are still not sent. The consent key and opt-out list are
+  unchanged.
+- Without a user agent or a page, the first event still goes as `Lead`, but as a CRM event
+  (`action_source: "system_generated"`).
+- Intake, the acknowledgement, notifications and outbound mail are otherwise unchanged. `event_id` and `page_url`
+  are never stored in the lead's fields.
+
+| | After release 7 | After release 8 |
+|---|---|---|
+| Image | `ol-v0.11.0-1` (`5491b30`), version `0.11.0` | `ol-v0.11.0-2` (merge commit of PR #58), version `0.11.0` |
+| Data | 32 migrations (`32\|1796848684552`) | **The same volume**, migrated in place by `0032` to 33 (`33\|1797270383591`) |
+| New table | none | `conversion_website_contexts` (empty; rows live only between intake and the first event) |
+| Env | `?v=ol-v0.11.0-1` | `?v=ol-v0.11.0-2`; key names unchanged |
+| Health | `/version` reports `0.11.0` | `/version` reports `0.11.0` (unchanged, so check the image revision too) |
+
+### Release 8: cut and check the release
+
+From a checkout of the fork, after PR #58 is merged:
+
+```sh
+git fetch origin --tags
+REL8_COMMIT=$(git rev-parse ol-v0.11.0-2^{commit})
+git merge-base --is-ancestor $REL8_COMMIT origin/main && echo on-main                     # on-main
+git diff --name-only ol-v0.11.0-1 $REL8_COMMIT -- 'packages/server/drizzle/*.sql'          # exactly 0032_conversion_website_contexts.sql
+git ls-tree --name-only $REL8_COMMIT packages/server/drizzle/ | grep -c '\.sql$'           # 33
+git show $REL8_COMMIT:packages/server/drizzle/meta/_journal.json | grep -c '"when": 1797270383591'   # 1 (0032's, the newest)
+git show $REL8_COMMIT:package.json | grep '"version"'                                     # "version": "0.11.0"
+git diff --name-only ol-v0.11.0-1 $REL8_COMMIT -- Dockerfile '*compose*' '*.env*'          # nothing
+```
+
+If the drizzle diff lists anything but `0032_conversion_website_contexts.sql`, or the newest journal entry is not
+0032's, stop. Then check the image: its `org.opencontainers.image.revision` label is `$REL8_COMMIT`, and
+`/app/package.json` says `0.11.0`.
+
+### Release 8: the migration it applies
+
+| Migration | `when` | What it does |
+|---|---|---|
+| `0032_conversion_website_contexts` | `1797270383591` | `CREATE TABLE conversion_website_contexts (lead_id integer PRIMARY KEY REFERENCES leads(id) ON DELETE cascade, event_id text, event_source_url text, client_user_agent text, client_ip_address text, created_at integer NOT NULL)` |
+
+It is additive: no existing table, column or row changes, and `conversion_connections` is not rewritten.
+
+### Release 8: settings it adds or changes
+
+- **`PHILO_WEB_HOST_SCRIPT_URL`**: the `?v=` bump from `ol-v0.11.0-1` to `ol-v0.11.0-2`, in both env files.
+- **`image:`** in `compose.yaml`: the release 7 image → `"$IMG"`.
+- **Meta connection:** no change needed. The stored `CRMLead` mapping is read as `Lead` by the new code. Confirm
+  after the deploy with `list_conversion_connections`: the first stage's `eventName` reads `Lead`. Do not update the
+  connection as part of the deploy.
+- Nothing else. Compare env key names only, never values, as in release 7.
+
+### Release 8: rehearse on a copy
+
+Release 7's rehearsal, with `IMG` (the new tag and digest), `R7_IMG` (the running `ol-v0.11.0-1`), `H`,
+`PRE='32|1796848684552'` and `POST='33|1797270383591'`. Scrub the copy before each boot as in release 7, and also disable the conversion connections
+(`UPDATE conversion_connections SET enabled=0`) so the copy cannot send a conversion.
+
+1. Before the first boot: online backup of production onto the scratch volume, scrub, then record
+   `PRAGMA integrity_check` `ok`, the migration line `32|1796848684552`, no `conversion_website_contexts` table, and
+   the counts and config fingerprints as in release 7, plus `contact_fields` of the Meta connection.
+2. Boot `"$IMG"`: healthy, `/version` `0.11.0`, no log errors.
+3. After stopping it: migration line `33|1797270383591`; `conversion_website_contexts` exists and is empty; every
+   other `sqlite_master` entry is identical to the backup's; counts and fingerprints unchanged;
+   `PRAGMA foreign_key_check` prints nothing.
+4. Restore the copy from the step 1 backup, scrub, boot `"$R7_IMG"`: healthy, migration line `32|1796848684552`.
+   The old image ignores the extra table if the new database is kept; the rollback still restores the backup.
+5. Delete the copy, its volume and the rehearsal backup straight away.
+
+### Release 8: the upgrade
+
+1. **Back up** to a named file and verify it, right before the swap: release 7's step 1 with `prerelease8` and
+   `philo-prerelease8.db`. Copy both key files, `compose.yaml`, both env files and the deploy `philo.env` beside it,
+   hash all seven into `prerelease8.sha256` and run `sha256sum -c`. Expect `ok` and `32|1796848684552`, then the
+   counts. Save the fingerprints as `fp.pre`. Keep a verified copy off the host too.
+2. **Swap the container:** check production runs `"$R7_IMG"` and both images are present. Keep `compose.yaml.r7`
+   and the `.pre-r8` env files. Edit `image:` to `"$IMG"`, bump `?v=` to `ol-v0.11.0-2`, confirm only the `image:`
+   line differs and env key names are unchanged, then `docker-compose -p philo -f compose.yaml up -d` and the
+   bounded wait (240 s). If the wait fails, go straight to the rollback.
+3. **Post-boot check**, read-only:
+   - migration line **`33|1797270383591`**, `integrity_check` `ok`, `foreign_key_check` empty;
+   - `conversion_website_contexts` exists and is empty;
+   - fingerprints match `fp.pre`: Meta connection (enabled, consent key `web_lead`, same `contact_fields`),
+     webhook 1, From settings and reply domain unchanged;
+   - lead, funnel, user, webhook and `lead_messages` counts match the backup's;
+   - boot lines as before, and the inbound receiver still listens.
+4. **Post-checks:** `GET /version` `0.11.0`; `scripts/health-check.sh` at 0 failures; sign-in redirect, `/mcp`
+   `401`, host script at `?v=ol-v0.11.0-2`; both intake forms answer the preflight and an empty post as before;
+   inbound STARTTLS certificate unchanged; the log has no errors since the start.
+5. **Website and lead-form smoke test** (standing rule: after every Philo upgrade):
+   - submit the spam-trap payloads (`_hp` filled) to each website lead form and the driver intake, as in the daily
+     smoke test;
+   - check each is filed as spam, with no acknowledgement, notification, webhook or Meta event, and no row in
+     `conversion_website_contexts`;
+   - check the live form labels and fields;
+   - delete the smoke-test leads afterwards, and check the lead count is back to the backup's. Deleting leads needs
+     its own go-ahead.
+6. **Meta TEST payload**, only after Forge's go:
+   - note the connection's `config`, then set `testEventCode` to `TEST2711` temporarily with
+     `update_conversion_connection` (keep `datasetId` unchanged);
+   - run `test_conversion_connection` once. It sends one website `Lead` built from example data
+     (`test@example.test`), which lands in Events Manager's Test Events tab and never counts;
+   - check the connection's last outcome is `200`;
+   - set `testEventCode` back to `""` and confirm with `list_conversion_connections`.
+   - While the code is set, real events would also carry it, so do this outside business submissions and clear it
+     straight away.
+
+### Release 8: rollback
+
+DEPLOY.md §6 R2's restore path, as release 7's rollback.
+
+1. Stop Philo (`docker-compose -p philo -f compose.yaml stop`).
+2. Move the release 8 database aside, unread, to `failed-r8/` on the data volume. Keep it.
+3. Copy `prerelease8/philo-prerelease8.db` in as `philo.db` (check with `immutable=1`), fix ownership.
+4. Put back `compose.yaml.r7` and the `.pre-r8` env files, `docker-compose -p philo -f compose.yaml up -d`, wait
+   for healthy on `"$R7_IMG"`.
+5. Re-run the post-checks: migration line `32|1796848684552`, `/version` `0.11.0`, host script at
+   `?v=ol-v0.11.0-1`, health check 0 failures.
+
+Leads, replies and edits made after the backup are lost from the restored database; carry them over from
+`failed-r8/` by hand (DEPLOY.md §6 R2). Events already sent to Meta cannot be taken back.
