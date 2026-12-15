@@ -2,12 +2,14 @@ import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { conversionEventId, startConversionDelivery } from '../src/conversions/dispatch.ts'
 import { isConsent, normalizeEmail, normalizePhone } from '../src/conversions/hashing.ts'
-import { META_GRAPH_VERSION, metaProvider } from '../src/conversions/meta.ts'
+import { META_GRAPH_VERSION, metaProvider, parseMetaEventsResponse } from '../src/conversions/meta.ts'
 import { ChangeFeed } from '../src/events/feed.ts'
 import { cleanupTestApps, createTestApp, defaultFormKey, jsonPost, setupAdmin, type TestApp } from './support/app.ts'
 
 beforeEach(() => {
   vi.spyOn(console, 'log').mockImplementation(() => {})
+  vi.spyOn(console, 'info').mockImplementation(() => {})
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
   vi.spyOn(console, 'error').mockImplementation(() => {})
 })
 
@@ -140,6 +142,34 @@ describe('normalization', () => {
     expect(metaProvider.normalizeId('fbc', FBC)).toBe(FBC)
     expect(metaProvider.normalizeId('fbc', 'fb.1.x.y')).toBeUndefined()
     expect(metaProvider.normalizeId('gclid', 'abc')).toBeUndefined()
+  })
+
+  it('parses Meta\'s /events success body without reading user data', () => {
+    expect(parseMetaEventsResponse('{"events_received":1,"messages":[],"fbtrace_id":"AYz"}')).toEqual({
+      eventsReceived: 1,
+      messages: [],
+      fbtraceId: 'AYz',
+    })
+    expect(parseMetaEventsResponse('{"events_received":0,"messages":["filtered"],"fbtrace_id":"x"}')).toEqual({
+      eventsReceived: 0,
+      messages: ['filtered'],
+      fbtraceId: 'x',
+    })
+    expect(parseMetaEventsResponse('{"fbtrace_id":"only"}')).toEqual({
+      eventsReceived: undefined,
+      messages: undefined,
+      fbtraceId: 'only',
+    })
+    expect(parseMetaEventsResponse('not-json')).toEqual({
+      eventsReceived: undefined,
+      messages: undefined,
+      fbtraceId: undefined,
+    })
+    expect(parseMetaEventsResponse('[]')).toEqual({
+      eventsReceived: undefined,
+      messages: undefined,
+      fbtraceId: undefined,
+    })
   })
 })
 
@@ -612,16 +642,98 @@ describe('send each lead once (ADR-0023, #149)', () => {
     expect(h.calls).toHaveLength(2)
   })
 
-  it('drops its record with the lead', async () => {
-    const h = await harness()
+  it('keeps the send audit when the lead is deleted', async () => {
+    const h = await harness([[200, { events_received: 1, messages: [], fbtrace_id: 'trace-keep' }]])
     await enabled(h)
     const leadId = await submit(h, { email: 'a@example.com', meta_lead_id: LEAD_ID })
     await settle(() => h.calls.length > 0)
     await pause(20)
-    const rows = () => h.testApp.db.$client.prepare('SELECT count(*) AS n FROM conversion_sends').get() as { n: number }
-    expect(rows().n).toBe(1)
+    const before = h.testApp.db.$client
+      .prepare(
+        'SELECT lead_id, event_id, action_source, events_received, fbtrace_id, http_status FROM conversion_sends',
+      )
+      .get() as {
+      lead_id: number
+      event_id: string
+      action_source: string
+      events_received: number
+      fbtrace_id: string
+      http_status: number
+    }
+    expect(before).toMatchObject({
+      lead_id: leadId,
+      action_source: 'system_generated',
+      events_received: 1,
+      fbtrace_id: 'trace-keep',
+      http_status: 200,
+    })
+    expect(before.event_id).toMatch(new RegExp(`^philo-${leadId}-`))
     await h.api(`/leads/${leadId}`, { method: 'DELETE' })
-    expect(rows().n).toBe(0)
+    const after = h.testApp.db.$client
+      .prepare(
+        'SELECT lead_id, event_id, action_source, events_received, fbtrace_id, http_status FROM conversion_sends',
+      )
+      .get() as {
+      lead_id: number | null
+      event_id: string
+      action_source: string
+      events_received: number
+      fbtrace_id: string
+      http_status: number
+    }
+    expect(after).toMatchObject({
+      lead_id: null,
+      event_id: before.event_id,
+      action_source: 'system_generated',
+      events_received: 1,
+      fbtrace_id: 'trace-keep',
+      http_status: 200,
+    })
+  })
+
+  it('treats HTTP 200 with events_received 0 as a failed send', async () => {
+    const warn = vi.mocked(console.warn)
+    const h = await harness([
+      [200, { events_received: 0, messages: ['No events received'], fbtrace_id: 'trace-zero' }],
+      [200, { events_received: 0, messages: ['No events received'], fbtrace_id: 'trace-zero' }],
+      [200, { events_received: 0, messages: ['No events received'], fbtrace_id: 'trace-zero' }],
+    ])
+    await enabled(h, { stageEvents: [{ stageId: h.stages[1]!.id }] })
+    const leadId = await submit(h, { email: 'a@example.com', meta_lead_id: LEAD_ID })
+    await move(h, leadId, 1)
+    await settle(() => h.calls.length > 0)
+    await pause(80)
+    // Permanent: no retries after the first answer, claim released.
+    expect(h.calls).toHaveLength(1)
+    expect(await counts(h)).toEqual({ sent: 0, skipped: 0 })
+    expect(
+      h.testApp.db.$client.prepare('SELECT count(*) AS n FROM conversion_sends').get() as { n: number },
+    ).toEqual({ n: 0 })
+    const [connection] = ((await (await h.api(`/funnels/${h.funnelId}/conversions`)).json()) as {
+      connections: Array<{ lastOutcome: { ok: boolean; error: string | null; status: number | null } }>
+    }).connections
+    expect(connection!.lastOutcome).toMatchObject({
+      ok: false,
+      status: 200,
+      error: 'HTTP 200: events_received=0',
+    })
+    expect(warn.mock.calls.some((call) => call[0] === 'meta conversion send rejected')).toBe(true)
+  })
+
+  it('treats HTTP 200 with events_received missing as a failed send', async () => {
+    const h = await harness([[200, { fbtrace_id: 'trace-missing' }]])
+    await enabled(h)
+    await submit(h, { email: 'a@example.com', meta_lead_id: LEAD_ID })
+    await settle(() => h.calls.length > 0)
+    await pause(40)
+    const [connection] = ((await (await h.api(`/funnels/${h.funnelId}/conversions`)).json()) as {
+      connections: Array<{ lastOutcome: { ok: boolean; error: string | null }; sentSinceBoot: number }>
+    }).connections
+    expect(connection!.lastOutcome).toMatchObject({
+      ok: false,
+      error: 'HTTP 200: events_received=missing',
+    })
+    expect(connection!.sentSinceBoot).toBe(0)
   })
 })
 

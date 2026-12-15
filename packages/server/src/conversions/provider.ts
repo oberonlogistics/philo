@@ -18,6 +18,11 @@ export interface Conversion {
   eventId: string
   eventName: string
   occurredAt: Date
+  /**
+   * Philo's lead id — for the send ledger and logs only. Adapters never put it
+   * on the wire (the platform sees `externalId` and its own ids).
+   */
+  leadId: number
   /** The platform's own ids for the lead, by id type, already checked by `normalizeId`. */
   ids: Record<string, string>
   /** SHA-256 hex of the normalized email, when it may be sent. */
@@ -50,6 +55,12 @@ export interface SendOutcome {
   /** A failure a retry cannot fix — a revoked token, a malformed id. Not retried. */
   permanent: boolean
   error: string | null
+  /**
+   * Optional platform audit, filled by adapters that parse a success body
+   * (Meta's `events_received` / `fbtrace_id`). Absent on adapters that do not.
+   */
+  eventsReceived?: number | null | undefined
+  fbtraceId?: string | null | undefined
 }
 
 /** How an adapter reaches its platform. Tests substitute their own. */

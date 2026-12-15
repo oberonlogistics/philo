@@ -715,7 +715,8 @@ export const conversionConnections = sqliteTable(
 /**
  * What each connection already reported — ADR-0023: one row per lead, event and
  * connection, claimed when the conversion is queued and stamped when it went.
- * A row whose `sent_at` is null is a send in flight.
+ * A row whose `sent_at` is null is a send in flight. Deleting a lead nulls
+ * `lead_id` so the audit trail (event id, Meta's answer) survives.
  */
 export const conversionSends = sqliteTable(
   'conversion_sends',
@@ -723,11 +724,19 @@ export const conversionSends = sqliteTable(
     connectionId: integer('connection_id')
       .notNull()
       .references(() => conversionConnections.id, { onDelete: 'cascade' }),
-    leadId: integer('lead_id')
-      .notNull()
-      .references(() => leads.id, { onDelete: 'cascade' }),
+    leadId: integer('lead_id').references(() => leads.id, { onDelete: 'set null' }),
     eventName: text('event_name').notNull(),
     sentAt: timestamp('sent_at'),
+    /** The `event_id` Philo posted, when the send went. */
+    eventId: text('event_id'),
+    /** Meta's `action_source` on the wire (`website` or `system_generated`). */
+    actionSource: text('action_source'),
+    /** Meta's `events_received` from the response body. */
+    eventsReceived: integer('events_received'),
+    /** Meta's `fbtrace_id` from the response body. */
+    fbtraceId: text('fbtrace_id'),
+    /** The HTTP status of the platform answer that stamped this send. */
+    httpStatus: integer('http_status'),
     createdAt: createdAt(),
   },
   (table) => [primaryKey({ columns: [table.connectionId, table.leadId, table.eventName] })],

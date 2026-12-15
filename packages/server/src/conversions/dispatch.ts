@@ -114,6 +114,7 @@ export function buildConversion(
     eventId: site?.eventId ?? conversionEventId(target.id, lead.id, eventName),
     eventName,
     occurredAt: new Date(change.occurredAt),
+    leadId: lead.id,
     ids,
     emailHash,
     phoneHash,
@@ -208,7 +209,15 @@ export function startConversionDelivery(db: Db, feed: ChangeFeed, tuning: Conver
         record(connectionId, outcome)
         if (outcome.ok) {
           try {
-            for (const item of batch) markSent(db, connectionId, item.leadId, item.conversion.eventName)
+            for (const item of batch) {
+              markSent(db, connectionId, item.leadId, item.conversion.eventName, {
+                eventId: item.conversion.eventId,
+                actionSource: item.conversion.website === undefined ? 'system_generated' : 'website',
+                eventsReceived: outcome.eventsReceived ?? null,
+                fbtraceId: outcome.fbtraceId ?? null,
+                httpStatus: outcome.status,
+              })
+            }
           } catch (caught: unknown) {
             console.error('could not record a conversion send', caught)
           }

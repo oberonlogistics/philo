@@ -27,8 +27,33 @@ function sendKey(connectionId: number, leadId: number, eventName: string) {
   )
 }
 
-export function markSent(db: Db, connectionId: number, leadId: number, eventName: string): void {
-  db.update(conversionSends).set({ sentAt: new Date() }).where(sendKey(connectionId, leadId, eventName)).run()
+/** What the platform answered, plus the event Philo posted — stamped when the send went. */
+export interface SendAudit {
+  eventId: string
+  actionSource: string
+  eventsReceived: number | null
+  fbtraceId: string | null
+  httpStatus: number | null
+}
+
+export function markSent(
+  db: Db,
+  connectionId: number,
+  leadId: number,
+  eventName: string,
+  audit?: SendAudit,
+): void {
+  db.update(conversionSends)
+    .set({
+      sentAt: new Date(),
+      eventId: audit?.eventId ?? null,
+      actionSource: audit?.actionSource ?? null,
+      eventsReceived: audit?.eventsReceived ?? null,
+      fbtraceId: audit?.fbtraceId ?? null,
+      httpStatus: audit?.httpStatus ?? null,
+    })
+    .where(sendKey(connectionId, leadId, eventName))
+    .run()
 }
 
 /** Gives back a claim that never went, so a later entry can try again. */
