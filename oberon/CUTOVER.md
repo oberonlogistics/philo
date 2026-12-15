@@ -2144,3 +2144,147 @@ DEPLOY.md §6 R2's restore path, as release 7's rollback.
 
 Leads, replies and edits made after the backup are lost from the restored database; carry them over from
 `failed-r8/` by hand (DEPLOY.md §6 R2). Events already sent to Meta cannot be taken back.
+
+## Release 9 (Meta CAPI send audit, `ol-v0.11.0-3`)
+
+**Draft.** Release 9 is fork PR #60, squash-merged to `main` as `b54cb97`. The tag `ol-v0.11.0-3` does not exist
+yet: it is cut on `b54cb97` once this section is merged and `main` is green. The package version stays `0.11.0`,
+so the tag follows `ol-v0.11.0-2` with the next build number. It adds **one migration**,
+`0033_conversion_send_audit`, so it is not image-only and follows release 8's procedure. No env key, port, mount
+or Dockerfile change. The way back is release 8's: restore the named pre-upgrade backup (DEPLOY.md §6 R2).
+
+What the release changes:
+
+- **Send audit:** each `conversion_sends` row records, when the send went, the `event_id` Philo posted, the
+  `action_source` on the wire, and Meta's answer: `events_received`, `fbtrace_id` and the HTTP status.
+  Rows copied from before the upgrade keep these columns empty.
+- **Meta's response body is read:** a 2xx whose `events_received` is 0 or missing counts as a failed send
+  (permanent, no retry) and is recorded as the connection's last error.
+- **Log line per Meta send:** `meta conversion send` (info) or `meta conversion send rejected` (warn), with
+  `events_received`, `messages`, `fbtrace_id`, event name, `action_source`, `event_id`, lead id and whether a
+  test code was set. No contact hashes and no token.
+- **Lead deletion** sets `conversion_sends.lead_id` to null instead of deleting the row, so the audit trail
+  survives. Before, the row was deleted with the lead.
+- What is sent to Meta (event names, website/CRM choice, consent, no phone hash) is unchanged.
+
+| | After release 8 | After release 9 |
+|---|---|---|
+| Image | `ol-v0.11.0-2` (`c90a170`), version `0.11.0` | `ol-v0.11.0-3` (`b54cb97`), version `0.11.0` |
+| Data | 33 migrations (`33\|1797270383591`) | **The same volume**, migrated in place by `0033` to 34 (`34\|1797356803711`) |
+| `conversion_sends` | 5 columns; `lead_id` NOT NULL, FK to `leads` ON DELETE cascade | rebuilt: 10 columns (`event_id`, `action_source`, `events_received`, `fbtrace_id`, `http_status` added); `lead_id` nullable, FK ON DELETE set null; same rows |
+| Env | `?v=ol-v0.11.0-2` | `?v=ol-v0.11.0-3`; key names unchanged |
+| Health | `/version` reports `0.11.0` | `/version` reports `0.11.0` (unchanged, so check the image revision too) |
+
+### Release 9: cut and check the release
+
+From a checkout of the fork, after this section is merged:
+
+```sh
+git fetch origin --tags
+REL9_COMMIT=$(git rev-parse ol-v0.11.0-3^{commit})
+git merge-base --is-ancestor $REL9_COMMIT origin/main && echo on-main                     # on-main
+git diff --name-only ol-v0.11.0-2 $REL9_COMMIT -- 'packages/server/drizzle/*.sql'          # exactly 0033_conversion_send_audit.sql
+git ls-tree --name-only $REL9_COMMIT packages/server/drizzle/ | grep -c '\.sql$'           # 34
+git show $REL9_COMMIT:packages/server/drizzle/meta/_journal.json | grep -c '"when": 1797356803711'   # 1 (0033's, the newest)
+git show $REL9_COMMIT:package.json | grep '"version"'                                     # "version": "0.11.0"
+git diff --name-only ol-v0.11.0-2 $REL9_COMMIT -- Dockerfile '*compose*' '*.env*'          # nothing
+```
+
+If the drizzle diff lists anything but `0033_conversion_send_audit.sql`, or the newest journal entry is not
+0033's, stop. Then check the image: its `org.opencontainers.image.revision` label is `$REL9_COMMIT`, and
+`/app/package.json` says `0.11.0`.
+
+### Release 9: the migration it applies
+
+| Migration | `when` | What it does |
+|---|---|---|
+| `0033_conversion_send_audit` | `1797356803711` | Rebuilds `conversion_sends`: creates `__new_conversion_sends` with `lead_id integer` (nullable) referencing `leads(id)` ON DELETE set null, plus `event_id text`, `action_source text`, `events_received integer`, `fbtrace_id text`, `http_status integer`; copies `connection_id, lead_id, event_name, sent_at, created_at`; drops the old table; renames the new one. Primary key stays (`connection_id`, `lead_id`, `event_name`). |
+
+It rewrites one table but keeps every row: the row count and the old columns are unchanged, and the new columns
+are empty on copied rows. `conversion_connections` is not rewritten. The file's own `PRAGMA foreign_keys` lines
+do nothing inside the migrator's transaction; the migrator turns foreign keys off around all migrations
+(`packages/server/src/db/index.ts`) and checks referential integrity afterwards.
+
+Checked on a copy (a release 8 database brought to 33 migrations): after 0033 the migration line is
+`34|1797356803711`, the `conversion_sends` rows are the same, `integrity_check` is `ok` and
+`foreign_key_check` is empty.
+
+**Backward compatibility.** The old image (`ol-v0.11.0-2`) reads and writes `conversion_sends` by column name
+(claim insert, mark sent, release), so the extra columns and the nullable `lead_id` do not stop it, and its
+migrator ignores a newer migration it does not know. One behaviour differs: with the new schema, deleting a lead
+keeps its `conversion_sends` rows with `lead_id` null, where the old schema deleted them. That is harmless to the
+old image, but it is a data difference. **The rollback therefore restores the pre-migration backup** rather than
+running the old image on the migrated database.
+
+### Release 9: settings it adds or changes
+
+- **`PHILO_WEB_HOST_SCRIPT_URL`**: the `?v=` bump from `ol-v0.11.0-2` to `ol-v0.11.0-3`, in both env files.
+- **`image:`** in `compose.yaml`: the release 8 image → `"$IMG"`.
+- **Meta connection:** no change. Do not update it as part of the deploy.
+- Nothing else. Compare env key names only, never values, as in release 8.
+
+### Release 9: rehearse on a copy
+
+Release 8's rehearsal, with `IMG` (the new tag and digest), `R8_IMG` (the running `ol-v0.11.0-2`), `H`,
+`PRE='33|1797270383591'` and `POST='34|1797356803711'`. Scrub the copy before each boot as in release 8, and
+disable the conversion connections (`UPDATE conversion_connections SET enabled=0`) so the copy cannot send a
+conversion.
+
+1. Before the first boot: online backup of production onto the scratch volume, scrub, then record
+   `PRAGMA integrity_check` `ok`, the migration line `33|1797270383591`, the `conversion_sends` row count and
+   rows, `pragma_table_info('conversion_sends')` (5 columns), and the counts and config fingerprints as in
+   release 8.
+2. Boot `"$IMG"`: healthy, `/version` `0.11.0`, no log errors.
+3. After stopping it: migration line `34|1797356803711`; `conversion_sends` has the 10 columns above and the
+   same row count and old-column values as the backup, new columns empty; `pragma_foreign_key_list('conversion_sends')`
+   shows `leads ... SET NULL`; every other `sqlite_master` entry is identical to the backup's; counts and
+   fingerprints unchanged; `PRAGMA foreign_key_check` prints nothing.
+4. Restore the copy from the step 1 backup, scrub, boot `"$R8_IMG"`: healthy, migration line
+   `33|1797270383591`, `conversion_sends` back to 5 columns with the backup's rows.
+5. Delete the copy, its volume and the rehearsal backup straight away.
+
+### Release 9: the upgrade
+
+1. **Back up** to a named file and verify it, right before the swap: release 8's step 1 with `prerelease9` and
+   `philo-prerelease9.db`. Copy both key files, `compose.yaml`, both env files and the deploy `philo.env` beside
+   it, hash all seven into `prerelease9.sha256` and run `sha256sum -c`. Expect `ok` and `33|1797270383591`,
+   then the counts, including the `conversion_sends` row count. Save the fingerprints as `fp.pre`. Keep a
+   verified copy off the host too.
+2. **Swap the container:** check production runs `"$R8_IMG"` and both images are present. Keep
+   `compose.yaml.r8` and the `.pre-r9` env files. Edit `image:` to `"$IMG"`, bump `?v=` to `ol-v0.11.0-3`,
+   confirm only the `image:` line differs and env key names are unchanged, then
+   `docker-compose -p philo -f compose.yaml up -d` and the bounded wait (240 s). If the wait fails, go straight
+   to the rollback.
+3. **Post-boot check**, read-only:
+   - migration line **`34|1797356803711`**, `integrity_check` `ok`, `foreign_key_check` empty;
+   - `conversion_sends` has `event_id`, `action_source`, `events_received`, `fbtrace_id` and `http_status`,
+     its row count matches the backup's, and the copied rows keep their old values;
+   - fingerprints match `fp.pre`: Meta connection (enabled, consent key `web_lead`, same `contact_fields`,
+     `testEventCode` empty), webhook 1, From settings and reply domain unchanged;
+   - lead, funnel, user, webhook and `lead_messages` counts match the backup's;
+   - boot lines as before, the inbound receiver still listens, and the log has no errors since the start.
+4. **Post-checks:** `GET /version` `0.11.0`; `scripts/health-check.sh` at 0 failures; sign-in, `/mcp` `401`,
+   host script at `?v=ol-v0.11.0-3`; both intake forms answer the preflight as before; inbound STARTTLS
+   certificate unchanged.
+5. **Website and lead-form smoke check** (standing rule: after every Philo upgrade). Unless Forge or Jim asks for
+   submissions, run it without submitting anything: the website pages and forms load, each intake endpoint
+   answers the CORS preflight (`204`), and the lead count is unchanged. If submissions are asked for, use the
+   spam-trap payloads (`_hp` filled) as in release 8, and delete those leads only with a go-ahead.
+6. No Meta test event is part of this release unless Forge gives a separate go.
+
+### Release 9: rollback
+
+DEPLOY.md §6 R2's restore path, as release 8's rollback. `0033` rebuilds `conversion_sends`, so the way back is
+the named pre-migration backup, not the migrated database.
+
+1. Stop Philo (`docker-compose -p philo -f compose.yaml stop`).
+2. Move the release 9 database aside, unread, to `failed-r9/` on the data volume. Keep it.
+3. Copy `prerelease9/philo-prerelease9.db` in as `philo.db` (check with `immutable=1`), fix ownership.
+4. Put back `compose.yaml.r8` and the `.pre-r9` env files, `docker-compose -p philo -f compose.yaml up -d`,
+   wait for healthy on `"$R8_IMG"`.
+5. Re-run the post-checks: migration line `33|1797270383591`, `conversion_sends` with 5 columns and the
+   backup's row count, `/version` `0.11.0`, host script at `?v=ol-v0.11.0-2`, `scripts/health-check.sh` at
+   0 failures.
+
+Leads, replies and edits made after the backup are lost from the restored database; carry them over from
+`failed-r9/` by hand (DEPLOY.md §6 R2). Events already sent to Meta cannot be taken back.
