@@ -231,6 +231,8 @@ function fakeText(html: string): string {
   return html
     .replace(/<a [^>]*href="([^"]*)"[^>]*>([^<]*)<\/a>/g, '$2 ($1)')
     .replace(/<[^>]*>/g, '')
+    // Any bracket a nested or broken tag left behind goes too: this is text.
+    .replace(/[<>]/g, '')
     .replace(/&mdash;/g, '\u2014')
     .trim()
 }
