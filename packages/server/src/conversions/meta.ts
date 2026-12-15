@@ -61,7 +61,67 @@ function graphError(body: unknown): { message: string; code: number | undefined 
   return { message: text, code: typeof code === 'number' ? code : undefined }
 }
 
-async function call(url: string, init: RequestInit, context: SendContext): Promise<SendOutcome> {
+/** What Meta answers on a successful `/events` POST — fields we keep and log. */
+export interface MetaEventsResponse {
+  /** Undefined when the body omitted it or it was not a number. */
+  eventsReceived: number | undefined
+  messages: unknown[] | undefined
+  fbtraceId: string | undefined
+}
+
+/**
+ * Reads Meta's `/events` success body. Never looks at user data. A body that is
+ * not JSON, or not an object, yields empty fields — the caller treats a missing
+ * or zero `events_received` as a failed send.
+ */
+export function parseMetaEventsResponse(text: string): MetaEventsResponse {
+  let body: unknown
+  try {
+    body = JSON.parse(text)
+  } catch {
+    return { eventsReceived: undefined, messages: undefined, fbtraceId: undefined }
+  }
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    return { eventsReceived: undefined, messages: undefined, fbtraceId: undefined }
+  }
+  const record = body as Record<string, unknown>
+  const eventsReceived = typeof record['events_received'] === 'number' ? record['events_received'] : undefined
+  const rawMessages = record['messages']
+  const messages = Array.isArray(rawMessages) ? rawMessages : undefined
+  const fbtraceId = typeof record['fbtrace_id'] === 'string' ? record['fbtrace_id'] : undefined
+  return { eventsReceived, messages, fbtraceId }
+}
+
+/**
+ * Logs one event's Meta answer without contact hashes or the access token.
+ * Info when Meta accepted at least one event; warn when it did not.
+ */
+export function logMetaSend(args: {
+  ok: boolean
+  eventsReceived: number | undefined
+  messages: unknown[] | undefined
+  fbtraceId: string | undefined
+  eventName: string
+  actionSource: string
+  eventId: string
+  leadId: number
+  testEventCodeSet: boolean
+}): void {
+  const payload = {
+    events_received: args.eventsReceived ?? null,
+    messages: args.messages,
+    fbtrace_id: args.fbtraceId ?? null,
+    event_name: args.eventName,
+    action_source: args.actionSource,
+    event_id: args.eventId,
+    lead_id: args.leadId,
+    test_event_code: args.testEventCodeSet,
+  }
+  if (args.ok) console.info('meta conversion send', payload)
+  else console.warn('meta conversion send rejected', payload)
+}
+
+async function call(url: string, init: RequestInit, context: SendContext): Promise<SendOutcome & { bodyText?: string }> {
   let response: Response
   try {
     response = await context.fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(context.timeoutMs) })
@@ -70,7 +130,7 @@ async function call(url: string, init: RequestInit, context: SendContext): Promi
     return { status: null, ok: false, permanent: false, error: message.slice(0, MAX_ERROR_LENGTH) }
   }
   const text = await response.text().catch(() => '')
-  if (response.ok) return { status: response.status, ok: true, permanent: false, error: null }
+  if (response.ok) return { status: response.status, ok: true, permanent: false, error: null, bodyText: text }
   let body: unknown
   try {
     body = JSON.parse(text)
@@ -128,6 +188,7 @@ export function testLeadEvent(now: Date): Record<string, unknown> {
     eventId: `philo-test-${now.getTime()}`,
     eventName: META_LEAD_EVENT,
     occurredAt: now,
+    leadId: 0,
     ids: {},
     emailHash: sha256Hex(TEST_EMAIL),
     externalId: sha256Hex('philo-test'),
@@ -153,14 +214,63 @@ function eventsUrl(config: MetaConfig): string {
   return `${GRAPH}/${META_GRAPH_VERSION}/${config.datasetId}/events`
 }
 
-function post(config: MetaConfig, secret: MetaSecret, data: Record<string, unknown>[], context: SendContext) {
+/**
+ * POSTs events and interprets Meta's body. HTTP 200 with `events_received` 0 or
+ * missing counts as a failed send (warn); a positive count is success (info).
+ */
+async function postEvents(
+  config: MetaConfig,
+  secret: MetaSecret,
+  conversions: Conversion[],
+  data: Record<string, unknown>[],
+  context: SendContext,
+): Promise<SendOutcome> {
   const body: Record<string, unknown> = { data, access_token: secret.accessToken }
   if (config.testEventCode !== '') body['test_event_code'] = config.testEventCode
-  return call(eventsUrl(config), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: serialize(body),
-  }, context)
+  const raw = await call(
+    eventsUrl(config),
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: serialize(body) },
+    context,
+  )
+  if (!raw.ok) return { status: raw.status, ok: false, permanent: raw.permanent, error: raw.error }
+
+  const parsed = parseMetaEventsResponse(raw.bodyText ?? '')
+  const accepted = parsed.eventsReceived !== undefined && parsed.eventsReceived > 0
+  const testEventCodeSet = config.testEventCode !== ''
+  for (let i = 0; i < conversions.length; i++) {
+    const conversion = conversions[i]!
+    const event = data[i]!
+    logMetaSend({
+      ok: accepted,
+      eventsReceived: parsed.eventsReceived,
+      messages: parsed.messages,
+      fbtraceId: parsed.fbtraceId,
+      eventName: String(event['event_name'] ?? conversion.eventName),
+      actionSource: String(event['action_source'] ?? ''),
+      eventId: String(event['event_id'] ?? conversion.eventId),
+      leadId: conversion.leadId,
+      testEventCodeSet,
+    })
+  }
+  if (!accepted) {
+    const received = parsed.eventsReceived === undefined ? 'missing' : String(parsed.eventsReceived)
+    return {
+      status: raw.status,
+      ok: false,
+      permanent: true,
+      error: `HTTP ${raw.status}: events_received=${received}`.slice(0, MAX_ERROR_LENGTH),
+      eventsReceived: parsed.eventsReceived ?? null,
+      fbtraceId: parsed.fbtraceId ?? null,
+    }
+  }
+  return {
+    status: raw.status,
+    ok: true,
+    permanent: false,
+    error: null,
+    eventsReceived: parsed.eventsReceived,
+    fbtraceId: parsed.fbtraceId ?? null,
+  }
 }
 
 export const metaProvider: ConversionProvider<MetaConfig, MetaSecret> = {
@@ -219,7 +329,7 @@ export const metaProvider: ConversionProvider<MetaConfig, MetaSecret> = {
   },
 
   send(conversions, config, secret, context) {
-    return post(config, secret, conversions.map(toEvent), context)
+    return postEvents(config, secret, conversions, conversions.map(toEvent), context)
   },
 
   test(config, secret, context) {
@@ -229,6 +339,22 @@ export const metaProvider: ConversionProvider<MetaConfig, MetaSecret> = {
       return call(url, { method: 'GET', headers: { Authorization: `Bearer ${secret.accessToken}` } }, context)
     }
     // With a test code the event lands in the Test Events tab and never counts.
-    return post(config, secret, [testLeadEvent(new Date())], context)
+    const event = testLeadEvent(new Date())
+    return postEvents(
+      config,
+      secret,
+      [
+        {
+          eventId: String(event['event_id']),
+          eventName: META_LEAD_EVENT,
+          occurredAt: new Date(),
+          leadId: 0,
+          ids: {},
+          externalId: sha256Hex('philo-test'),
+        },
+      ],
+      [event],
+      context,
+    )
   },
 }

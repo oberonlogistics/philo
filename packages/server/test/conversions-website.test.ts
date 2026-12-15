@@ -36,6 +36,7 @@ beforeEach(() => {
   logged = []
   const record = (...args: unknown[]) => void logged.push(args)
   vi.spyOn(console, 'log').mockImplementation(record)
+  vi.spyOn(console, 'info').mockImplementation(record)
   vi.spyOn(console, 'warn').mockImplementation(record)
   vi.spyOn(console, 'error').mockImplementation(record)
 })
@@ -344,14 +345,15 @@ describe('what is not sent', () => {
     expect(h.calls).toHaveLength(0)
   })
 
-  it('never logs the user agent, the page or the event id', async () => {
+  it('never logs the user agent or the page; the event id is logged for the send audit', async () => {
     const h = await harness()
     await connected(h)
     const leadId = await submit(h, { ...WEBSITE_LEAD, event_id: PIXEL_EVENT_ID, page_url: 'https://www.example.com/x' })
     await settle(() => events(h).length > 0)
     await h.api(`/leads/${leadId}`, { method: 'DELETE' })
     const text = JSON.stringify(logged)
-    for (const value of [UA, PIXEL_EVENT_ID, 'www.example.com/x']) expect(text).not.toContain(value)
+    for (const value of [UA, 'www.example.com/x']) expect(text).not.toContain(value)
+    expect(text).toContain(PIXEL_EVENT_ID)
   })
 })
 
