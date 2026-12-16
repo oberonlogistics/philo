@@ -228,13 +228,16 @@ const SAMPLE_CONTEXT: Record<string, string> = {
  */
 /** The fake's text made from HTML: tags dropped, link targets kept — the server's is email/text.ts. */
 function fakeText(html: string): string {
-  return html
-    .replace(/<a [^>]*href="([^"]*)"[^>]*>([^<]*)<\/a>/g, '$2 ($1)')
-    .replace(/<[^>]*>/g, '')
-    // Any bracket a nested or broken tag left behind goes too: this is text.
-    .replace(/[<>]/g, '')
-    .replace(/&mdash;/g, '\u2014')
-    .trim()
+  const linked = html.replace(/<a [^>]*href="([^"]*)"[^>]*>([^<]*)<\/a>/g, '$2 ($1)')
+  // A scan, not a regex strip, so no bracket a nested tag leaves can survive.
+  let text = ''
+  let inTag = false
+  for (const char of linked) {
+    if (char === '<') inTag = true
+    else if (char === '>') inTag = false
+    else if (!inTag) text += char
+  }
+  return text.replace(/&mdash;/g, '\u2014').trim()
 }
 
 function renderFake(source: string): string | undefined {
