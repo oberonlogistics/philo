@@ -296,8 +296,10 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
 - DELETE /messages/{id} — discards a queued message or a draft. 204.
 - GET /messages/drafts — drafts waiting for approval, across funnels.
 - PATCH /messages/{id} — \`{"subject", "body"}\`: edits a draft.
-- POST /messages/{id}/approve — sends a draft. Only a person signed in to
-  Philo: an API key or connector gets 403 \`approval_needs_person\`.
+- POST /messages/{id}/approve — \`{"emailHash": "..."}\`, the draft's
+  \`draftHash\` as it was read: sends that draft. 409 \`draft_changed\` when
+  its subject or body changed since. Only a person signed in to Philo: an
+  API key or connector gets 403 \`approval_needs_person\`.
 - POST /leads/{id}/messages takes \`"draft": true\` to save without sending;
   where the funnel holds the caller's email the answer's status is \`draft\`.
 - POST /leads/{id}/notes — \`{"note": "..."}\`. Append-only. Add
@@ -323,6 +325,10 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   POST /settings/email/templates/{trigger}/preview — a funnel's templates:
   the two arrival emails and any \`stage_changed:<stage id>\` emails, which a PATCH
   creates (subject and body both) and a DELETE removes. \`?funnel=\` as above.
+  Each email goes with a plain-text part: made from the rendered HTML, links
+  as \`label (url)\`, unless \`textBody\` holds its own Handlebars source
+  (not escaped; null goes back to the made text). A preview answers \`text\`,
+  \`textGenerated\` and \`generatedTextSource\` (the body's source as text).
 - GET /events — every change as Server-Sent Events while you hold it open,
   \`?funnel=\` to narrow it. Each event is named by its type and its data is the
   JSON a webhook would receive. The server ends the stream after 15 minutes;

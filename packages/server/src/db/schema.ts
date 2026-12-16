@@ -446,6 +446,11 @@ export const emailTemplates = sqliteTable(
     trigger: text('trigger').$type<'new_lead_notify' | 'new_lead_ack' | `stage_changed:${number}`>().notNull(),
     subject: text('subject').notNull(),
     body: text('body').notNull(),
+    /**
+     * The plain-text part's Handlebars source, when the operator wrote one
+     * (#175). Null: it is made from the rendered HTML each time it is sent.
+     */
+    textBody: text('text_body'),
     enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
     updatedAt: updatedAt(),
   },

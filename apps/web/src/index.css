@@ -1799,6 +1799,57 @@ main {
   box-sizing: border-box;
 }
 
+/* HTML | Plain text over the body box — the theme picker's look, two wide. */
+.template-parts {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.template-tabs {
+  display: inline-grid;
+  grid-template-columns: repeat(2, auto);
+  gap: 0.25rem;
+  justify-self: start;
+}
+
+.template-tabs button {
+  padding: 0.35rem 0.75rem;
+  font-size: 0.85rem;
+  border-color: var(--border);
+  color: var(--muted);
+}
+
+.template-tabs button[aria-selected='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.template-part {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.template-part > p {
+  margin: 0;
+}
+
+/* What the text part says, as a text mail app would show it. */
+.template-text {
+  margin: 0;
+  padding: 0.75rem;
+  max-height: 20rem;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
 /* Wide enough for an id and no wider — the box next to it takes a whole lead. */
 .template-lead {
   max-width: 12rem;

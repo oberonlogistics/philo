@@ -209,12 +209,77 @@ describe('EmailTemplates', () => {
 
     expect(await within(ack).findByText(`Test email sent to ${TEST_USER.email}.`)).toBeDefined()
     expect(api.templateEmailsSent).toEqual([
-      { trigger: 'new_lead_ack', subject: 'Thanks for getting in touch', body: '<p>Draft body</p>' },
+      { trigger: 'new_lead_ack', subject: 'Thanks for getting in touch', body: '<p>Draft body</p>', text: 'Draft body' },
     ])
     // A rehearsal, never a save.
     expect(api.emailTemplates.find((row) => row.trigger === 'new_lead_ack')?.body).toContain(
       '{{business.name}}',
     )
+  })
+
+  describe('the Plain text tab (#175)', () => {
+    it('shows the text made from the HTML, and keeps it made when saved', async () => {
+      const api = installFakeApi()
+      renderTemplates()
+      const notify = await screen.findByRole('form', { name: 'New lead notification' })
+
+      fireEvent.click(within(notify).getByRole('tab', { name: 'Plain text' }))
+      expect(within(notify).getByRole('tab', { name: 'Plain text' }).getAttribute('aria-selected')).toBe('true')
+      const text = await within(notify).findByLabelText('Plain text as sent')
+      expect(text.textContent).toContain('Open the lead (http://localhost:3000/leads/1)')
+      expect(within(notify).queryByLabelText('Body (HTML)')).toBeNull()
+
+      click(notify, 'Save template')
+      expect(await within(notify).findByText('Template saved.')).toBeDefined()
+      expect(api.emailTemplates.find((row) => row.trigger === 'new_lead_notify')?.textBody).toBeNull()
+    })
+
+    it('starts an override from the body’s source, saves it, and can go back', async () => {
+      const api = installFakeApi({ emailTemplates: structuredClone(TEST_EMAIL_TEMPLATES) })
+      renderTemplates()
+      const notify = await screen.findByRole('form', { name: 'New lead notification' })
+
+      fireEvent.click(within(notify).getByRole('tab', { name: 'Plain text' }))
+      await within(notify).findByLabelText('Plain text as sent')
+      click(notify, 'Edit plain text')
+      const box = (await within(notify).findByRole('textbox', { name: 'Plain text' })) as HTMLTextAreaElement
+      // Variables survive, so the override still fills in per lead.
+      expect(box.value).toContain('Open the lead ({{lead_url}})')
+
+      fireEvent.change(box, { target: { value: 'New lead: {{lead.name}}' } })
+      click(notify, 'Save template')
+      expect(await within(notify).findByText('Template saved.')).toBeDefined()
+      expect(api.emailTemplates.find((row) => row.trigger === 'new_lead_notify')?.textBody).toBe(
+        'New lead: {{lead.name}}',
+      )
+
+      click(notify, 'Preview')
+      expect(await within(notify).findByLabelText('New lead notification plain text')).toBeDefined()
+      expect(within(notify).getByLabelText('New lead notification plain text').textContent).not.toContain('{{')
+
+      click(notify, 'Make it from the HTML again')
+      expect(await within(notify).findByText('Edit plain text')).toBeDefined()
+      click(notify, 'Save template')
+      await waitFor(() =>
+        expect(api.emailTemplates.find((row) => row.trigger === 'new_lead_notify')?.textBody).toBeNull(),
+      )
+    })
+
+    it('names a broken override', async () => {
+      installFakeApi()
+      renderTemplates()
+      const ack = await ackEditor()
+      fireEvent.click(within(ack).getByRole('tab', { name: 'Plain text' }))
+      await within(ack).findByLabelText('Plain text as sent')
+      click(ack, 'Edit plain text')
+      fireEvent.change(await within(ack).findByRole('textbox', { name: 'Plain text' }), {
+        target: { value: 'Hi {{#if lead.name}}there' },
+      })
+      click(ack, 'Save template')
+      expect(
+        await within(ack).findByText('The plain text is not valid Handlebars, so nothing was saved. Parse error.'),
+      ).toBeDefined()
+    })
   })
 
   it('passes the mail server’s complaint through', async () => {

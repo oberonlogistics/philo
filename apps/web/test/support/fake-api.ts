@@ -97,7 +97,7 @@ export interface FakeApi {
   testEmailsSent: string[]
   emailTemplates: EmailTemplate[]
   /** Every template test-send that went out, rendered as the server would have. */
-  templateEmailsSent: { trigger: string; subject: string; body: string }[]
+  templateEmailsSent: { trigger: string; subject: string; body: string; text: string }[]
   /** Every stage email a move asked for — ADR-0019. */
   stageEmailsSent: { leadId: number; stageId: number; to: string }[]
   /** Rows in `lead_messages` — ADR-0019. Composed ones are stored as already sent. */
@@ -192,6 +192,7 @@ export const TEST_EMAIL_TEMPLATES: EmailTemplate[] = [
     trigger: 'new_lead_notify',
     subject: 'New lead: {{lead.name}}',
     body: '<p>A new lead just came in.</p>\n<p><a href="{{lead_url}}">Open the lead</a></p>',
+    textBody: null,
     enabled: true,
     updatedAt: '2026-07-01T12:00:00.000Z',
   },
@@ -199,6 +200,7 @@ export const TEST_EMAIL_TEMPLATES: EmailTemplate[] = [
     trigger: 'new_lead_ack',
     subject: 'Thanks for getting in touch',
     body: '<p>Hi {{lead.name}},</p>\n<p>&mdash; {{business.name}}</p>',
+    textBody: null,
     enabled: true,
     updatedAt: '2026-07-01T12:00:00.000Z',
   },
@@ -224,6 +226,20 @@ const SAMPLE_CONTEXT: Record<string, string> = {
  * what these tests check is which request the screen sends and what it does
  * with the answer.
  */
+/** The fake's text made from HTML: tags dropped, link targets kept — the server's is email/text.ts. */
+function fakeText(html: string): string {
+  const linked = html.replace(/<a [^>]*href="([^"]*)"[^>]*>([^<]*)<\/a>/g, '$2 ($1)')
+  // A scan, not a regex strip, so no bracket a nested tag leaves can survive.
+  let text = ''
+  let inTag = false
+  for (const char of linked) {
+    if (char === '<') inTag = true
+    else if (char === '>') inTag = false
+    else if (!inTag) text += char
+  }
+  return text.replace(/&mdash;/g, '\u2014').trim()
+}
+
 function renderFake(source: string): string | undefined {
   const opened = (source.match(/\{\{#[\w.]+/g) ?? []).length
   const closed = (source.match(/\{\{\/[\w.]+/g) ?? []).length
@@ -1013,7 +1029,7 @@ function handleEmailTemplates(
   const stageOfFunnel =
     isStage && api.stages.some((stage) => `stage_changed:${stage.id}` === trigger && funnelOfStage(stage) === funnelId)
   if (template === undefined && stageOfFunnel) {
-    template = { trigger, subject: '', body: '', enabled: true, updatedAt: '' }
+    template = { trigger, subject: '', body: '', textBody: null, enabled: true, updatedAt: '' }
     if (method === 'PATCH' && match[2] === undefined) {
       const payload = (body ?? {}) as Record<string, unknown>
       if (typeof payload['subject'] === 'string' && typeof payload['body'] === 'string') templates.push(template)
@@ -1035,10 +1051,21 @@ function handleEmailTemplates(
   if (renderedBody === undefined) {
     return jsonResponse(400, { error: 'invalid_body_template', detail: 'Parse error.' })
   }
+  const textBody =
+    'textBody' in payload
+      ? typeof payload['textBody'] === 'string' && payload['textBody'].trim() !== ''
+        ? payload['textBody']
+        : null
+      : template.textBody
+  const renderedText = textBody === null ? fakeText(renderedBody) : renderFake(textBody)
+  if (renderedText === undefined) {
+    return jsonResponse(400, { error: 'invalid_text_body_template', detail: 'Parse error.' })
+  }
 
   if (method === 'PATCH' && match[2] === undefined) {
     template.subject = subject.trim()
     template.body = draftBody
+    template.textBody = textBody
     if (typeof payload['enabled'] === 'boolean') template.enabled = payload['enabled']
     return jsonResponse(200, { template })
   }
@@ -1048,7 +1075,14 @@ function handleEmailTemplates(
       return jsonResponse(400, { error: 'invalid_lead' })
     }
     return jsonResponse(200, {
-      preview: { subject: renderedSubject, body: renderedBody, leadId },
+      preview: {
+        subject: renderedSubject,
+        body: renderedBody,
+        text: renderedText,
+        textGenerated: textBody === null,
+        generatedTextSource: fakeText(draftBody),
+        leadId,
+      },
     })
   }
   if (method === 'POST' && match[2] === '/test') {
@@ -1062,6 +1096,7 @@ function handleEmailTemplates(
       trigger: template.trigger,
       subject: renderedSubject,
       body: renderedBody,
+      text: renderedText,
     })
     return jsonResponse(200, { ok: true, to: TEMPLATE_TEST_RECIPIENT })
   }
@@ -1749,6 +1784,7 @@ function handle(
         actor: `user:${TEST_USER.id}`,
         approvedBy: null,
         approvedAt: null,
+        draftHash: null,
         createdAt: at,
         sentAt: at,
       }
@@ -1776,7 +1812,11 @@ function handle(
   const draft = draftPath === null ? undefined : api.messages.find((row) => row.id === Number(draftPath[1]) && row.status === 'draft')
   if (draftPath !== null && draft !== undefined) {
     if (draftPath[2] !== undefined && method === 'POST') {
+      const emailHash = (body as { emailHash?: unknown } | undefined)?.emailHash
+      if (typeof emailHash !== 'string') return jsonResponse(400, { error: 'invalid_request' })
+      if (emailHash !== draft.draftHash) return jsonResponse(409, { error: 'draft_changed' })
       draft.status = 'sent'
+      draft.draftHash = null
       draft.approvedBy = `user:${TEST_USER.id}`
       return jsonResponse(200, { message: draft })
     }
@@ -1785,6 +1825,7 @@ function handle(
       if (patch.subject !== undefined) draft.subject = patch.subject
       if (patch.body !== undefined) draft.bodyText = patch.body
       draft.bodyHtml = null
+      draft.draftHash = `${draft.subject}\n${draft.bodyText}`
       return jsonResponse(200, { message: draft })
     }
     if (draftPath[2] === undefined && method === 'DELETE') {
@@ -1843,13 +1884,14 @@ function handle(
         actor: `user:${TEST_USER.id}`,
         approvedBy: null,
         approvedAt: null,
+        draftHash: null,
         createdAt: now,
         sentAt: now,
       }
       // Approve before send — ADR-0019: the PWA is a person, so only `everyone` holds its mail.
       const held = payload['draft'] === true || api.funnels.find((funnel) => funnel.id === owner.funnelId)?.approval === 'everyone'
       if (held) {
-        const saved: LeadMessage = { ...message, status: 'draft', attempts: 0, sentAt: null }
+        const saved: LeadMessage = { ...message, status: 'draft', attempts: 0, sentAt: null, draftHash: `${subject}\n${text}` }
         api.messages.push(saved)
         pushEvent(owner, { type: 'message_drafted', payload: { messageId: saved.id, direction: 'out', kind: 'composed' }, actor: saved.actor })
         return jsonResponse(201, { message: saved })

@@ -70,9 +70,11 @@ const TEMPLATE_STATUS: Record<EmailTemplateError, ContentfulStatusCode> = {
   not_found: 404,
   invalid_subject: 400,
   invalid_body: 400,
+  invalid_text_body: 400,
   invalid_enabled: 400,
   invalid_subject_template: 400,
   invalid_body_template: 400,
+  invalid_text_body_template: 400,
   invalid_lead: 400,
   // The two arrival emails belong to every funnel: switch one off instead.
   not_deletable: 409,
@@ -240,6 +242,7 @@ export function createSettingsRoutes(deps: SettingsRoutesDeps): Hono<AuthEnv> {
       {
         subject: rendered.value.subject,
         html: rendered.value.body,
+        text: rendered.value.text,
         // Mail to a lead carries one in production — the acknowledgment and the
         // stage emails — so the rehearsal has to as well: a reply-to that is
         // wrong is exactly what this test is for.

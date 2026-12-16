@@ -152,7 +152,14 @@ describe('LeadDetail', () => {
         leads: [applicant()],
         emailTemplates: [
           ...structuredClone(TEST_EMAIL_TEMPLATES),
-          { trigger: 'stage_changed:2', subject: 'Next steps', body: '<p>Hello</p>', enabled: true, updatedAt: '' },
+          {
+            trigger: 'stage_changed:2',
+            subject: 'Next steps',
+            body: '<p>Hello</p>',
+            textBody: null,
+            enabled: true,
+            updatedAt: '',
+          },
         ],
       })
     }
@@ -317,6 +324,7 @@ describe('LeadDetail', () => {
           actor: 'system',
           approvedBy: null,
           approvedAt: null,
+          draftHash: null,
           createdAt: '2026-12-06T10:00:00.000Z',
           sentAt: '2026-12-06T10:00:00.000Z',
         },

@@ -216,7 +216,8 @@ Full rationale for the generality decision:
   `allowed_origins`, `pipeline_id` (the funnel a submission is filed into;
   null means the default), `created_at`.
 - **`email_templates`** — `id`, `pipeline_id`, `trigger` (`new_lead_notify` |
-  `new_lead_ack` | `stage_changed:<stage id>`), `subject`, `body`, `enabled`,
+  `new_lead_ack` | `stage_changed:<stage id>`), `subject`, `body`,
+  `text_body` (null: the text part is made from the HTML, #175), `enabled`,
   `updated_at`. One per trigger per funnel. The pair is seeded with every
   funnel; a stage email is created by saving one, and goes with its stage
   ([ADR-0019](adr/0019-two-way-email.md)).
@@ -605,6 +606,14 @@ send-once, the opt-out list and `contactFields` in
   `{{lead.email}}`, `{{lead.phone}}`, `{{lead.source}}`,
   `{{lead.fields.*}}`, `{{business.name}}`, `{{funnel.name}}`,
   `{{lead_url}}`. Each funnel has its own notify + ack pair, seeded with it.
+- **Every template email is `multipart/alternative`** (#175): `text/plain`
+  then `text/html`, as a composed message is. The text part is made from
+  the rendered HTML (whitespace collapsed, "- " list items, links as
+  `label (url)`), unless the template has its own `text_body`, rendered
+  with the same variables and not escaped. One that renders blank falls
+  back to the made text. The editor's Plain text tab previews it and can
+  start an override from the body's source. A stage email's preview hash
+  covers both parts. The SMTP settings test sends both parts too.
 - **Instance-wide vs funnel-scoped** ([ADR-0009](adr/0009-multiple-funnels.md)).
   The SMTP server and credentials and the business name are the instance's.
   A funnel may override the From display name, the From address (#157; the
@@ -645,7 +654,11 @@ send-once, the opt-out list and `contactFields` in
   (`DELETE /messages/{id}`) a draft; `GET /messages/drafts` lists them
   across funnels. Only a person approves (`POST /messages/{id}/approve`,
   the PWA's own credential; others get `403 approval_needs_person`), which
-  queues and sends it under its author with `approved_by`. Only a person
+  queues and sends it under its author with `approved_by`. The approval
+  carries the draft's `draftHash` as the person read it (as `emailHash`),
+  and is refused with `409 draft_changed` if the stored subject or body is
+  no longer that text; an edit publishes `lead.message`, so an open page
+  reloads it. Only a person
   changes a funnel's `approval`, for the same reason. MCP has no approve.
 - **A submission, not every new row.** A lead *entered* through MCP or REST
   — an agent writing up a phone screen — sends neither email. Both
