@@ -15,10 +15,11 @@
  */
 import { and, eq } from 'drizzle-orm'
 import { randomBytes } from 'node:crypto'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createFirstUser } from '../src/auth/credentials.ts'
 import { hashPassword } from '../src/auth/password.ts'
+import { BLOB_DIRNAME, FsBlobStore } from '../src/blobs/fs-store.ts'
 import { createChecklistItem } from '../src/checklist/service.ts'
 import { openDatabase, type Db } from '../src/db/index.ts'
 import { leadEvents, leadMessages, leads, users } from '../src/db/schema.ts'
@@ -28,6 +29,7 @@ import { addLeadNote, createLead, moveLeadStage, updateLead } from '../src/leads
 import { createRule } from '../src/rules/service.ts'
 import { writeTimezone } from '../src/settings/zone.ts'
 import { createStage, listStages, updateStage } from '../src/stages/service.ts'
+import { SingleTenantProvider, type PhiloTenantContext } from '../src/tenancy/single-tenant.ts'
 import { createWebhook } from '../src/webhooks/service.ts'
 
 const ADMIN_EMAIL = 'demo@example.com'
@@ -154,29 +156,30 @@ const SALES_LEADS: SampleLead[] = [
   { name: 'Northgate Freight', email: 'hello@example.com', source: 'Website form', stage: 0, age: 1 },
 ]
 
-function seedLeads(db: Db, actor: string, funnelId: number, samples: SampleLead[]): void {
-  const stageIds = must(listStages(db, funnelId), 'listing stages').map((stage) => stage.id)
+async function seedLeads(tenant: PhiloTenantContext, actor: string, funnelId: number, samples: SampleLead[]): Promise<void> {
+  const { db } = tenant
+  const stageIds = must(await listStages(tenant, funnelId), 'listing stages').map((stage) => stage.id)
   let messageSeq = 0
   for (const sample of samples) {
     const lead = must(
-      createLead(db, {
+      await createLead(tenant, {
         name: sample.name, email: sample.email, phone: sample.phone, source: sample.source,
         funnelId, fields: sample.intake, fieldValues: sample.values,
       }, sample.intake ? 'form:website' : actor),
       `creating ${sample.name}`,
     )
     if (sample.details || sample.checklist) {
-      must(updateLead(db, lead.id, { details: sample.details, checklist: sample.checklist }, actor), `updating ${sample.name}`)
+      must(await updateLead(tenant, lead.id, { details: sample.details, checklist: sample.checklist }, actor), `updating ${sample.name}`)
     }
     if (sample.stage > 0) {
       // Through the open stages in order, then on to a closing one if that is where it ends.
       const path = [...stageIds.slice(1, Math.min(sample.stage, 3) + 1), ...(sample.stage > 3 ? [stageIds[sample.stage]] : [])]
-      for (const stageId of path) must(moveLeadStage(db, lead.id, stageId, actor), `moving ${sample.name}`)
+      for (const stageId of path) must(await moveLeadStage(tenant, lead.id, stageId, actor), `moving ${sample.name}`)
     }
     for (const note of sample.notes ?? []) {
-      must(addLeadNote(db, lead.id, { note: note.note, contact: note.contact }, actor), `noting ${sample.name}`)
+      must(await addLeadNote(tenant, lead.id, { note: note.note, contact: note.contact }, actor), `noting ${sample.name}`)
     }
-    if (sample.nextStep) must(updateLead(db, lead.id, { nextStep: sample.nextStep }, actor), `next step for ${sample.name}`)
+    if (sample.nextStep) must(await updateLead(tenant, lead.id, { nextStep: sample.nextStep }, actor), `next step for ${sample.name}`)
     for (const mail of sample.thread ?? []) {
       const now = new Date()
       const out = mail.direction === 'out'
@@ -228,56 +231,61 @@ async function main(): Promise<void> {
   const here = fileURLToPath(new URL('.', import.meta.url))
   const dataDir = resolve(process.env['PHILO_DATA_DIR'] || resolve(here, '../../../apps/standalone/data'))
   const db = openDatabase(dataDir)
+  const tenant = (await SingleTenantProvider.open(db, new FsBlobStore(join(dataDir, BLOB_DIRNAME)), {
+    dataDir,
+    // The seed sends nothing; the addresses only fill the tenant context.
+    urls: { publicBaseUrl: 'http://localhost:3000', appUrl: 'http://localhost:3000', mcpUrl: 'http://localhost:3000/mcp' },
+  })).resolve()
   try {
     if (db.select({ id: users.id }).from(users).limit(1).all().length > 0) {
       console.error(`${dataDir} already has an account. Seed a fresh data directory: delete it, or set PHILO_DATA_DIR.`)
       process.exitCode = 1
       return
     }
-    const admin = createFirstUser(db, { email: ADMIN_EMAIL, passwordHash: await hashPassword(ADMIN_PASSWORD), name: 'Demo Admin' })
+    const admin = await createFirstUser(tenant, { email: ADMIN_EMAIL, passwordHash: await hashPassword(ADMIN_PASSWORD), name: 'Demo Admin' })
     if (admin === undefined) throw new Error('could not create the admin')
     const actor = `user:${admin.id}`
     db.insert(users).values({ email: 'sam.dispatch@example.com', passwordHash: '!', name: 'Sam Dispatcher', role: 'user', roleConfirmedAt: new Date() }).run()
     writeTimezone(db, TIMEZONE)
 
     // The first funnel: a driver-hiring pipeline with fields, a checklist and rules.
-    const drivers = defaultFunnelId(db)!
-    must(updateFunnel(db, drivers, { name: 'Driver applicants' }), 'renaming the funnel')
-    const [newStage, contacted, qualified, closed] = must(listStages(db, drivers), 'listing stages')
-    must(updateStage(db, contacted!.id, { name: 'Phone screen' }), 'renaming a stage')
-    must(updateStage(db, qualified!.id, { name: 'Documents' }), 'renaming a stage')
-    must(updateStage(db, closed!.id, { name: 'Road test', isTerminal: false }), 'renaming a stage')
-    must(createStage(db, { name: 'Hired', isTerminal: true }, drivers), 'adding a stage')
-    must(createStage(db, { name: 'Not a fit', isTerminal: true }, drivers), 'adding a stage')
+    const drivers = (await defaultFunnelId(db))!
+    must(await updateFunnel(tenant, drivers, { name: 'Driver applicants' }), 'renaming the funnel')
+    const [newStage, contacted, qualified, closed] = must(await listStages(tenant, drivers), 'listing stages')
+    must(await updateStage(tenant, contacted!.id, { name: 'Phone screen' }), 'renaming a stage')
+    must(await updateStage(tenant, qualified!.id, { name: 'Documents' }), 'renaming a stage')
+    must(await updateStage(tenant, closed!.id, { name: 'Road test', isTerminal: false }), 'renaming a stage')
+    must(await createStage(tenant, { name: 'Hired', isTerminal: true }, drivers), 'adding a stage')
+    must(await createStage(tenant, { name: 'Not a fit', isTerminal: true }, drivers), 'adding a stage')
 
-    must(createField(db, drivers, { key: 'cdl_class', label: 'CDL class', type: 'select', options: ['A', 'B', 'None'], intakeKeys: ['cdl'] }), 'field')
-    must(createField(db, drivers, { key: 'years_experience', label: 'Years of experience', type: 'number' }), 'field')
-    must(createField(db, drivers, {
+    must(await createField(tenant, drivers, { key: 'cdl_class', label: 'CDL class', type: 'select', options: ['A', 'B', 'None'], intakeKeys: ['cdl'] }), 'field')
+    must(await createField(tenant, drivers, { key: 'years_experience', label: 'Years of experience', type: 'number' }), 'field')
+    must(await createField(tenant, drivers, {
       key: 'endorsements', label: 'Endorsements', type: 'multi_select',
       options: [{ value: 'hazmat', label: 'Hazmat' }, { value: 'tanker', label: 'Tanker' }, { value: 'doubles', label: 'Doubles/triples' }],
     }), 'field')
-    must(createField(db, drivers, { key: 'available_from', label: 'Available from', type: 'date' }), 'field')
-    must(createField(db, drivers, { key: 'owner_operator', label: 'Owner-operator', type: 'boolean' }), 'field')
-    must(createField(db, drivers, { key: 'home_city', label: 'Home terminal city', type: 'text' }), 'field')
+    must(await createField(tenant, drivers, { key: 'available_from', label: 'Available from', type: 'date' }), 'field')
+    must(await createField(tenant, drivers, { key: 'owner_operator', label: 'Owner-operator', type: 'boolean' }), 'field')
+    must(await createField(tenant, drivers, { key: 'home_city', label: 'Home terminal city', type: 'text' }), 'field')
 
-    must(createChecklistItem(db, drivers, { key: 'cdl_valid', question: 'Holds a current CDL?' }), 'checklist')
-    must(createChecklistItem(db, drivers, { key: 'clean_record', question: 'Clean driving record for the last three years?' }), 'checklist')
-    must(createChecklistItem(db, drivers, { key: 'regional_ok', question: 'Comfortable with regional routes, home weekends?' }), 'checklist')
+    must(await createChecklistItem(tenant, drivers, { key: 'cdl_valid', question: 'Holds a current CDL?' }), 'checklist')
+    must(await createChecklistItem(tenant, drivers, { key: 'clean_record', question: 'Clean driving record for the last three years?' }), 'checklist')
+    must(await createChecklistItem(tenant, drivers, { key: 'regional_ok', question: 'Comfortable with regional routes, home weekends?' }), 'checklist')
 
-    must(createRule(db, drivers, { fromStageId: newStage!.id, toStageId: contacted!.id, condition: 'no_contact', hours: 48 }, actor), 'rule')
-    must(createRule(db, drivers, {
+    must(await createRule(tenant, drivers, { fromStageId: newStage!.id, toStageId: contacted!.id, condition: 'no_contact', hours: 48 }, actor), 'rule')
+    must(await createRule(tenant, drivers, {
       fromStageId: contacted!.id, toStageId: qualified!.id,
       answers: [{ field: 'cdl_class', op: 'in', value: ['A'] }, { check: 'cdl_valid', result: 'pass' }],
     }, actor), 'rule')
 
-    seedLeads(db, actor, drivers, DRIVER_LEADS)
+    await seedLeads(tenant, actor, drivers, DRIVER_LEADS)
 
     // A second funnel with a little in it, and a third left empty for empty states.
-    const sales = must(createFunnel(db, { name: 'Consulting sales' }), 'adding a funnel').id
-    seedLeads(db, actor, sales, SALES_LEADS)
-    must(createFunnel(db, { name: 'Dispatcher hiring' }), 'adding a funnel')
+    const sales = must(await createFunnel(tenant, { name: 'Consulting sales' }), 'adding a funnel').id
+    await seedLeads(tenant, actor, sales, SALES_LEADS)
+    must(await createFunnel(tenant, { name: 'Dispatcher hiring' }), 'adding a funnel')
 
-    must(createWebhook(db, { url: 'https://hooks.example.com/philo', events: [] }, actor), 'webhook')
+    must(await createWebhook(tenant, { url: 'https://hooks.example.com/philo', events: [] }, actor), 'webhook')
 
     console.log(`Seeded ${dataDir}`)
     console.log(`Sign in as ${ADMIN_EMAIL} with password ${ADMIN_PASSWORD}`)

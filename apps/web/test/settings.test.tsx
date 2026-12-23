@@ -27,6 +27,7 @@ const UNCONFIGURED: StoredEmailSettings = {
   replyTo: '',
   replyDomain: '',
   businessName: '',
+  leadLanguage: 'en',
 }
 
 describe('Settings', () => {
@@ -223,12 +224,23 @@ describe('Settings', () => {
     expect(within(nav).getAllByRole('link').map((link) => link.textContent)).toEqual([
       'Email & business',
       'Time zone & digest',
+      'AI',
+      'Telegram',
+      'Message gateway',
+      'Website tracking',
+      'Website chat',
+      'Lead portal',
+      'Saved replies',
       'Funnels',
       'People',
       'Notifications',
       'API keys',
+      'Two-step sign-in',
       'Webhooks',
       'Ad opt-outs',
+      'Backups',
+      'Server status',
+      'Audit log',
     ])
     expect(within(nav).getByRole('link', { name: 'Webhooks' }).getAttribute('aria-current')).toBe('page')
     expect(await screen.findByRole('heading', { name: 'Webhooks' })).toBeDefined()

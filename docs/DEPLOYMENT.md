@@ -32,7 +32,7 @@ docker run -d --name philo --restart unless-stopped \
   -v philo-data:/data \
   -e PHILO_PUBLIC_BASE_URL=https://philo.example.com \
   -e PHILO_TRUSTED_PROXY=true \
-  ghcr.io/philo-crm/philo:latest
+  ghcr.io/philocrm/philo:latest
 ```
 
 Then point your reverse proxy at `127.0.0.1:3000` and open
@@ -44,7 +44,7 @@ Or with Compose:
 ```yaml
 services:
   philo:
-    image: ghcr.io/philo-crm/philo:latest
+    image: ghcr.io/philocrm/philo:latest
     restart: unless-stopped
     ports:
       - '127.0.0.1:3000:3000'
@@ -78,7 +78,9 @@ stages, email templates) lives in the database and is edited in the app.
 | Variable | Default | What it does |
 |---|---|---|
 | `PHILO_PORT` | `3000` | Port to listen on. Must be 1–65535, or the process refuses to start. |
-| `PHILO_DATA_DIR` | `/data` in the container, `./data` otherwise | Every byte of persistent state. |
+| `PHILO_DATA_DIR` | `/data` in the container, `./data` otherwise | Every byte of persistent state, apart from the database when it is Postgres. |
+| `PHILO_DB` | `sqlite` | `sqlite` keeps the database in a file in the data dir. `postgres` uses the Postgres database `PHILO_DATABASE_URL` names instead. See [Postgres](#postgres). |
+| `PHILO_DATABASE_URL` | unset | Required with `PHILO_DB=postgres`, refused without it: a `postgres://` or `postgresql://` URL, such as `postgres://philo:secret@db.example.com/philo`. |
 | `PHILO_PUBLIC_BASE_URL` | `http://localhost:<port>` | The externally reachable origin. Its host is also the name Philo greets an SMTP server with (EHLO). |
 | `PHILO_TRUSTED_PROXY` | `false` | Whether to believe `X-Forwarded-For`. Strictly `true`/`1` or `false`/`0` — a typo is a startup error, not a silent "no". |
 | `PHILO_APP_URL` | `PHILO_PUBLIC_BASE_URL` | Where the PWA is served. The sign-in redirect goes here, and so do the links in emails and notifications. Set it only when the PWA is hosted apart. |
@@ -100,10 +102,74 @@ stages, email templates) lives in the database and is edited in the app.
 | `PHILO_ATTACHMENT_LEAD_LIMIT_MB` | `20` | Megabytes of files one lead may hold, whatever uploaded them. Each file is also capped at 10 MB. A whole number from 1 up; anything else is a startup error. |
 | `PHILO_ATTACHMENT_TOTAL_LIMIT_MB` | `30` | Megabytes of files the whole instance may hold. Files live in the same SQLite database as everything else, so keep this well under the free space on the data dir's disk: a full disk stops intake too. Uploads past either limit are refused with `413 attachment_quota_exceeded`. |
 
+| `PHILO_STORAGE` | `fs` | Where attachment files go. `fs` keeps them in `files/` in the data dir. `s3` keeps them in an S3 bucket instead. See [S3 file storage](#s3-file-storage). |
+| `PHILO_S3_BUCKET` | unset | Required with `PHILO_STORAGE=s3`, refused without it. |
+| `PHILO_S3_REGION` | `us-east-1` | The bucket's region, used to sign requests. |
+| `PHILO_S3_ENDPOINT` | AWS for the region | An S3-compatible service's origin, such as `https://files.example.com`. Unset, Philo talks to AWS. |
+| `PHILO_S3_PATH_STYLE` | `true` with an endpoint, else `false` | `true` addresses the bucket in the path (`endpoint/bucket/key`), which most S3-compatible services want. `false` puts it in the host name, as AWS prefers. |
+| `PHILO_S3_PREFIX` | empty | Text put in front of every object's name, such as `philo/`, to share a bucket. |
+| `PHILO_UPDATE_CHECK` | on | `off` stops the daily check for a newer release (one request to GitHub's public releases API, shown on Settings → Server status). |
+| `PHILO_AI` | `on` | `off` locks Philo's own AI off ([ADR-0033](adr/0033-ai-layer.md#the-deployment-lock)): no admin can turn it on, Settings → AI is gone, and nothing is sent to a model, even if AI was on before. `on` leaves it to an admin, and AI still starts off. Any other value is a startup error. Agents that connect over MCP or with an API key bring their own model and are not covered: revoke their access instead. |
+| `PHILO_BACKUP_TARGET` | `disk` | Where backups go (ADR-0039): `disk`, a directory, or `s3`, the file store's bucket under `backups/` beside the files (needs `PHILO_STORAGE=s3`; uses the same encryption key). |
+| `PHILO_BACKUP_DIR` | `<data dir>/backups` | The directory for `PHILO_BACKUP_TARGET=disk`. Put it on another disk or a mounted network share, so losing the data disk doesn't lose the backups too. |
+| `PHILO_S3_ENCRYPTION_KEY` | unset | A 256-bit key, base64 (`openssl rand -base64 32`), that every object is written and read with (S3 SSE-C). The service keeps only its hash, so the files cannot be read back without it: keep it with your backups, because losing it loses every file. Changing it makes existing files unreadable. Needs `PHILO_STORAGE=s3` and an `https://` endpoint (AWS refuses SSE-C over plain http). Unset, the bucket's own encryption applies. |
+| `PHILO_S3_ACCESS_KEY_ID` / `PHILO_S3_SECRET_ACCESS_KEY` | unset | Required with `PHILO_STORAGE=s3`. The key needs `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` and `s3:ListBucket` on the bucket, nothing more. |
 | `PHILO_SMTP_LISTEN` | unset | Runs Philo's own receiver for replies on `host:port`, such as `0.0.0.0:2525` ([ADR-0020](adr/0020-inbound-smtp-receiver.md)). Unset, Philo sends but does not receive. See [Receiving replies](#receiving-replies). |
 | `PHILO_SMTP_TLS_CERT` / `PHILO_SMTP_TLS_KEY` | unset | PEM files for the receiver's STARTTLS, set together. Unset, a built-in self-signed pair is offered; senders rarely check an MX's certificate. |
 | `PHILO_SMTP_MAX_CLIENTS` | `10` | Connections the receiver takes at once. One connecting address may hold at most half of them. |
 | `PHILO_SMTP_SENDER_HOURLY` | `30` | Messages one connecting address (an IPv6 /64) may deliver per hour before being asked to retry later. |
+
+### Postgres
+
+SQLite in the data dir is the default and needs nothing else. To keep the
+database in Postgres instead (ADR-0027), set `PHILO_DB=postgres` and
+`PHILO_DATABASE_URL`, and give Philo an empty database of its own on
+Postgres 16 or later. The role in the URL must be able to create tables
+there: Philo migrates the database at every start, as it does a SQLite file.
+Run one Philo process per database for now.
+
+Connect as an ordinary role, not `postgres` or another superuser, and not one
+with `BYPASSRLS`. Every table carries the business it belongs to, and
+row-level security shows Philo's connections only that business's rows
+(ADR-0027), but Postgres exempts those two kinds of role from it. Philo logs a
+warning at start when it is connected as one. For example:
+
+```sql
+CREATE ROLE philo LOGIN PASSWORD 'change-me';
+CREATE DATABASE philo OWNER philo;
+```
+
+The data dir is still needed. It holds the generated keys and, unless
+`PHILO_STORAGE=s3`, attachment files, so a Postgres install backs up two
+things: the database, with your usual Postgres tooling, and the data dir.
+
+To move an existing install to Postgres, see [Moving an install](#moving-an-install).
+
+Search matches the same words on both, but Postgres does not ignore accents:
+a search for "jose" finds "Jose" and not "José".
+
+### S3 file storage
+
+Attachment files live in `files/` in the data dir by default. To keep them in
+an S3 bucket instead (ADR-0027), set `PHILO_STORAGE=s3`, `PHILO_S3_BUCKET`
+and the two `PHILO_S3_*_KEY*` settings. Any S3-compatible service works if it
+supports conditional writes (`If-None-Match: *`), which Philo uses so a file
+is never overwritten: AWS S3 does, and so do most others. Set
+`PHILO_S3_ENDPOINT` for a service other than AWS.
+
+The bucket is yours to configure. Philo does not set encryption, versioning
+or lifecycle rules on it. Keep the bucket private: Philo reads every file
+itself and never hands out a bucket URL. Philo removes files no database row
+names after an hour, so anything else under its prefix that looks like one of
+its own names (32 hex characters) is not safe there.
+
+**With versioning on, a deleted file is not gone.** Deleting a lead deletes
+its files' current versions; older versions stay until a lifecycle rule
+expires them. If you delete leads because people asked you to erase them, add
+a rule that expires noncurrent versions on a schedule you can state, or leave
+versioning off.
+
+To move an existing install's files into a bucket, see [Moving an install](#moving-an-install).
 
 ### Receiving replies
 
@@ -611,6 +677,22 @@ docker exec philo philo reset-link you@example.com
 Outside the container, `node packages/server/dist/cli.js reset-link you@example.com`
 with the same `PHILO_DATA_DIR` and `PHILO_PUBLIC_BASE_URL` as the server.
 
+Two-step sign-in (Settings → Two-step sign-in) adds a code from an authenticator
+app after the password, with ten one-time recovery codes. An admin can require
+it for everyone once their own is on, and can turn off someone's under Settings
+→ People. The only admin, with neither phone nor recovery codes, runs:
+
+```sh
+docker exec philo philo reset-two-step you@example.com
+```
+
+and the change goes in the audit log (Settings → Audit log).
+
+Passkeys (same page) work as the second step, or alone from "Sign in with a
+passkey". They are tied to the host in `PHILO_PUBLIC_BASE_URL`, so serve the
+app from that same site (the default), over HTTPS. Changing that host later
+makes existing passkeys stop working; people add them again.
+
 There is no forms UI in the MVP, so the boot log is the only place a form key is
 shown. It is an identifier and not a credential — the form that posts to it
 lives in a visitor's browser, so it is public by construction. If one leaks to a
@@ -619,21 +701,55 @@ form.
 
 ## What is in the data directory
 
+With `PHILO_DB=postgres`, `philo.db` and its `-wal`/`-shm` files are not here: the database is in Postgres. The rest is.
+
 | File | What it is |
 |---|---|
 | `philo.db` (plus `-wal`, `-shm`) | Everything: leads, timeline, stages, users, API keys, OAuth grants, settings, email templates. |
-| `oidc-signing-key.json` | The built-in IdP's id_token signing key, generated at first boot. Losing it costs nothing that lasts: access is granted by tokens in the database, and a new key is generated. |
+| `oidc-signing-key.json` | Only on instances first booted before ADR-0029: the built-in IdP's id_token signing key as it was then. Philo copies it into the database at the next start and never reads the file again; keep it while you might go back to an older release, then delete it. |
 | `session-key` | Only on instances first booted before ADR-0006, when the app used a session cookie. Unused now; safe to delete. |
-| `vapid-keys.json` | Web push keypair, generated at first boot. Losing it costs every device its push subscription — each has to re-subscribe. |
+| `vapid-keys.json` | Likewise for the web push keypair: copied into the database once, then unused. |
 
-**Treat the directory as a secret.** Beyond those keys, the database holds
-your SMTP password in a form that can be read back: SMTP AUTH replays the
-credential on every connection, so there is no hashed form that could work.
+**Treat the directory, and the database wherever it is, as a secret.** The
+database holds the built-in IdP's signing key and the web push keys
+(ADR-0029), and your SMTP password in a form that can be read back: SMTP AUTH
+replays the credential on every connection, so there is no hashed form that
+could work.
 
 ## Backup
 
-Backup is copying the data directory. The only wrinkle is that SQLite runs in
-WAL mode, so a plain `cp` of a live database can capture a torn state.
+**Built-in backups (recommended).** An admin turns them on under Settings →
+Backups: a time of day and how many to keep (default 7). Each backup is the
+whole instance in one file, from either database and file store: every row,
+every file and the sign-in keys. It is taken from a snapshot while Philo keeps
+running, read back and checked before older ones are removed, and kept where
+`PHILO_BACKUP_TARGET` and `PHILO_BACKUP_DIR` say. If a scheduled backup
+fails, every admin is told. The same runs from the command line:
+
+```bash
+docker exec philo philo backup            # take one now
+docker exec philo philo verify /data/backups/philo-20260131-030000Z.philo.gz
+```
+
+The default directory is inside the data volume. Copy it somewhere else as
+well (rclone, restic, your NAS's sync), or point `PHILO_BACKUP_DIR` at
+another disk, or keep backups in your bucket with `PHILO_BACKUP_TARGET=s3`.
+
+To restore, start a fresh Philo of the **same version** on an empty volume or
+database, then import the file before anyone signs in:
+
+```bash
+docker run --rm -v philo-new:/data -v "$PWD":/backup \
+  ghcr.io/philocrm/philo:<version> philo import /backup/philo-20260131-030000Z.philo.gz
+```
+
+`philo import` refuses a damaged or cut-short file and an instance already in
+use, so it can't overwrite live data by mistake. Rehearse it once.
+
+**Or copy the data directory yourself.** Backup is copying the data directory: the database, which also holds the keys
+(ADR-0029), and `files/`, where attachment bytes live (ADR-0027). The only wrinkle is that
+SQLite runs in WAL mode, so a plain `cp` of a live database can capture a torn
+state.
 
 **Stop, copy, start** — simplest and always correct:
 
@@ -652,11 +768,16 @@ connection, so the running instance is undisturbed:
 docker run --rm -v philo-data:/data -v "$PWD":/backup alpine sh -c \
   'apk add --no-cache sqlite >/dev/null && \
    sqlite3 /data/philo.db ".backup /backup/philo-$(date +%F).db" && \
-   cp /data/oidc-signing-key.json /data/vapid-keys.json /backup/'
+   cp -a /data/files /backup/'
 ```
 
-Take the two key files alongside the database, as above, or you will restore a
-working CRM that signs everyone out and has lost every push subscription.
+Copy `files/` **after** the database, as above: a file added in between is then only
+an extra file the hourly cleanup removes, while the other order can miss a
+file the database still names.
+
+With `PHILO_STORAGE=s3`, the files are in the bucket, not `files/`: back them
+up with the bucket's own tools, such as versioning or replication, after the
+database for the same reason.
 
 Whatever you choose, keep the copies off the host and **test a restore**. An
 untested backup is a hypothesis.
@@ -678,7 +799,7 @@ BACKUP=philo-2026-01-31.tar.gz
 docker run --rm -v "$PWD":/backup alpine tar tzf "/backup/$BACKUP" | head
 ```
 
-That should list the database and the two key files — entries carry a `./`
+That should list the database and `files/` — entries carry a `./`
 prefix, since the archive was made with `-C /data .`. Then stop the container,
 replace the volume's contents, and start it again:
 
@@ -710,7 +831,6 @@ docker run --rm -v philo-data:/data -v "$PWD":/backup alpine sh -c "
   test -f '/backup/$BACKUP' &&
   rm -f /data/philo.db /data/philo.db-wal /data/philo.db-shm &&
   cp '/backup/$BACKUP' /data/philo.db &&
-  cp /backup/oidc-signing-key.json /backup/vapid-keys.json /data/ &&
   chown -R 1000:1000 /data"
 docker start philo
 ```
@@ -723,20 +843,74 @@ the schema forward. Restoring onto an **older** one is not: the database
 records migrations it has already applied, and an older binary has no idea what
 they were.
 
+## Moving an install
+
+`philo export` and `philo import` move a whole instance between SQLite and
+Postgres, between files on disk and S3, or to another host (ADR-0027). An
+export holds every row and every attached file in one gzipped file. Treat it
+like a backup: it holds everything, including password hashes and the SMTP
+password.
+
+1. Stop Philo. On SQLite, an export holds the database's write lock until it
+   ends.
+2. Export with the old settings. This writes the export into the old data
+   volume, which the container's user can write to:
+
+   ```bash
+   docker run --rm -v philo-data:/data ghcr.io/philocrm/philo:latest \
+     philo export /data/philo.export.gz
+   ```
+
+3. Import with the new settings (`PHILO_DB`, `PHILO_DATABASE_URL`,
+   `PHILO_STORAGE`, `PHILO_S3_*`) into a fresh instance: a new database, which
+   Philo creates the tables in, with no account, lead or message yet. Philo
+   refuses to import into one that has any. The old volume is mounted
+   read-only beside the new one:
+
+   ```bash
+   docker run --rm --env-file philo.env -v philo-data-new:/data -v philo-data:/old:ro \
+     ghcr.io/philocrm/philo:latest philo import /old/philo.export.gz
+   ```
+
+4. Start Philo with the new settings, and delete `philo.export.gz`. The
+   export carried the sign-in and push keys (ADR-0029), so everyone stays
+   signed in and push subscriptions keep working.
+
+Export and import with the same version of Philo; an import refuses an export
+whose tables differ. A failed import leaves the database as it was, so fix the
+cause and run it again.
+
 ## Upgrading
 
 ```bash
-docker pull ghcr.io/philo-crm/philo:latest
+docker pull ghcr.io/philocrm/philo:latest
 docker stop philo && docker rm philo
 # re-run the same `docker run` command
 ```
 
 Migrations apply automatically at startup, before the server listens — a failed
 migration fails the boot rather than surfacing later as a broken write. Back up
-first: rolling back means restoring the backup, because there is no down
-migration.
+first (`docker exec philo philo backup`): rolling back means restoring the
+backup with the older version, because there is no down migration.
+
+Two guards help (ADR-0039):
+
+- **On SQLite, a copy from before the upgrade.** When a boot is about to apply
+  migrations, Philo first writes a consistent copy of the database to
+  `<data dir>/pre-upgrade/` and keeps the last three. To undo an upgrade, stop
+  Philo, put the copy back as `philo.db` (removing `philo.db-wal` and
+  `philo.db-shm`), and start the older version. On Postgres, take a `pg_dump`
+  before upgrading.
+- **No downgrades.** An older version refuses to start on a database a newer
+  one already migrated, and says so, rather than running against tables it
+  doesn't know.
 
 ## Monitoring
+
+Settings → Server status shows admins the version, whether a newer release is
+out, the database and file store, migrations applied, the last backup, and
+when each background job last ran. The release check is one request a day to
+GitHub's public releases API; `PHILO_UPDATE_CHECK=off` turns it off.
 
 `GET /version` answers `{"name":"philo","version":"..."}` without a credential,
 which is what the image's own `HEALTHCHECK` polls. `docker ps` shows the result.

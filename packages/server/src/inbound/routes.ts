@@ -1,8 +1,9 @@
 import { Hono } from 'hono'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import { actorOf, type AuthEnv } from '../auth/middleware.ts'
-import type { Db } from '../db/index.ts'
-import type { ChangeFeed } from '../events/feed.ts'
+import { kickBlobDeletions } from '../blobs/upkeep.ts'
+import { parseId } from '../path-id.ts'
+import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
 import { readJsonBody } from '../json-body.ts'
 import {
   approveDraft,
@@ -23,13 +24,14 @@ import { assignUnmatched, discardUnmatched, getHeldAttachment, listUnmatched, ty
  * (ADR-0012); approving takes the PWA's own credential.
  */
 export interface MessageQueueRoutesDeps {
-  db: Db
-  changes: ChangeFeed
+  /** The tenant this instance serves — ADR-0027, ADR-0028. */
+  tenant: PhiloTenantContext
   messages: MessageDeps
   attachmentQuota: AttachmentQuota
 }
 
 const DRAFT_STATUS: Partial<Record<MessageError, ContentfulStatusCode>> = {
+  invalid_request: 400,
   invalid_query: 400,
   invalid_subject: 400,
   invalid_body: 400,
@@ -37,6 +39,7 @@ const DRAFT_STATUS: Partial<Record<MessageError, ContentfulStatusCode>> = {
   approval_needs_person: 403,
   spam: 422,
   not_configured: 409,
+  draft_changed: 409,
 }
 
 const STATUS: Record<QueueError, ContentfulStatusCode> = {
@@ -46,17 +49,11 @@ const STATUS: Record<QueueError, ContentfulStatusCode> = {
   lead_not_found: 404,
 }
 
-function parseId(raw: string): number | undefined {
-  if (!/^[1-9][0-9]{0,15}$/.test(raw)) return undefined
-  const id = Number(raw)
-  return Number.isSafeInteger(id) ? id : undefined
-}
-
 export function createMessageQueueRoutes(deps: MessageQueueRoutesDeps): Hono<AuthEnv> {
   const routes = new Hono<AuthEnv>()
 
-  routes.get('/unmatched', (c) => {
-    const result = listUnmatched(deps.db, { limit: c.req.query('limit'), before: c.req.query('before') })
+  routes.get('/unmatched', async (c) => {
+    const result = await listUnmatched(deps.tenant, { limit: c.req.query('limit'), before: c.req.query('before') })
     return result.ok ? c.json(result.value) : c.json({ error: result.error }, STATUS[result.error])
   })
 
@@ -65,28 +62,30 @@ export function createMessageQueueRoutes(deps: MessageQueueRoutesDeps): Hono<Aut
     if (id === undefined) return c.json({ error: 'message_not_found' }, 404)
     const body = await readJsonBody(c)
     if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
-    const result = assignUnmatched(deps.db, id, body['leadId'], actorOf(c), deps.attachmentQuota)
+    const result = await assignUnmatched(deps.tenant, id, body['leadId'], actorOf(c), deps.attachmentQuota)
     if (!result.ok) return c.json({ error: result.error }, STATUS[result.error])
-    if (result.value.leadId !== null) deps.changes.publishMessages(deps.db, result.value.leadId, [result.value.id], actorOf(c))
+    if (result.value.leadId !== null) await deps.tenant.feed.publishMessages(deps.tenant.db, result.value.leadId, [result.value.id], actorOf(c))
     return c.json({ message: result.value })
   })
 
   /** A file held with a queued message. Always a download, as lead attachments are. */
-  routes.get('/:id/attachments/:attachmentId', (c) => {
+  routes.get('/:id/attachments/:attachmentId', async (c) => {
     const id = parseId(c.req.param('id'))
     const attachmentId = parseId(c.req.param('attachmentId'))
-    const file = id === undefined || attachmentId === undefined ? undefined : getHeldAttachment(deps.db, id, attachmentId)
+    const file =
+      id === undefined || attachmentId === undefined ? undefined : await getHeldAttachment(deps.tenant, id, attachmentId)
     if (file === undefined) return c.json({ error: 'attachment_not_found' }, 404)
-    return c.body(new Uint8Array(file.data), 200, {
+    return c.body(file.body, 200, {
       'Content-Type': file.contentType,
+      'Content-Length': String(file.size),
       'Content-Disposition': contentDisposition(file.filename),
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "sandbox; default-src 'none'",
     })
   })
 
-  routes.get('/drafts', (c) => {
-    const result = listDrafts(deps.db, { limit: c.req.query('limit') })
+  routes.get('/drafts', async (c) => {
+    const result = await listDrafts(deps.tenant, { limit: c.req.query('limit') })
     return result.ok ? c.json(result.value) : c.json({ error: result.error }, DRAFT_STATUS[result.error] ?? 400)
   })
 
@@ -96,28 +95,35 @@ export function createMessageQueueRoutes(deps: MessageQueueRoutesDeps): Hono<Aut
     if (id === undefined) return c.json({ error: 'message_not_found' }, 404)
     const body = await readJsonBody(c)
     if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
-    const result = updateDraft(deps.db, id, { subject: body['subject'], body: body['body'] })
-    return result.ok
-      ? c.json({ message: result.value })
-      : c.json({ error: result.error }, DRAFT_STATUS[result.error] ?? 400)
+    const result = await updateDraft(deps.tenant, id, { subject: body['subject'], body: body['body'] })
+    if (!result.ok) return c.json({ error: result.error }, DRAFT_STATUS[result.error] ?? 400)
+    if (result.value.leadId !== null) await deps.tenant.feed.publishMessages(deps.tenant.db, result.value.leadId, [result.value.id], actorOf(c))
+    return c.json({ message: result.value })
   })
 
-  /** A person's approval sends the draft. An API key or connector gets 403. */
-  routes.post('/:id/approve', (c) => {
+  /**
+   * A person's approval sends the draft. An API key or connector gets 403.
+   * `emailHash` is the draft's `draftHash` as the person read it; 409
+   * `draft_changed` when the stored text is no longer that.
+   */
+  routes.post('/:id/approve', async (c) => {
     const id = parseId(c.req.param('id'))
     if (id === undefined) return c.json({ error: 'message_not_found' }, 404)
-    const result = approveDraft(deps.db, id, actorOf(c))
+    const body = await readJsonBody(c)
+    const result = await approveDraft(deps.tenant, id, actorOf(c), body?.['emailHash'])
     if (!result.ok) return c.json({ error: result.error }, DRAFT_STATUS[result.error] ?? 400)
     void sendMessage(deps.messages, result.value.id)
     return c.json({ message: result.value })
   })
 
   /** Discards a draft, or a message waiting in the review queue. */
-  routes.delete('/:id', (c) => {
+  routes.delete('/:id', async (c) => {
     const id = parseId(c.req.param('id'))
-    if (id === undefined || !(discardDraft(deps.db, id) || discardUnmatched(deps.db, id))) {
+    if (id === undefined || !((await discardDraft(deps.tenant, id)) || (await discardUnmatched(deps.tenant, id)))) {
       return c.json({ error: 'message_not_found' }, 404)
     }
+    // A queued message's held files go with it — ADR-0027.
+    kickBlobDeletions(deps.tenant)
     return c.body(null, 204)
   })
 

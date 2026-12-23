@@ -30,13 +30,13 @@ function twoFunnels(overrides: Partial<FakeApi> = {}): FakeApi {
         id: 2,
         name: 'Owner-operators',
         isDefault: false,
-        forms: [{ id: 2, name: 'Owner-operators', formKey: 'form-2', intakeUrl: 'http://localhost:3000/api/intake/form-2' }],
+        forms: [{ id: 2, name: 'Owner-operators', formKey: 'form-2', intakeUrl: 'http://localhost:3000/api/intake/form-2', hasPage: false, pageUrl: null }],
       },
     ],
     stages: [
       ...TEST_STAGES,
-      { id: 10, name: 'Lease review', position: 0, isTerminal: false, askFieldId: null, leadCount: 0, funnelId: 2 },
-      { id: 11, name: 'Signed', position: 1, isTerminal: true, askFieldId: null, leadCount: 0, funnelId: 2 },
+      { id: 10, name: 'Lease review', position: 0, isTerminal: false, askFieldId: null, portalLabel: null, portalMessage: null, portalRequests: { fields: [], files: [], meetings: [] }, leadCount: 0, funnelId: 2 },
+      { id: 11, name: 'Signed', position: 1, isTerminal: true, askFieldId: null, portalLabel: null, portalMessage: null, portalRequests: { fields: [], files: [], meetings: [] }, leadCount: 0, funnelId: 2 },
     ],
     ...overrides,
   })

@@ -1,8 +1,11 @@
 import { Client, StreamableHTTPClientTransport, type Transport } from '@modelcontextprotocol/client'
 import { Hono } from 'hono'
+import { existsSync, readdirSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createApiKey } from '../../../packages/server/src/auth/api-keys.ts'
+import { BLOB_DIRNAME } from '../../../packages/server/src/blobs/fs-store.ts'
 import { MAX_ATTACHMENT_BYTES } from '../../../packages/server/src/leads/attachments.ts'
 import {
   ATTACHMENT_BUSY_ERROR,
@@ -22,16 +25,16 @@ import {
 } from '../../../packages/server/test/support/app.ts'
 import { createMcpApp, MAX_MCP_BODY_BYTES, SMALL_MCP_BODY_BYTES } from '../src/app.ts'
 
-afterEach(() => {
-  cleanupTestApps()
+afterEach(async () => {
+  await cleanupTestApps()
 })
 
 /**
  * Standalone's wiring: the MCP app and the API in one process, MCP reaching
  * the API through the server's own request handling.
  */
-function createTestApp(): TestApp {
-  const server = createServerTestApp()
+async function createTestApp(): Promise<TestApp> {
+  const server = await createServerTestApp()
   const mcp = createMcpApp({
     apiBaseUrl: TEST_PUBLIC_BASE_URL,
     publicUrl: `${TEST_PUBLIC_BASE_URL}/mcp`,
@@ -43,23 +46,21 @@ function createTestApp(): TestApp {
   return { ...server, app: app as unknown as TestApp['app'] }
 }
 
-interface CountRow {
-  n: number
-}
-
+/** Bytes in the blob store — ADR-0027 — as the filesystem holds them. */
 function storedBytes(testApp: TestApp): number {
-  const row = testApp.db.$client
-    .prepare('SELECT coalesce(sum(length(data)), 0) AS n FROM lead_attachment_blobs')
-    .get() as CountRow
-  return row.n
+  const root = join(testApp.dataDir, BLOB_DIRNAME)
+  if (!existsSync(root)) return 0
+  return readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .reduce((sum, entry) => sum + statSync(join(entry.parentPath, entry.name)).size, 0)
 }
 
 async function setup() {
-  const testApp = createTestApp()
+  const testApp = await createTestApp()
   await setupAdmin(testApp)
-  const userId = createPerson(testApp, { email: 'worker@example.com', role: 'user' })
-  const authorization = operatorAuth(testApp, userId)
-  const key = createApiKey(testApp.db, userId, 'worker').key
+  const userId = await createPerson(testApp, { email: 'worker@example.com', role: 'user' })
+  const authorization = await operatorAuth(testApp, userId)
+  const key = (await createApiKey(testApp.tenant, userId, 'worker')).key
   return { testApp, authorization, key }
 }
 
@@ -123,7 +124,7 @@ async function withMcp<T>(
   })
 }
 
-describe('attachment uploads through MCP', () => {
+describe('attachment uploads through MCP', async () => {
   it('refuses add_lead_attachment once the instance cap is reached and stores nothing', async () => {
     const { testApp, authorization, key } = await setup()
     const leadA = await createLead(testApp, authorization, 'a@example.com')
@@ -181,13 +182,18 @@ describe('attachment uploads through MCP', () => {
     let third: Promise<Response> | undefined
     try {
       await until(() => pulls.length >= 2)
-      const body = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          thirdPulls += 1
-          controller.enqueue(new Uint8Array(large).fill(0x20))
-          controller.close()
+      // highWaterMark 0: the stream pulls only when something reads it. With
+      // the default of 1 it pulls once by itself, which raced the assertion.
+      const body = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            thirdPulls += 1
+            controller.enqueue(new Uint8Array(large).fill(0x20))
+            controller.close()
+          },
         },
-      })
+        { highWaterMark: 0 },
+      )
       third = Promise.resolve(testApp.app.request('/mcp', {
         method: 'POST',
         headers: {
@@ -224,8 +230,10 @@ describe('attachment uploads through MCP', () => {
  * held at `gate` until it opens. The token check is never held, so a body is
  * read before its call waits.
  */
-function createGatedApp(held: (url: string) => boolean): { testApp: TestApp; waiting: () => number; open: () => void } {
-  const server = createServerTestApp()
+async function createGatedApp(
+  held: (url: string) => boolean,
+): Promise<{ testApp: TestApp; waiting: () => number; open: () => void }> {
+  const server = await createServerTestApp()
   const gate = deferred()
   let waiting = 0
   const mcp = createMcpApp({
@@ -274,11 +282,11 @@ async function expectAnswered(res: Response): Promise<{ isError?: boolean }> {
 }
 
 async function setupGated(held: (url: string) => boolean) {
-  const gated = createGatedApp(held)
+  const gated = await createGatedApp(held)
   await setupAdmin(gated.testApp)
-  const userId = createPerson(gated.testApp, { email: 'worker@example.com', role: 'user' })
-  const authorization = operatorAuth(gated.testApp, userId)
-  const key = createApiKey(gated.testApp.db, userId, 'worker').key
+  const userId = await createPerson(gated.testApp, { email: 'worker@example.com', role: 'user' })
+  const authorization = await operatorAuth(gated.testApp, userId)
+  const key = (await createApiKey(gated.testApp.tenant, userId, 'worker')).key
   return { ...gated, authorization, key }
 }
 

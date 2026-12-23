@@ -1,10 +1,11 @@
 import { createHmac, randomUUID } from 'node:crypto'
+import { isOpen } from '../db/index.ts'
 import { lookup as dnsLookup } from 'node:dns/promises'
 import { request as httpRequest, type RequestOptions } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { BlockList, isIP, type LookupFunction } from 'node:net'
-import type { Db } from '../db/index.ts'
-import type { ChangeEvent, ChangeFeed } from '../events/feed.ts'
+import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
+import type { ChangeEvent } from '../events/feed.ts'
 import { findLead } from '../leads/service.ts'
 import { VERSION } from '../version.ts'
 import { findWebhookTarget, recordDelivery, webhooksFor, type WebhookDelivery, type WebhookTarget } from './service.ts'
@@ -69,7 +70,7 @@ function guardedLookup(resolve: (host: string) => Promise<string[]>): LookupFunc
 }
 
 /** One POST; answers the status. A redirect is a status like any other — it is never followed. */
-function post(url: URL, headers: Record<string, string>, body: string, tuning: DeliveryTuning): Promise<number> {
+export function post(url: URL, headers: Record<string, string>, body: string, tuning: DeliveryTuning): Promise<number> {
   // An address in the URL is never looked up, so it is checked here instead.
   const literal = url.hostname.replace(/^\[|\]$/g, '')
   if (isIP(literal) !== 0 && isForbidden(literal)) return Promise.reject(new Error(REFUSED))
@@ -90,6 +91,59 @@ function post(url: URL, headers: Record<string, string>, body: string, tuning: D
   })
 }
 
+export interface GuardedAnswer {
+  status: number
+  contentType: string
+  body: string
+}
+
+/**
+ * One request that reads the answer, with the same address guard as a
+ * delivery — used to read a calendar (ADR-0036). Redirects are not followed;
+ * an answer longer than `maxBytes` is refused rather than cut.
+ */
+export function fetchGuarded(
+  url: URL,
+  init: { method: string; headers: Record<string, string>; body?: string | undefined; maxBytes: number },
+  tuning: DeliveryTuning,
+): Promise<GuardedAnswer> {
+  const literal = url.hostname.replace(/^\[|\]$/g, '')
+  if (isIP(literal) !== 0 && isForbidden(literal)) return Promise.reject(new Error(REFUSED))
+  const headers = { ...init.headers }
+  if (init.body !== undefined) headers['Content-Length'] = String(Buffer.byteLength(init.body))
+  const options: RequestOptions = {
+    method: init.method,
+    headers,
+    lookup: guardedLookup(tuning.resolve ?? resolveAll),
+    signal: AbortSignal.timeout(tuning.timeoutMs ?? TIMEOUT_MS),
+  }
+  return new Promise((resolve, reject) => {
+    const req = (url.protocol === 'https:' ? httpsRequest : httpRequest)(url, options, (res) => {
+      const chunks: Buffer[] = []
+      let size = 0
+      res.on('data', (chunk: Buffer) => {
+        size += chunk.length
+        if (size > init.maxBytes) {
+          res.destroy()
+          reject(new Error('answer too large'))
+          return
+        }
+        chunks.push(chunk)
+      })
+      res.on('end', () =>
+        resolve({
+          status: res.statusCode ?? 0,
+          contentType: String(res.headers['content-type'] ?? ''),
+          body: Buffer.concat(chunks).toString('utf8'),
+        }),
+      )
+      res.on('error', reject)
+    })
+    req.on('error', reject)
+    req.end(init.body)
+  })
+}
+
 /** What a receiver verifies: HMAC-SHA256 over `<timestamp>.<body>` — ADR-0010. */
 export function signPayload(secret: string, timestamp: string, body: string): string {
   return `sha256=${createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex')}`
@@ -102,7 +156,7 @@ interface Payload {
 }
 
 /** One attempt. Never throws: the outcome is recorded on the registration and returned. */
-async function attempt(db: Db, target: WebhookTarget, payload: Payload, tuning: DeliveryTuning): Promise<WebhookDelivery> {
+async function attempt(ctx: PhiloTenantContext, target: WebhookTarget, payload: Payload, tuning: DeliveryTuning): Promise<WebhookDelivery> {
   const timestamp = String(Math.floor(Date.now() / 1000))
   let status: number | null = null
   let error: string | null = null
@@ -126,7 +180,7 @@ async function attempt(db: Db, target: WebhookTarget, payload: Payload, tuning: 
     error = caught instanceof Error ? caught.message : String(caught)
   }
   try {
-    recordDelivery(db, target.id, status, error)
+    await recordDelivery(ctx.db, target.id, status, error)
   } catch (caught: unknown) {
     // A closed database at shutdown; the delivery itself already happened or not.
     console.error('could not record a webhook delivery', caught)
@@ -139,45 +193,64 @@ async function attempt(db: Db, target: WebhookTarget, payload: Payload, tuning: 
  * wants it, and with the lead as it now stands. A lead deleted or quarantined
  * since is not sent again — its erasure must not be undone by a retry.
  */
-function refreshed(db: Db, event: ChangeEvent, targetId: number): ChangeEvent | undefined {
-  if (!webhooksFor(db, event).some((target) => target.id === targetId)) return undefined
+async function refreshed(ctx: PhiloTenantContext, event: ChangeEvent, targetId: number): Promise<ChangeEvent | undefined> {
+  const { db } = ctx
+  if (!(await webhooksFor(db, event)).some((target) => target.id === targetId)) return undefined
   const { lead } = event.data
   if (lead === undefined) {
-    // `lead.message` names its lead by id only; the same rule holds for it.
-    if (event.type !== 'lead.message' || event.data.leadId === undefined) return event
-    const current = findLead(db, event.data.leadId)
+    // `lead.message` and `lead.visited` name their lead by id only; the same rule holds for them.
+    if ((event.type !== 'lead.message' && event.type !== 'lead.visited') || event.data.leadId === undefined) return event
+    const current = await findLead(db, event.data.leadId)
     return current === undefined || current.isSpam ? undefined : event
   }
-  const current = findLead(db, lead.id)
+  const current = await findLead(db, lead.id)
   if (current === undefined || current.isSpam) return undefined
   return { ...event, data: { ...event.data, lead: current } }
 }
 
-function deliver(db: Db, target: WebhookTarget, event: ChangeEvent, tuning: DeliveryTuning, retry = 0): void {
+function deliver(ctx: PhiloTenantContext, target: WebhookTarget, event: ChangeEvent, tuning: DeliveryTuning, retry = 0): void {
   const payload = { id: event.id, type: event.type, body: JSON.stringify(event) }
-  void attempt(db, target, payload, tuning).then((outcome) => {
+  void attempt(ctx, target, payload, tuning).then((outcome) => {
     const delays = tuning.retryDelaysMs ?? RETRY_DELAYS_MS
     const delay = delays[retry]
     if (outcome.ok || delay === undefined) return
     setTimeout(() => {
-      if (!db.$client.open) return
-      const current = findWebhookTarget(db, target.id)
-      const again = current && refreshed(db, event, target.id)
-      if (current && again) deliver(db, current, again, tuning, retry + 1)
+      if (!isOpen(ctx.db)) return
+      void retryDelivery(ctx, target.id, event, tuning, retry + 1).catch((caught: unknown) => {
+        // A closed database at shutdown; the retry is dropped.
+        console.error('could not retry a webhook delivery', caught)
+      })
     }, delay).unref()
   })
 }
 
+async function retryDelivery(
+  ctx: PhiloTenantContext,
+  targetId: number,
+  event: ChangeEvent,
+  tuning: DeliveryTuning,
+  retry: number,
+): Promise<void> {
+  const current = await findWebhookTarget(ctx, targetId)
+  const again = current && (await refreshed(ctx, event, targetId))
+  if (current && again) deliver(ctx, current, again, tuning, retry)
+}
+
 /** Posts each change to every registration that wants it. Returns the stop. */
-export function startWebhookDelivery(db: Db, feed: ChangeFeed, tuning: DeliveryTuning = {}): () => void {
-  return feed.listen((event: ChangeEvent) => {
-    for (const target of webhooksFor(db, event)) deliver(db, target, event, tuning)
+export function startWebhookDelivery(ctx: PhiloTenantContext, tuning: DeliveryTuning = {}): () => void {
+  return ctx.feed.listen((event: ChangeEvent) => {
+    void webhooksFor(ctx.db, event).then(
+      (targets) => {
+        for (const target of targets) deliver(ctx, target, event, tuning)
+      },
+      (caught: unknown) => console.error('could not find webhooks for a change', caught),
+    )
   })
 }
 
 /** The settings screen's Test button: one `ping`, no retries, answered with how it went. */
-export function sendTestDelivery(db: Db, target: WebhookTarget, tuning: DeliveryTuning = {}): Promise<WebhookDelivery> {
+export function sendTestDelivery(ctx: PhiloTenantContext, target: WebhookTarget, tuning: DeliveryTuning = {}): Promise<WebhookDelivery> {
   const id = randomUUID()
   const body = JSON.stringify({ id, type: 'ping', occurredAt: new Date().toISOString(), data: {} })
-  return attempt(db, target, { id, type: 'ping', body }, tuning)
+  return attempt(ctx, target, { id, type: 'ping', body }, tuning)
 }

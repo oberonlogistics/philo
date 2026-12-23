@@ -14,10 +14,10 @@ const funnel = (id: number, name: string, forms: string[] = []): FunnelRecord =>
   leadCount: 0,
   spamCount: 0,
   createdAt: '2026-01-01T00:00:00Z',
-  forms: forms.map((form, index) => ({ id: id * 10 + index, name: form, formKey: `k${id}${index}`, intakeUrl: '' })),
+  forms: forms.map((form, index) => ({ id: id * 10 + index, name: form, formKey: `k${id}${index}`, intakeUrl: '', hasPage: false, pageUrl: null })),
 })
 
-const stage = (id: number, name: string): StageRecord => ({ id, name, position: id, isTerminal: false, askFieldId: null, leadCount: 0 })
+const stage = (id: number, name: string): StageRecord => ({ id, name, position: id, isTerminal: false, askFieldId: null, portalLabel: null, portalMessage: null, portalRequests: { fields: [], files: [], meetings: [] }, leadCount: 0 })
 
 const field = (key: string, label: string, type: FieldDefinition['type'] = 'text'): FieldDefinition => ({
   id: 1,
@@ -26,7 +26,7 @@ const field = (key: string, label: string, type: FieldDefinition['type'] = 'text
   label,
   type,
   options: type === 'select' ? [{ value: 'hazmat', label: 'Hazmat' }, { value: 'tanker', label: 'Tanker' }] : [],
-  intakeKeys: [],
+  intakeKeys: [], aiExcluded: false,
   position: 0,
   createdAt: '2026-01-01T00:00:00Z',
 })

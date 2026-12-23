@@ -1,7 +1,11 @@
 import { inArray } from 'drizzle-orm'
+import { DEFAULT_LANGUAGE, isLanguage, type Language } from '../i18n/languages.ts'
 import type { Db } from '../db/index.ts'
+import { transaction } from '../db/transaction.ts'
+import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
 import { settings } from '../db/schema.ts'
 import { err, ok, type Result } from '../result.ts'
+import { perTenant } from '../db/dialect.ts'
 
 /** RFC 5321's practical ceiling, matching auth/routes.ts and leads/service.ts. */
 export const MAX_EMAIL_LENGTH = 254
@@ -35,6 +39,7 @@ const KEYS = {
   replyTo: 'email.reply_to',
   replyDomain: 'email.reply_domain',
   businessName: 'business.name',
+  leadLanguage: 'business.lead_language',
 } as const
 
 export interface EmailSettings {
@@ -66,6 +71,8 @@ export interface EmailSettings {
    */
   replyDomain: string
   businessName: string
+  /** The language of every page and email a lead sees — ADR-0040. */
+  leadLanguage: Language
 }
 
 /** Everything empty: what a fresh instance has until the operator fills it in. */
@@ -80,6 +87,7 @@ export const DEFAULT_EMAIL_SETTINGS: EmailSettings = {
   replyTo: '',
   replyDomain: '',
   businessName: '',
+  leadLanguage: DEFAULT_LANGUAGE,
 }
 
 export type EmailSettingsError =
@@ -93,6 +101,7 @@ export type EmailSettingsError =
   | 'invalid_reply_to'
   | 'invalid_reply_domain'
   | 'invalid_business_name'
+  | 'invalid_lead_language'
 
 /**
  * Deliberately loose. The only real validation for an email address is sending
@@ -115,17 +124,20 @@ function parsePort(raw: string | undefined): number {
   return port
 }
 
+function storedLanguage(raw: string | undefined): Language {
+  return isLanguage(raw) ? raw : DEFAULT_LANGUAGE
+}
+
 /**
  * Every stored value, with defaults for the rows a fresh database has not
  * written yet. Never throws: this is read on the path that sends a lead's
  * email, and a settings row nobody can parse must not take that path down.
  */
-export function readEmailSettings(db: Db): EmailSettings {
-  const rows = db
+export async function readEmailSettings(db: Db): Promise<EmailSettings> {
+  const rows = await db
     .select({ key: settings.key, value: settings.value })
     .from(settings)
     .where(inArray(settings.key, Object.values(KEYS)))
-    .all()
   const stored = new Map(rows.map((row) => [row.key, row.value]))
   const text = (key: string, fallback = ''): string => stored.get(key) ?? fallback
 
@@ -140,6 +152,7 @@ export function readEmailSettings(db: Db): EmailSettings {
     replyTo: text(KEYS.replyTo),
     replyDomain: text(KEYS.replyDomain),
     businessName: text(KEYS.businessName),
+    leadLanguage: storedLanguage(stored.get(KEYS.leadLanguage)),
   }
 }
 
@@ -245,6 +258,11 @@ export function validateEmailSettings(
     if (name === undefined) return err('invalid_business_name')
     next.businessName = name
   }
+  if ('leadLanguage' in patch) {
+    const language = patch['leadLanguage']
+    if (!isLanguage(language)) return err('invalid_lead_language')
+    next.leadLanguage = language
+  }
 
   // The stored password was entered for one server, reached one way, as one
   // user. Pointing any of that somewhere else without supplying the password
@@ -282,7 +300,7 @@ export function withFunnelOverrides(
 }
 
 /** One transaction, so a half-written SMTP configuration is never read back. */
-export function writeEmailSettings(db: Db, config: EmailSettings): void {
+export async function writeEmailSettings(ctx: PhiloTenantContext, config: EmailSettings): Promise<void> {
   const values = [
     { key: KEYS.smtpHost, value: config.smtpHost },
     { key: KEYS.smtpPort, value: String(config.smtpPort) },
@@ -294,19 +312,29 @@ export function writeEmailSettings(db: Db, config: EmailSettings): void {
     { key: KEYS.replyTo, value: config.replyTo },
     { key: KEYS.replyDomain, value: config.replyDomain },
     { key: KEYS.businessName, value: config.businessName },
+    { key: KEYS.leadLanguage, value: config.leadLanguage },
   ]
 
-  db.transaction((tx) => {
+  await transaction(ctx, async (tx) => {
     for (const row of values) {
-      tx.insert(settings)
+      await tx.insert(settings)
         .values(row)
         // `$onUpdateFn` only fires for the update builder, so the conflict
         // branch has to stamp the timestamp itself.
         .onConflictDoUpdate({
-          target: settings.key,
+          target: perTenant(settings, settings.key),
           set: { value: row.value, updatedAt: new Date() },
         })
-        .run()
     }
   })
+}
+
+/**
+ * Where a reply to the acknowledgment lands — DESIGN.md (Email): a real inbox.
+ * The From address is the fallback because it is the only other one the instance
+ * knows. Shared with the settings screen's template test-send, so a rehearsal
+ * carries the same header the real message will.
+ */
+export function ackReplyTo(config: EmailSettings): string {
+  return config.replyTo === '' ? config.fromAddress : config.replyTo
 }

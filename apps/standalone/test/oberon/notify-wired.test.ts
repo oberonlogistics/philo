@@ -42,7 +42,7 @@ beforeEach(() => {
   vi.spyOn(console, 'log').mockImplementation(() => {})
 })
 
-afterEach(() => {
+afterEach(async () => {
   for (const module of started.splice(0)) module.stop()
   for (const lines of logs.splice(0)) {
     const text = lines.join('\n')
@@ -50,7 +50,7 @@ afterEach(() => {
       expect(text, marker).not.toContain(marker)
     }
   }
-  cleanupTestApps()
+  await cleanupTestApps()
   vi.restoreAllMocks()
 })
 
@@ -68,7 +68,7 @@ async function philo(options: { fetch?: typeof fetch; url?: string } = {}): Prom
   const changeFeed = new ChangeFeed()
   const hooked: CreatedLead[] = []
   // Stands in for the email and push hooks: what bootServer wires to onLeadCreated.
-  const testApp = createTestApp({ changeFeed, onLeadCreated: (lead) => hooked.push(lead) })
+  const testApp = await createTestApp({ changeFeed, onLeadCreated: (lead) => hooked.push(lead) })
   const notify = fakeNotify()
   const { log, lines } = captureLog()
   logs.push(lines)
@@ -92,7 +92,7 @@ async function submit(p: Philo, body: Record<string, unknown>): Promise<{ id: nu
   const t0 = performance.now()
   const res = await p.testApp.app.request(`/api/intake/${defaultFormKey(p.testApp)}`, jsonPost(body))
   const ms = performance.now() - t0
-  const [row] = p.testApp.db.select({ id: leads.id }).from(leads).orderBy(desc(leads.id)).limit(1).all()
+  const [row] = await p.testApp.db.select({ id: leads.id }).from(leads).orderBy(desc(leads.id)).limit(1)
   return { id: row!.id, res, ms }
 }
 

@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { setLanguage, translate } from './i18n/index.ts'
+import { fetchAccount } from './api.ts'
 import type { WebConfig } from '@philo/sdk'
 import { AppShell, SIGN_OUT_PATH } from './AppShell.tsx'
 import {
@@ -97,10 +99,8 @@ function SignedOut({ auth, error }: { auth: Auth; error: string | undefined }) {
     <AuthScreen>
       <section className="auth-card">
         <div className="auth-head">
-          <h1>{error === undefined ? 'Sign in' : 'Sign-in failed'}</h1>
-          {error === undefined && (
-            <p className="muted">You’ll come straight back to this page once you’ve signed in.</p>
-          )}
+          <h1>{error === undefined ? translate('app', 'signIn') : translate('app', 'signInFailed')}</h1>
+          {error === undefined && <p className="muted">{translate('app', 'comeBack')}</p>}
         </div>
         {/* `role="alert"` so a failure is announced, not just recoloured. */}
         {error !== undefined && (
@@ -109,7 +109,7 @@ function SignedOut({ auth, error }: { auth: Auth; error: string | undefined }) {
           </p>
         )}
         <button type="button" className="primary" onClick={handleSignIn} disabled={pending}>
-          {error === undefined ? 'Sign in' : 'Try again'}
+          {error === undefined ? translate('app', 'signIn') : translate('app', 'tryAgain')}
         </button>
       </section>
     </AuthScreen>
@@ -135,6 +135,18 @@ export function App() {
   const signedIn = screen.kind === 'ready'
   useEffect(() => {
     if (signedIn) void syncPushSubscription()
+  }, [signedIn])
+
+  // ADR-0040: the account's language wins over this browser's, so every
+  // device follows a choice made on one. A failed read keeps what is showing.
+  useEffect(() => {
+    if (!signedIn) return
+    const controller = new AbortController()
+    fetchAccount(controller.signal).then(
+      (account) => void setLanguage(account.language),
+      () => undefined,
+    )
+    return () => controller.abort()
   }, [signedIn])
 
   // Extra tokens belong to one sign-in: a fresh one clears their cache and
@@ -181,7 +193,7 @@ export function App() {
   if (screen.kind === 'loading') {
     return (
       <AuthScreen>
-        <p className="muted">Loading…</p>
+        <p className="muted">{translate('common', 'loading')}</p>
       </AuthScreen>
     )
   }
@@ -190,12 +202,12 @@ export function App() {
     return (
       <AuthScreen>
         <section className="auth-card">
-          <h1>Connection problem</h1>
+          <h1>{translate('app', 'connection')}</h1>
           <p className="notice notice-error" role="alert">
-            Could not reach the server. Check your connection and try again.
+            {translate('app', 'unreachable')}
           </p>
           <button type="button" className="primary" onClick={() => void boot().then(setScreen)}>
-            Retry
+            {translate('app', 'retry')}
           </button>
         </section>
       </AuthScreen>

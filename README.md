@@ -7,8 +7,11 @@ and notifies you the moment a new one arrives — push to your phone, email to
 your inbox, and an acknowledgment to the person who applied or inquired.
 
 **Deployment model: one instance per business.** Philo is deliberately
-single-tenant. There is no organizations table, no tenant isolation, no plan
-tiers — and there never will be. That simplicity is the product.
+single-tenant: no organizations table, no sign-up flow, no plan tiers. One
+container and one data directory hold everything. Inside, tenancy and storage
+sit behind interfaces ([ADR-0027](docs/adr/0027-tenancy-provider-and-backends.md)),
+so the same core can later run on Postgres and keep files in S3 as well as on
+SQLite and local disk. That work is planned, not shipped.
 
 ![The lead list](docs/images/leads.png)
 
@@ -20,7 +23,7 @@ docker run -d --name philo --restart unless-stopped \
   -v philo-data:/data \
   -e PHILO_PUBLIC_BASE_URL=https://philo.example.com \
   -e PHILO_TRUSTED_PROXY=true \
-  ghcr.io/philo-crm/philo:latest
+  ghcr.io/philocrm/philo:latest
 ```
 
 Point a reverse proxy with TLS at `127.0.0.1:3000`, open your base URL, and sign
@@ -83,6 +86,15 @@ push will work at all.
 **Full-text search** over names, contact details, every answer a form
 submitted, and every detail added since.
 
+**And the rest of the job**, each one optional: forms Philo serves for you,
+typed fields and rules, timed follow-ups, booking links with calendar
+invites, Telegram and other message channels, first-party website activity, a
+chat button with a shared desk, AI that proposes and never acts alone, a
+private portal where each lead sees their status and sends what's missing,
+reports, CSV import and export, scheduled backups, two-step sign-in with
+passkeys, an audit log, and Spanish as well as English.
+[docs/GUIDE.md](docs/GUIDE.md) walks through each one.
+
 ![A lead and its timeline](docs/images/lead-detail.png)
 
 ## Agent-usable from day one
@@ -114,11 +126,13 @@ Underneath both the app and MCP is a conventional REST API at `/api/v1`, and
 A headless API server that also hosts the identity provider; a TypeScript SDK
 that tracks it; and two clients of that SDK — the Vite/React PWA for people and
 the MCP server for agents. The container runs all of them in one Node process on
-one origin, over one SQLite file. TypeScript and Hono throughout, Drizzle for the
-schema, SQLite FTS5 for search. All state — the database and the secrets Philo generates
-for itself — lives in one directory, so **backup is copying that directory**.
-That includes attached files and anything sensitive you record about a lead, so
-protect the directory and its backups the way you would the records themselves.
+one origin, over one SQLite file by default, or Postgres if you prefer.
+TypeScript and Hono throughout, Drizzle for the schema, full-text search in
+the database. By default all state (the database, attached files, and the keys
+Philo generates for itself) lives in one directory. Scheduled backups write the
+whole instance, rows and files, to a folder or an S3 bucket. That includes
+anything sensitive you record about a lead, so protect the data and its
+backups the way you would the records themselves.
 
 The reasoning is written down: [docs/DESIGN.md](docs/DESIGN.md) for the
 architecture, [docs/adr/](docs/adr/) for the contested calls.
@@ -127,6 +141,7 @@ architecture, [docs/adr/](docs/adr/) for the contested calls.
 
 | | |
 |---|---|
+| [docs/GUIDE.md](docs/GUIDE.md) | Using it: funnels, forms, messages, meetings, chat, the lead portal |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Running it, HTTPS, environment variables, backup, upgrades |
 | [docs/EMAIL.md](docs/EMAIL.md) | SMTP setup, Resend walkthrough, deliverability, templates |
 | [docs/DESIGN.md](docs/DESIGN.md) | Product and architecture |
@@ -141,8 +156,12 @@ architecture, [docs/adr/](docs/adr/) for the contested calls.
 Every MVP feature shipped in `v0.1.0`: intake, leads and funnel, the PWA,
 push, email, API keys, MCP, and the OAuth server. `v0.2.0` makes the server
 headless, with `@philo/sdk` as the client the PWA and MCP use, and `v0.3.0`
-lets MCP clients create, update, reorder and delete pipeline stages. Run the latest
-release unless you want `main`, which `:edge` tracks.
+lets MCP clients create, update, reorder and delete pipeline stages. `v0.12.0`
+adds Postgres, S3 file storage and moving an install between them. `v0.13.0`
+adds everything in [docs/ROADMAP.md](docs/ROADMAP.md) since: Philo's own forms,
+follow-ups, booking links, website chat, the lead portal, reports, AI help,
+backups and Spanish. Run the latest release unless you want `main`, which `:edge`
+tracks.
 
 ## Naming
 
@@ -150,7 +169,7 @@ release unless you want `main`, which `:edge` tracks.
 |---|---|
 | Product name | Philo |
 | Binary / package | `philo` |
-| Docker image | `ghcr.io/philo-crm/philo` |
+| Docker image | `ghcr.io/philocrm/philo` |
 | Env var prefix | `PHILO_` |
 | Database name | `philo` |
 | Config dir | `~/.config/philo/` |
@@ -163,4 +182,7 @@ DCO sign-off, conventional commits, trunk-based releases.
 
 ## License
 
-[AGPL-3.0](LICENSE)
+[AGPL-3.0](LICENSE), with the [Philo Module Exception](LICENSE-EXCEPTION.md):
+a module that talks to Philo only through the interfaces listed in
+[docs/MODULE-INTERFACES.md](docs/MODULE-INTERFACES.md) may be under any
+license. Philo itself, and every change to it, stays under the AGPL.

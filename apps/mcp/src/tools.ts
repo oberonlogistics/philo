@@ -186,6 +186,8 @@ const FUNNEL_ID = z
   .positive()
   .describe('The funnel id, from list_funnels.')
 
+/** A day on the business's clock, as a report range takes it. */
+const DAY = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'YYYY-MM-DD')
 const SCOPE = FUNNEL_ID.optional().describe('Which funnel, from list_funnels. Defaults to the default funnel.')
 
 const STAGE_NAME = z.string().min(1).max(MAX_STAGE_NAME_LENGTH).describe('The stage name, as the board shows it.')
@@ -430,7 +432,9 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
       title: 'Get a lead',
       description:
         'One lead in full: contact details, submitted `fields`, added `details`, the list of ' +
-        'attachments (metadata only — get_lead_attachment fetches one), and the whole timeline.',
+        'attachments (metadata only — get_lead_attachment fetches one), and the whole timeline. ' +
+        '`related` names other leads with the same email or phone (a repeat applicant): a hint to ' +
+        'read them, never a reason to merge or delete either lead.',
       inputSchema: z.object({ leadId: LEAD_ID }),
       annotations: { readOnlyHint: true },
     },
@@ -645,6 +649,41 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     ({ leadId, ...message }) => call('message', () => philo.leads.sendMessage(leadId, message)),
+  )
+
+  server.registerTool(
+    'send_chat_message',
+    {
+      title: 'Message a lead on a chat channel',
+      description:
+        'Sends the lead a plain-text message on a chat channel the business connected (for example ' +
+        '"telegram"), once the lead is on it. list_lead_channels says which channels there are and whether ' +
+        'the lead started a chat or opted out. It counts as contact and cannot be taken back: send only what ' +
+        'your user asked you to send. Where the funnel holds agents\' messages for approval it is saved as a ' +
+        'draft instead (status "draft"); say so to your user. Set draft to save without sending.',
+      inputSchema: z.object({
+        leadId: LEAD_ID,
+        channel: z.string().min(1).max(40),
+        body: z.string().min(1).max(4096).describe('Plain text; line breaks are kept.'),
+        draft: z.boolean().optional(),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    ({ leadId, ...message }) => call('message', () => philo.leads.sendMessage(leadId, message)),
+  )
+
+  server.registerTool(
+    'list_lead_channels',
+    {
+      title: 'List a lead\'s chat channels',
+      description:
+        'The chat channels the business connected (email is not listed) and, for each, the lead\'s address ' +
+        'on it (null until the lead starts a chat; a Telegram chat starts from a link a person sends them) ' +
+        'and whether they opted out.',
+      inputSchema: z.object({ leadId: LEAD_ID }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    ({ leadId }) => call(null, async () => ({ channels: await philo.leads.channels(leadId) })),
   )
 
   server.registerTool(
@@ -918,7 +957,8 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
     {
       title: 'Update a funnel stage',
       description:
-        'Renames a stage, changes whether it is terminal, or sets the field it asks for. A field you leave out is ' +
+        'Renames a stage, changes whether it is terminal, sets the field it asks for, or sets what leads see on ' +
+        'the lead portal while here. A field you leave out is ' +
         'unchanged. Leads in the stage stay where they are.',
       inputSchema: z.object({
         stageId: STAGE_ID,
@@ -936,11 +976,283 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
               'and moves made by rules, the API or agents are never asked. Another funnel\'s field is refused with ' +
               'invalid_ask_field.',
           ),
+        portalLabel: z
+          .string()
+          .max(120)
+          .nullable()
+          .optional()
+          .describe(
+            'What a lead sees as their status on the lead portal while in this stage, e.g. "Interview booked". ' +
+              'Null or empty shows a neutral line, so the stage name is never shown to leads.',
+          ),
+        portalMessage: z
+          .string()
+          .max(2000)
+          .nullable()
+          .optional()
+          .describe('A longer note under the portal status, written for the lead. Null or empty shows none.'),
+        portalRequests: z
+          .object({
+            fields: z.array(z.string()).max(20).describe('Field keys of this stage\'s funnel to ask the lead for.'),
+            files: z
+              .array(
+                z.object({
+                  id: z.string().regex(/^[a-z][a-z0-9_]{0,39}$/),
+                  label: z.string().max(200),
+                  help: z.string().max(500).nullable(),
+                  accept: z.enum(['documents', 'images', 'any']),
+                }),
+              )
+              .max(10)
+              .describe('Named files to ask the lead to upload.'),
+            meetings: z
+              .array(z.number().int().positive())
+              .max(10)
+              .default([])
+              .describe('Meeting type ids the portal offers as "Book a time".'),
+          })
+          .nullable()
+          .optional()
+          .describe(
+            'What the lead portal asks a lead in this stage for, shown only while still missing. Replaces the whole ' +
+              'list; null asks for nothing. A field the funnel lacks is refused with invalid_portal_requests.',
+          ),
       }),
       // The old name is overwritten and nothing records what it was. Not additive.
       annotations: { readOnlyHint: false, idempotentHint: true },
     },
     ({ stageId, ...patch }) => call('stage', () => philo.stages.update(stageId, patch)),
+  )
+
+  // Follow-up sequences — ADR-0035.
+  const SEQUENCE_STEP = z.object({
+    delayMinutes: z
+      .number()
+      .int()
+      .min(0)
+      .max(129_600)
+      .describe('Minutes to wait: from entering the stage for the first step, from the previous step after.'),
+    channel: z.string().min(1).max(32).optional().describe('"email" (the default) or a chat channel such as "telegram".'),
+    subject: z.string().max(200).optional().describe('Required for email; ignored for chat. Template, e.g. {{lead.name}}.'),
+    body: z.string().min(1).max(10_000).describe('Plain-text template, rendered like a stage email.'),
+    sendMode: z
+      .enum(['draft', 'send'])
+      .optional()
+      .describe('"draft" (the default) waits for a person to approve; "send" goes on its own unless the funnel holds mail.'),
+    waitForVisit: z
+      .boolean()
+      .optional()
+      .describe(
+        'Once due, hold the step until the lead starts a new visit on the business website (needs website tracking). Default false.',
+      ),
+  })
+
+  server.registerTool(
+    'get_stage_sequence',
+    {
+      title: 'Read a stage\'s follow-up sequence',
+      description:
+        'The steps a lead entering this stage is sent over time, whether the sequence is on, and whether steps ' +
+        'wait for business hours (Monday to Friday, 9:00 to 17:00 in the business\'s time zone).',
+      inputSchema: z.object({ stageId: STAGE_ID }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    ({ stageId }) => call('sequence', () => philo.stages.sequence(stageId)),
+  )
+
+  server.registerTool(
+    'set_stage_sequence',
+    {
+      title: 'Set a stage\'s follow-up sequence',
+      description:
+        'Turns the sequence on or off and, when steps are given, replaces them all (at most 10). It starts only ' +
+        'for leads that enter the stage from now on, and stops for a lead who replies on any channel or leaves ' +
+        'the stage. Turning it off stops every run in the stage. Preview first with preview_stage_sequence.',
+      inputSchema: z.object({
+        stageId: STAGE_ID,
+        enabled: z.boolean().optional(),
+        businessHours: z.boolean().optional(),
+        steps: z.array(SEQUENCE_STEP).max(10).optional(),
+      }),
+      // A step set to "send" emails real leads later, unattended.
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    },
+    ({ stageId, ...patch }) => call('sequence', () => philo.stages.setSequence(stageId, patch)),
+  )
+
+  server.registerTool(
+    'preview_stage_sequence',
+    {
+      title: 'Preview a stage\'s follow-up sequence',
+      description:
+        'Renders each step for a lead, or for a sample lead when leadId is left out. Pass steps to preview ' +
+        'changes before saving them; without steps it renders the saved ones. Sends nothing.',
+      inputSchema: z.object({
+        stageId: STAGE_ID,
+        leadId: LEAD_ID.optional(),
+        steps: z.array(SEQUENCE_STEP).max(10).optional(),
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    ({ stageId, ...input }) => call(null, async () => ({ steps: await philo.stages.previewSequence(stageId, input) })),
+  )
+
+  // Booking links — ADR-0036.
+  server.registerTool(
+    'list_booking_types',
+    {
+      title: 'List meeting types',
+      description:
+        'The meeting types leads can book (name, length, weekly hours on the business\'s clock, location, the ' +
+        'stage a booking moves the lead to) and each one\'s public page. get_lead_booking_links gives a lead\'s own link.',
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    () => call(null, async () => ({ types: await philo.bookingTypes.list() })),
+  )
+
+  server.registerTool(
+    'get_lead_booking_links',
+    {
+      title: 'Get a lead\'s booking links',
+      description:
+        'The lead\'s own link to each enabled meeting type. Sent to the lead, it lets them pick a time without ' +
+        'giving their details again; the booking sets their next step and sends them a calendar invite.',
+      inputSchema: z.object({ leadId: LEAD_ID }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+    ({ leadId }) => call(null, async () => ({ links: await philo.leads.bookingLinks(leadId) })),
+  )
+
+  server.registerTool(
+    'get_lead_portal_link',
+    {
+      title: 'Get a lead\'s portal link',
+      description:
+        'The lead\'s live link to the lead portal, where they see their status, or null if none is live; and whether ' +
+        'the portal is on. Templates can carry it with {{portal_link}}, which issues one when needed.',
+      inputSchema: z.object({ leadId: LEAD_ID }),
+      annotations: { readOnlyHint: true },
+    },
+    ({ leadId }) => call(null, async () => ({ portal: await philo.leads.portalLink(leadId) })),
+  )
+
+  server.registerTool(
+    'issue_lead_portal_link',
+    {
+      title: 'Issue a new portal link for a lead',
+      description:
+        'A fresh link to the lead portal for this lead. The old link stops working, so use it when the old one ' +
+        'was lost or forwarded. Refused with portal_off while the portal is turned off in Settings.',
+      inputSchema: z.object({ leadId: LEAD_ID }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    },
+    ({ leadId }) => call(null, async () => ({ portal: await philo.leads.issuePortalLink(leadId) })),
+  )
+
+  server.registerTool(
+    'list_lead_bookings',
+    {
+      title: 'List a lead\'s meetings',
+      description: 'The lead\'s booked and cancelled meetings, newest first, with their times in UTC.',
+      inputSchema: z.object({ leadId: LEAD_ID }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    ({ leadId }) => call(null, async () => ({ bookings: await philo.leads.bookings(leadId) })),
+  )
+
+  // Website activity — ADR-0037.
+  server.registerTool(
+    'get_lead_visits',
+    {
+      title: 'Get a lead\'s website visits',
+      description:
+        'The lead\'s visits to the business\'s website, newest first: when, how they arrived (referring site, ' +
+        'UTM tags), and the pages they viewed. Empty when site tracking is off or the visitor was never joined to ' +
+        'this lead (by a form or a tracked email link).',
+      inputSchema: z.object({ leadId: LEAD_ID }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    ({ leadId }) => call(null, async () => ({ visits: await philo.leads.visits(leadId) })),
+  )
+
+  // Web chat — ADR-0038. Read-only here: answering a visitor live is for people (and 17.3's AI policy).
+  server.registerTool(
+    'list_chats',
+    {
+      title: 'List website chats',
+      description:
+        'Chats from the chat widget on the business\'s website, newest activity first. A chat with a leadId is ' +
+        'joined to that lead (its messages are also in the lead\'s messages); one without is an anonymous visitor.',
+      inputSchema: z.object({ status: z.enum(['open', 'closed', 'all']).optional().describe('Default open.') }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    ({ status }) => call('chats', () => philo.chats.list(status)),
+  )
+
+  server.registerTool(
+    'get_desk',
+    {
+      title: 'See open conversations',
+      description:
+        'Every open conversation, newest activity first: leads whose last message came in unanswered, and open ' +
+        'website chats. Each says whether it is waiting for an answer and who claimed it ("I\'ve got this"), if ' +
+        'anyone. Use it to tell your user what needs answering.',
+      inputSchema: z.object({}),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    () => call(null, async () => ({ items: (await philo.desk.get()).items })),
+  )
+
+  server.registerTool(
+    'get_chat',
+    {
+      title: 'Read a website chat',
+      description:
+        'One chat and what was said in it, as the visitor sees it, with whether the visitor has it open right now.',
+      inputSchema: z.object({ chatId: z.number().int().positive() }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    ({ chatId }) => call(null, () => philo.chats.get(chatId)),
+  )
+
+  server.registerTool(
+    'cancel_booking',
+    {
+      title: 'Cancel a meeting',
+      description:
+        'Cancels a booked meeting and emails the lead (and the host) a cancellation that removes it from their ' +
+        'calendar. Cannot be undone; the lead can book again from their link.',
+      inputSchema: z.object({ bookingId: z.number().int().positive().describe('The booking id.') }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    },
+    ({ bookingId }) => call('booking', () => philo.bookings.cancel(bookingId)),
+  )
+
+  server.registerTool(
+    'get_lead_sequence',
+    {
+      title: 'Read a lead\'s follow-up sequence',
+      description:
+        'The lead\'s latest sequence run: active, done or stopped (and why), steps taken, and when the next ' +
+        'step is due. Null when the lead never had one.',
+      inputSchema: z.object({ leadId: LEAD_ID }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    ({ leadId }) => call(null, async () => ({ run: await philo.leads.sequence(leadId) })),
+  )
+
+  server.registerTool(
+    'stop_lead_sequence',
+    {
+      title: 'Stop a lead\'s follow-up sequence',
+      description:
+        'Stops the lead\'s active sequence so no further steps are drafted or sent. Drafts it already made ' +
+        'stay. Stopping a lead with no active sequence does nothing.',
+      inputSchema: z.object({ leadId: LEAD_ID }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+    ({ leadId }) => call(null, async () => ({ run: await philo.leads.stopSequence(leadId) })),
   )
 
   server.registerTool(
@@ -1073,6 +1385,61 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
     (args) => call(null, () => philo.funnels.fields.fillFromIntake(args.funnelId, args.fieldId)),
   )
 
+  const FORM_ID = z.number().int().positive().describe('The intake form id, from list_funnels (a funnel\'s `forms`).')
+  const QUESTION = z
+    .record(z.string(), z.unknown())
+    .describe(
+      'A question: `id` (a slug unique in the form), `kind` (contact, field, text, file, consent), `label`, ' +
+        'optional `help` and `required`. contact takes `contact` (name, email or phone); field takes `field` ' +
+        '(a typed field key of the funnel); text takes `multiline`; file takes `accept` (documents, images, ' +
+        'any) and `maxFiles` (at most 5 over the form). Any question may take `showIf: { question, answers }` ' +
+        'naming an earlier yes/no or choice question and the answers ("yes"/"no", or option values) that show it.',
+    )
+
+  server.registerTool(
+    'get_form',
+    {
+      title: 'Get an intake form',
+      description:
+        'An intake form: its intake URL, and the page Philo serves for it (`pageUrl`, `definition`), ' +
+        'or null when the form has no page and only takes posts from the operator\'s own website.',
+      inputSchema: z.object({ formId: FORM_ID }),
+      annotations: { readOnlyHint: true },
+    },
+    (args) => call('form', () => philo.forms.get(args.formId)),
+  )
+
+  server.registerTool(
+    'set_form_page',
+    {
+      title: 'Set the page Philo serves for a form',
+      description:
+        'Replaces the questions of the page Philo serves for an intake form, or with `definition: null` ' +
+        'stops serving it. The form must ask for an email or a phone (a contact question), and if it ' +
+        'asks for only one, that one is required. Field questions name the funnel\'s typed fields ' +
+        '(list_fields). Refused with invalid_definition and `key` naming the part at fault.',
+      inputSchema: z.object({
+        formId: FORM_ID,
+        definition: z
+          .object({
+            title: z.string(),
+            intro: z.string().nullable().optional(),
+            submitLabel: z.string().optional(),
+            successMessage: z.string().optional(),
+            redirectUrl: z.string().nullable().optional(),
+            accent: z.string().nullable().optional().describe('#rrggbb'),
+            questions: z.array(QUESTION).min(1).max(50),
+          })
+          .nullable(),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    },
+    (args) =>
+      call('form', () =>
+        philo.forms.setDefinition(args.formId, args.definition as Parameters<typeof philo.forms.setDefinition>[1]),
+      ),
+  )
+
   server.registerTool(
     'list_checklist_items',
     {
@@ -1200,7 +1567,15 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
       .array(z.union([FIELD_ANSWER, CHECKLIST_ANSWER, CHECK_ANSWER]))
       .max(MAX_RULE_ANSWERS)
       .describe(
-        'Conditions on typed field values and checklist results, all of which must hold. A rule needs a time condition, answers, or both.',
+        'Conditions on typed field values and checklist results, all of which must hold. A rule needs a time condition, answers, a visit path, or any mix.',
+      ),
+    visitPath: z
+      .string()
+      .max(200)
+      .regex(/^\/[^?#\s]*$/)
+      .nullable()
+      .describe(
+        'Only once the lead viewed a page on the business website whose path starts with this, after entering the stage: "/pricing", or "/" for any page. Needs website tracking. Null drops it.',
       ),
     toStageId: STAGE_ID.describe('Where the lead moves. Another stage of the same funnel.'),
   }
@@ -1218,6 +1593,7 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
         condition: RULE_SHAPE.condition.optional(),
         hours: RULE_SHAPE.hours.optional(),
         answers: RULE_SHAPE.answers.optional(),
+        visitPath: RULE_SHAPE.visitPath.optional(),
         toStageId: RULE_SHAPE.toStageId,
       }),
       annotations: { readOnlyHint: false, destructiveHint: false },
@@ -1292,6 +1668,7 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
       condition: RULE_SHAPE.condition.optional(),
       hours: RULE_SHAPE.hours.optional(),
       answers: RULE_SHAPE.answers.optional(),
+      visitPath: RULE_SHAPE.visitPath.optional(),
       toStageId: RULE_SHAPE.toStageId.optional(),
     }
   }
@@ -1332,12 +1709,20 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
         'does not compile is refused with the message Handlebars gave, and nothing is saved. ' +
         'This changes what real leads are sent from the next one onwards — preview first. ' +
         'Saving a stage_changed:<stage id> template that does not exist yet creates it, and needs ' +
-        'both subject and body.',
+        'both subject and body. Every template email also has a plain-text part: made from the ' +
+        'rendered HTML (links as "label (url)") unless textBody gives its own source, not HTML-escaped; ' +
+        'textBody null goes back to the made text.',
       inputSchema: z.object({
         funnelId: SCOPE,
         trigger: TRIGGER,
         subject: z.string().min(1).max(MAX_TEMPLATE_SUBJECT_LENGTH).optional(),
         body: z.string().min(1).max(MAX_TEMPLATE_BODY_LENGTH).optional().describe('HTML body.'),
+        textBody: z
+          .string()
+          .max(MAX_TEMPLATE_BODY_LENGTH)
+          .nullable()
+          .optional()
+          .describe('Plain-text part source; null to make it from the HTML again.'),
         enabled: z.boolean().optional().describe('False stops this email being sent at all.'),
       }),
       // The previous source is gone, there is no version history, and
@@ -1372,6 +1757,7 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
       description:
         'Renders a template and saves nothing, so you can iterate without sending anything. ' +
         'Pass subject and body to preview a draft; leave them out to render what is stored. ' +
+        'The answer includes the plain-text part (text) and whether it was made from the HTML. ' +
         'Without leadId it renders against a built-in sample lead, so it works on an instance ' +
         'that has no leads yet.',
       inputSchema: z.object({
@@ -1379,6 +1765,7 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
         trigger: TRIGGER,
         subject: z.string().min(1).max(MAX_TEMPLATE_SUBJECT_LENGTH).optional(),
         body: z.string().min(1).max(MAX_TEMPLATE_BODY_LENGTH).optional(),
+        textBody: z.string().max(MAX_TEMPLATE_BODY_LENGTH).nullable().optional(),
         leadId: z.number().int().positive().optional().describe('Render against this real lead.'),
       }),
       annotations: { readOnlyHint: true },
@@ -1409,11 +1796,14 @@ export const ADMIN_TOOLS: ReadonlySet<string> = new Set([
   'update_stage',
   'reorder_stages',
   'delete_stage',
+  'set_stage_sequence',
+  'preview_stage_sequence',
   'create_field',
   'update_field',
   'reorder_fields',
   'delete_field',
   'fill_field_from_intake',
+  'set_form_page',
   'create_checklist_item',
   'update_checklist_item',
   'reorder_checklist_items',
@@ -1538,6 +1928,35 @@ function registerFunnelTools(server: McpServer, philo: PhiloClient): void {
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     },
     (args) => call('funnels', () => philo.funnels.delete(args.funnelId)),
+  )
+
+  server.registerTool(
+    'funnel_report',
+    {
+      title: 'Funnel report',
+      description:
+        "How a funnel performs over a range of days, for the leads created in it (spam left out; erased " +
+        'leads are gone and not counted). Gives new leads by week, how many reached each stage and are ' +
+        'in it now, time in stage (median and 90th percentile, in seconds), who moved leads (person, ' +
+        'rule, agent, system), a breakdown by form, UTM source/medium/campaign or ad platform with ' +
+        'conversion to an optional target stage, and close reasons. Days are in the business time ' +
+        'zone; default is the last 90 days.',
+      inputSchema: z.object({
+        funnelId: FUNNEL_ID,
+        from: DAY.optional().describe('First day, inclusive. Default: 89 days before `to`.'),
+        to: DAY.optional().describe('Last day, inclusive. Default: today. At most 366 days after `from`.'),
+        target: z.number().int().positive().optional().describe('A stage id of this funnel, from list_stages.'),
+        by: z.enum(['form', 'utm_source', 'utm_medium', 'utm_campaign', 'platform']).optional().describe('Default form.'),
+        model: z
+          .enum(['lead', 'first_touch', 'last_touch', 'linear'])
+          .optional()
+          .describe(
+            'Credit for UTM and platform breakdowns. Default lead (the attribution the lead arrived with); first_touch, last_touch or linear read the lead\'s website visits before it became a lead (needs website tracking). linear gives fractional counts.',
+          ),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    ({ funnelId, ...query }) => call('report', () => philo.funnels.report(funnelId, query)),
   )
 }
 

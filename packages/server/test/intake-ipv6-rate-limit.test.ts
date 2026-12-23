@@ -13,13 +13,12 @@ import {
   defaultFormKey,
   recordingSender,
   setupAdmin,
-  TEST_APP_URL,
   withServer,
   type TestApp,
 } from './support/app.ts'
 
-afterEach(() => {
-  cleanupTestApps()
+afterEach(async () => {
+  await cleanupTestApps()
 })
 
 /**
@@ -43,12 +42,11 @@ function intakeUrl(formKey: string): string {
   return `/api/intake/${formKey}`
 }
 
-function leadEmails(testApp: TestApp): string[] {
-  return testApp.db
+async function leadEmails(testApp: TestApp): Promise<string[]> {
+  return (await testApp.db
     .select({ email: leads.email })
     .from(leads)
-    .orderBy(asc(leads.id))
-    .all()
+    .orderBy(asc(leads.id)))
     .map((row) => row.email ?? '')
 }
 
@@ -56,14 +54,13 @@ function leadEmails(testApp: TestApp): string[] {
  * The production fan-out (`boot.ts`): email, push, and the in-app feed, each
  * isolated the way `combineLeadCreatedHooks` isolates them.
  */
-function wireNotifications(testApp: TestApp, pushSend: SendPush, live: LiveFeed): {
+function wireNotifications(testApp: TestApp, pushSend: SendPush): {
   sender: ReturnType<typeof recordingSender>
   notify: LeadCreatedHook
 } {
   const sender = recordingSender()
   const emailDeps: EmailDeps = {
-    db: testApp.db,
-    appUrl: TEST_APP_URL,
+    tenant: testApp.tenant,
     createSender: sender.factory,
     retry: { maxAttempts: 1, jitterRatio: 0 },
   }
@@ -71,13 +68,12 @@ function wireNotifications(testApp: TestApp, pushSend: SendPush, live: LiveFeed)
     combineLeadCreatedHooks(
       createLeadEmailHook(emailDeps),
       createLeadPushHook({
-        db: testApp.db,
-        appUrl: TEST_APP_URL,
+        tenant: testApp.tenant,
         // Unused: `send` below is what delivers, so the real key pair is never read.
         vapidKeys: { publicKey: testApp.vapidPublicKey, privateKey: 'unused' },
         send: pushSend,
       }),
-      createLiveLeadHook({ db: testApp.db, appUrl: TEST_APP_URL, feed: live }),
+      createLiveLeadHook({ tenant: testApp.tenant }),
     ) ?? (() => {})
   return { sender, notify }
 }
@@ -103,20 +99,21 @@ describe('public intake shares one allowance across an IPv6 /64', () => {
     const push = recordingPush()
 
     const dispatch: { current?: LeadCreatedHook } = {}
-    const testApp = createTestApp({
+    const testApp = await createTestApp({
       trustProxy: true,
       intakeTuning: ONE_SUBMISSION,
       changeFeed: changes,
+      liveFeed: live,
       onLeadCreated: (lead) => dispatch.current?.(lead),
     })
-    const wired = wireNotifications(testApp, push.send, live)
+    const wired = wireNotifications(testApp, push.send)
     dispatch.current = wired.notify
 
     await setupAdmin(testApp)
-    configureEmail(testApp)
-    const [admin] = testApp.db.select({ id: users.id }).from(users).limit(1).all()
+    await configureEmail(testApp)
+    const [admin] = await testApp.db.select({ id: users.id }).from(users).limit(1)
     if (admin === undefined) throw new Error('setup created no account')
-    testApp.db
+    await testApp.db
       .insert(pushSubscriptions)
       .values({
         userId: admin.id,
@@ -124,7 +121,6 @@ describe('public intake shares one allowance across an IPv6 /64', () => {
         p256dh: 'BNc-public-key',
         auth: 'auth-secret',
       })
-      .run()
 
     const formKey = defaultFormKey(testApp)
     const submit = (baseUrl: string, address: string, email: string, formEncoded = false) =>
@@ -140,18 +136,18 @@ describe('public intake shares one allowance across an IPv6 /64', () => {
     await withServer(testApp, async (baseUrl) => {
       const first = await submit(baseUrl, SAME_BLOCK[0], 'a@example.com')
       expect(first.status).toBe(201)
-      expect(leadEmails(testApp)).toEqual(['a@example.com'])
+      expect(await leadEmails(testApp)).toEqual(['a@example.com'])
 
       // A second host id inside the same /64, and a third spelling of that block.
       const rotated = await submit(baseUrl, SAME_BLOCK[1], 'b@example.com')
       expect(rotated.status).toBe(429)
       expect(rotated.headers.get('Retry-After')).toBe('60')
       expect(await rotated.json()).toEqual({ error: 'too_many_requests', retryAfterSeconds: 60 })
-      expect(leadEmails(testApp)).toEqual(['a@example.com'])
+      expect(await leadEmails(testApp)).toEqual(['a@example.com'])
 
       const spelledOut = await submit(baseUrl, SAME_BLOCK[2], 'c@example.com', true)
       expect(spelledOut.status).toBe(429)
-      expect(leadEmails(testApp)).toEqual(['a@example.com'])
+      expect(await leadEmails(testApp)).toEqual(['a@example.com'])
 
       // A different subscriber block, and an IPv4 caller, still have their own.
       const otherBlock = await submit(baseUrl, OTHER_BLOCK, 'd@example.com')
@@ -161,19 +157,18 @@ describe('public intake shares one allowance across an IPv6 /64', () => {
     })
 
     const accepted = ['a@example.com', 'd@example.com', 'e@example.com']
-    expect(leadEmails(testApp)).toEqual(accepted)
+    expect(await leadEmails(testApp)).toEqual(accepted)
     expect(
-      testApp.db
+      await testApp.db
         .select({ isSpam: leads.isSpam })
         .from(leads)
-        .orderBy(asc(leads.id))
-        .all(),
+        .orderBy(asc(leads.id)),
     ).toEqual(accepted.map(() => ({ isSpam: false })))
 
     await vi.waitFor(() => {
       expect(wired.sender.sent.filter((email) => email.to.includes('admin@example.com'))).toHaveLength(accepted.length)
       expect(push.sent).toHaveLength(accepted.length)
-    })
+    }, { timeout: 5000 })
     expect(inbox).toHaveLength(accepted.length)
     expect(created).toHaveLength(accepted.length)
   })

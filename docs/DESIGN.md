@@ -12,7 +12,9 @@ rationale in [docs/adr/](adr/). The scope guardrail and naming table live in
 ## Product definition
 
 Philo is a self-hosted, open-source CRM deployed as **one instance per
-business** — single-tenant by design, permanently. The MVP serves driver
+business**. The open-source build is single-tenant; tenancy is a provider
+that it fills with one fixed business, and database and file storage are
+backends ([ADR-0027](adr/0027-tenancy-provider-and-backends.md)). The MVP serves driver
 recruiting pre-screening at a small trucking company; a later sales-CRM use
 case (a consulting practice) constrains generality but is not built for.
 
@@ -36,7 +38,7 @@ Full rationale: [ADR-0001](adr/0001-typescript-node-over-rust.md),
 | Push | Web Push (VAPID) with Declarative Web Push payloads |
 | MCP | `@modelcontextprotocol/server` (SDK v2), streamable HTTP, revisions 2026-07-28 and 2025-11-25; a client of the API through `@philo/sdk` |
 | Identity | Built-in OIDC IdP (authorization code + PKCE), replaceable by an external OIDC provider |
-| Container | Single Docker image, `ghcr.io/philo-crm/philo` |
+| Container | Single Docker image, `ghcr.io/philocrm/philo` |
 
 ## Architecture
 
@@ -69,10 +71,13 @@ A headless server, an SDK that tracks it, and two clients of the SDK —
   also be deployed apart — `PHILO_APP_URL` and `PHILO_MCP_URL` say where.
 
 - All state lives under `PHILO_DATA_DIR` (default `/data` in the container):
-  the SQLite database plus auto-generated secrets (VAPID keys, the IdP's
-  id_token signing key). **Backup = copy that directory.**
+  the SQLite database, which also holds the auto-generated secrets (VAPID keys,
+  the IdP's id_token signing key; ADR-0029), and attachment bytes under
+  `files/` (ADR-0027). **Backup = copy that directory**, database before
+  `files/`. With `PHILO_DB=postgres` the database is in Postgres instead, and
+  with `PHILO_STORAGE=s3` the files are in a bucket (ADR-0027).
 - Install story: `docker run -d -p 3000:3000 -v philo-data:/data
-  -e PHILO_PUBLIC_BASE_URL=https://philo.example.com ghcr.io/philo-crm/philo`
+  -e PHILO_PUBLIC_BASE_URL=https://philo.example.com ghcr.io/philocrm/philo`
 - Configuration philosophy: env vars for what the process needs before it can
   serve (`PHILO_PORT`, `PHILO_DATA_DIR`, `PHILO_PUBLIC_BASE_URL`,
   `PHILO_TRUSTED_PROXY`); the DB `settings` table for everything else
@@ -141,9 +146,15 @@ Full rationale for the generality decision:
   sets or clears it, also from a contact note in the same write; Philo never
   clears it by itself. Whether it is due or overdue is computed on read
   against the `schedule.timezone` setting (default UTC), never stored.
-- **`lead_attachments`** / **`lead_attachment_blobs`** — files on a lead:
-  metadata (`id`, `lead_id`, `filename`, `content_type`, `size`, `sha256`,
-  `created_at`, `actor`) apart from the bytes, both in SQLite. 10 MB per
+- **`lead_attachments`** — files on a lead: metadata (`id`, `lead_id`,
+  `filename`, `content_type`, `size`, `sha256`, `blob_key`, `created_at`,
+  `actor`) in SQLite; the bytes in the blob store under `blob_key` (ADR-0027),
+  the filesystem under `PHILO_DATA_DIR/files/` by default. Bytes stored before
+  ADR-0027 sit in `lead_attachment_blobs` (and `held_attachments.data`) until a
+  boot-time move carries them over, checked against `sha256`. A row's bytes are
+  stored before it commits; when it goes, by any delete or cascade, a trigger
+  queues its key in `blob_deletions`, and the bytes are deleted right after,
+  with a minute sweep behind it and an hourly sweep for bytes no row names. 10 MB per
   file, with operator-set totals per lead and per instance, and two upload
   bodies buffered at a time; downloads always served as attachments. Not
   accepted at intake.
@@ -198,9 +209,11 @@ Full rationale for the generality decision:
   `pipeline_id`, `from_stage_id`, `condition` (`time_in_stage` |
   `no_contact`, or null), `hours` (1 to 8,760, null with `condition`),
   `answers` (JSON list of up to 10 conditions on field values and checklist
-  results), `to_stage_id`,
+  results), `visit_path` (a path prefix the lead must have viewed on the
+  operator's site since entering the stage, `/` for any page, or null —
+  ADR-0037), `to_stage_id`,
   `enabled`, `created_at`, `actor`. Up to 20 per funnel. A rule tests a time
-  condition, answers, or both. Created disabled and enabled only against a
+  condition, answers, a visit, or any mix. Created disabled and enabled only against a
   preview's count; an in-process sweep every minute moves due leads as
   `rule:<id>`. Enabling a rule with no time condition that would close a loop
   of such rules is refused (`409 rule_cycle`). A stage a rule names will not
@@ -216,7 +229,8 @@ Full rationale for the generality decision:
   `allowed_origins`, `pipeline_id` (the funnel a submission is filed into;
   null means the default), `created_at`.
 - **`email_templates`** — `id`, `pipeline_id`, `trigger` (`new_lead_notify` |
-  `new_lead_ack` | `stage_changed:<stage id>`), `subject`, `body`, `enabled`,
+  `new_lead_ack` | `stage_changed:<stage id>`), `subject`, `body`,
+  `text_body` (null: the text part is made from the HTML, #175), `enabled`,
   `updated_at`. One per trigger per funnel. The pair is seeded with every
   funnel; a stage email is created by saving one, and goes with its stage
   ([ADR-0019](adr/0019-two-way-email.md)).
@@ -272,18 +286,28 @@ Full rationale for the generality decision:
 - Duplicate handling is a short intake dedupe window only — a reapplicant
   months later is a **new lead**, never auto-merged. A repeat inside the
   window whose lead has since been deleted is filed again.
+- **Repeat applicants** (roadmap phase 8): a lead names the other leads with
+  the same email (exact, as stored lowercased) or the same phone number (its
+  last ten digits, at least seven; `leads.phone_key`), newest first, at most
+  10, leaving out quarantined leads. Only `GET /leads/{id}` sends them, as
+  `related`, and the PWA shows a banner on the lead. It is a hint: nothing is
+  merged, linked or copied, and a reapplicant is still a new lead. No fuzzy
+  matching on names: a wrong hint costs a glance, a wrong merge costs a
+  record.
 
 ### Erasure
 
 `DELETE /api/v1/leads/{id}` is a hard delete, open to any user's credential
 (ADR-0007, ADR-0012) — an erasure request does not wait for an admin. `lead_events`, `lead_messages`, `lead_attachments` and `lead_attachment_blobs`
-cascade from `leads`, review-queue mail from the lead's address is deleted
+cascade from `leads`, the attachments' bytes are deleted from the blob store
+as soon as the delete commits (ADR-0027; in an S3 bucket with versioning on,
+older versions stay until the operator's lifecycle rule expires them), review-queue mail from the lead's address is deleted
 with it, and `leads_fts_delete` drops the search row. Nothing is
 written in its place — a timeline entry or tombstone that named the person
 would keep the thing that was asked to go; the server log gets the id and the
 actor only. No soft delete, undo window, bulk delete or retention schedule.
 
-Copies already sent out are not reached: a webhook receiver (ADR-0010) holds
+Copies already sent out are not reached: a CSV export (see CSV import and export) is a file Philo no longer controls, and a webhook receiver (ADR-0010) holds
 whatever lead events it was delivered, details included. Deleting sends
 `lead.deleted` so a receiver can drop its own copy, and a delivery still
 waiting to retry is dropped rather than re-sending the deleted lead. The same
@@ -313,6 +337,12 @@ Cost, measured on 5,000 leads with a 256 KB file on every tenth: deleting a
 lead went from 0.16 ms to 0.75 ms; updating a lead (which rewrites its search
 row) from about 0.05 ms to 0.24 ms; inserts unchanged. Negligible at a
 single business's scale, so it is always on rather than an option.
+
+On Postgres (ADR-0027) the search row is the `leads.search` column, so it goes
+with the lead. What Postgres keeps of a deleted row in its own files, its WAL
+and its backups is not Philo's to scrub: autovacuum reclaims dead rows, and
+the operator's WAL archiving and backup retention decide how long old copies
+last.
 
 A database written before this was on has free space that was never zeroed,
 holding values earlier edits overwrote. The boot that applies migration 0009
@@ -378,9 +408,334 @@ DEPLOYMENT.md (Backup).
 - **Idempotency:** hash of `form_key` + normalized payload; an identical
   submission within ~10 minutes returns the original lead's response and
   fires nothing twice.
+- **Forms Philo serves** ([ADR-0032](adr/0032-hosted-forms.md)): a form
+  with a definition gets a page at `/f/{form_key}` and an embed script at
+  `/f/{form_key}/embed.js`. Posts to it are read against its questions
+  (multipart, with files, up to 5 files of 10 MB), answers to hidden
+  questions are dropped, required ones are checked, and a post without a
+  fresh signed timing token from the page is quarantined as spam.
 - On accepted non-spam lead: create lead + `created` event, send both
   emails, send push — each downstream failure is logged, never blocks the
   201 to the form.
+
+## Channels
+
+ADR-0034, roadmap phase 13. Every message to or from a lead is a row in
+`lead_messages`, whatever carried it; `channel` says which (`email` by
+default) and `external_id` holds the provider's id. A chat lead's identity on
+a channel lives in `lead_channel_identities` (unique per channel and address),
+written only when a reply token matched or a person filed the chat from the
+review queue. `channels/inbound.ts` files a driver's inbound the same way as
+mail: token, then identity, else the review queue; an opt-out sets
+`opted_out_at` and writes `channel_opt_out`. The send queue hands a chat
+message to the business's driver (`channels/registry.ts`) and fails it at once
+when there is no driver, the identity opted out or no longer points at the
+lead, or the driver calls its refusal final. Email keeps its own path.
+
+Telegram (13.2, `channels/telegram.ts`): an admin pastes a @BotFather token
+in Settings → Telegram; Philo checks it with `getMe` and keeps it write-only.
+The driver long-polls `getUpdates`, so the server needs no public address,
+and only reads private chats. `/start <reply token>` links the chat to the
+lead; `/stop` or blocking the bot opts out. Text goes both ways; a photo or
+document is noted in the message, not kept. A lead page shows "Get a start
+link" (`https://t.me/<bot>?start=<token>`) until the lead is on Telegram,
+then a box to write there. A 403 from Telegram fails the message at once; a
+429 or 5xx is retried.
+
+The message gateway (13.3, `channels/webhook.ts`, channel id `webhook`): an
+admin sets the gateway's URL in Settings → Message gateway and gets a signing
+secret once. Each outgoing message is POSTed as
+`{ "type": "message", "id", "to", "text" }` with `X-Philo-Timestamp` and
+`X-Philo-Signature` (HMAC-SHA256 over `<timestamp>.<body>`, as webhooks,
+ADR-0010) through the webhook sender's address guard; a 2xx is sent, a 4xx
+other than 408 or 429 fails at once, anything else is retried. The gateway
+POSTs `{ "type": "message", "from", "text", "id", "token"? }` or
+`{ "type": "opt_out", "from" }` to `/api/channels/webhook/<key>`, signed the
+same way within five minutes; anything else answers 404. The business may
+open a conversation here, so a person can set a lead's address on the
+gateway (a phone number, say) from the lead page.
+
+## Follow-up sequences
+
+ADR-0035, roadmap phase 14. A stage may have one sequence
+(`stage_sequences`, `sequence_steps`): up to 10 steps, each a delay, a
+channel, a plain-text subject and body rendered like a stage email, and a
+send mode (`draft` by default, or `send`; a funnel that holds mail holds
+steps too). `sequences/runs.ts` starts a run (`lead_sequence_runs`) in the
+same transaction that puts a lead in the stage (creation, a move, a spam
+promotion; not an import) and stops the lead's other run with
+`stage_changed`. `sequences/runner.ts` checks due runs every minute per
+business. Before each step it stops the run when the lead replied on any
+channel since the run began, is spam, left the stage, or cannot be reached on
+the step's channel; with business hours it waits for Monday to Friday, 9:00 to
+17:00 in the business's time zone. A step is claimed before it is composed,
+then queued through `composeMessage` with actor `sequence:<stage id>`, so the
+ordinary queue, approval and channel rules apply. The timeline records
+`sequence_started`, `sequence_step` and `sequence_stopped`. Saving a sequence
+renders every step for the sample lead first, and turning one off stops its
+runs at once.
+
+In the PWA (14.2), Funnel settings → Follow-ups edits one stage's sequence at a
+time (wait, channel, subject for email, message, "Send on its own") with a
+preview per step; a lead page shows its latest run with a "Stop follow-ups"
+button, and the timeline labels each step.
+
+## Booking links
+
+ADR-0036, roadmap phase 15. A meeting type (`booking_types`) belongs to a
+funnel and has a slug, a length, a buffer, a minimum notice, a horizon, weekly
+windows on the business's clock (`availability`, weekday to `HH:MM-HH:MM`),
+a location, an optional host, an optional stage to move to, and a write-only
+CalDAV URL (used from 15.3). `bookings/availability.ts` cuts the windows into
+meetings and drops what is too soon or clashes, with the buffer, with booked
+meetings of the same type or the same host. `/b/{slug}` (`bookings/public.ts`,
+`page.ts`) is a public page with no JavaScript needed: days, then a day's
+times in the visitor's zone (one nonce script asks the browser once), then
+name and email, or nothing when the link carries the lead's reply token
+(`?t=`). It shares the form page's token timing and honeypot, and limits
+bookings per caller. Booking re-checks the slot in the transaction that takes
+it, files a new lead in the type's funnel or matches the newest non-spam lead
+with that email, sets the next step to the meeting (ADR-0017), moves to the
+type's stage within the same funnel, and writes `booking_created`. Then
+`bookings/notify.ts` emails the lead and the host a confirmation with an
+iCalendar `REQUEST` (`bookings/ics.ts`) and a cancel link `/b/cancel/{token}`.
+Cancelling, from that link or by a person, writes `booking_cancelled`, clears
+the next step if it is still the meeting, and sends a `CANCEL`. Templates may
+use `{{booking_link.<slug>}}`, the lead's own link, in stage emails and
+sequence steps. In the PWA, funnel settings have a "Booking links" section
+(meeting types with weekly hours, one line per day), and the lead page shows a
+"Meetings" panel with the lead's meetings, a cancel button for upcoming ones,
+and their own links to copy. The panel is hidden when there are no types and
+no meetings.
+
+A meeting type may name a calendar to check (`bookings/caldav.ts`, 15.3).
+Philo sends a CalDAV `free-busy-query` REPORT, where the server expands
+recurrences. If the answer has no free/busy, it reads the URL as an iCalendar
+feed (a calendar app's private address) and expands DAILY and WEEKLY rules
+itself, with EXDATE and moved occurrences. Credentials ride in the URL and go
+out as Basic auth; the URL is write-only. Requests use the webhook address
+guard (link-local and metadata addresses refused, no redirects), a 5-second
+timeout and a 2 MB cap. Answers are kept a minute. A calendar that cannot be
+read is logged by host only and leaves bookings open rather than closing them.
+
+## Website activity
+
+ADR-0037, roadmap phase 16. `GET /t.js` (`tracking/script.ts`) is one script
+for the operator's site. It fills ADR-0018's attribution keys and the visitor
+id `_vid` into forms that post to Philo and into links to Philo's form pages,
+and, when the browser does not send Global Privacy Control or Do Not Track,
+sends a page view per page to `POST /api/t` (text/plain JSON, so
+`sendBeacon` needs no preflight). The visitor id is random and lives in the
+site's own `localStorage`; there are no cookies. `data-consent="wait"` holds
+everything until the site calls `philo('consent')`.
+
+`tracking/public.ts` accepts page views only when tracking is on and the
+`Origin` is in `tracking.origins`, drops any sent with `Sec-GPC: 1` or
+`DNT: 1`, and limits callers. `tracking/service.ts` keeps the path (no query),
+the referrer's host and the first page's UTM tags and click ids, never the IP,
+user agent or title. Page views less than 30 minutes apart share a
+`site_visits` row; at most 100 page views per visit are kept. A visitor id
+joins to a lead (`site_visitors`) when intake gets a `_vid`, or when a page
+view carries `philo_t`, the lead's reply token, which `{{track_link "url"}}`
+adds to a link in a stage email or follow-up step. Joining claims the
+visitor's anonymous visits too. An hourly job deletes anonymous visits idle
+past `tracking.retention_days` (default 30). A lead's visits go with the lead.
+
+A new visit by a known lead (not one held as spam) writes `site_visited` on
+its timeline and publishes `lead.visited`. The first such visit in 24 hours
+carries `alert`, and `tracking/alerts.ts` turns it into a "back on site"
+notification, in the app and by push to the devices that get new leads. The
+lead page lists the lead's visits with the pages viewed in each.
+
+Visits are conditions too. A stage rule's `visit_path` moves a lead once
+they view a page under that path after entering the stage, and counts as a
+wait for the loop check. A follow-up step's `wait_for_visit` holds the step,
+once due, until the lead starts a visit after the run's last step (or its
+start). The runner looks again every five minutes, and a reply or leaving
+the stage still stops the run.
+
+Funnel reports read visits as touches. A UTM or platform breakdown takes a
+`model`: `lead` (default) reads the attribution the lead arrived with, and
+`first_touch`, `last_touch` and `linear` read the lead's visits that started
+before it was created. `linear` splits each lead evenly across them, so its
+counts are fractions. A lead with no visits counts as it arrived.
+
+## Website chat
+
+ADR-0038. `/chat.js` puts a chat button on the business's site; it talks to
+the public `/api/chat` routes from the sites an admin lists (or the tracking
+sites), with a per-chat token kept in the visitor's browser and stored hashed
+(`web_chats.token_hash`). While the visitor is anonymous the chat lives in
+`web_chats` and `web_chat_messages`, and anonymous chats are deleted after
+`chat.retention_days` of quiet. When the visitor leaves a name and an email
+or phone, a new lead is created in the default funnel (never matched to an
+existing one by email, so nobody can join someone else's lead), the chat's
+public id becomes the lead's `webchat` channel identity, and its messages
+move into `lead_messages`. A visitor already joined to a lead by website
+tracking is attached at once. From then on the chat is one more channel:
+inbound goes through the channel inbound path, and replies are queued
+messages with the funnel's approval rules. Live updates are server-sent
+events out and POSTs in, through an in-memory hub per business; presence and
+typing are never stored.
+
+### The desk
+
+The desk lists every open conversation: leads whose newest message is
+inbound, and open web chats (a lead with an open chat shows as the chat).
+`conversation_claims` holds one claim per lead or chat; a claim is shown to
+everyone, stops nobody, and lapses 30 minutes after the claimant's last
+message, so a reply on the chat or lead route refreshes it. Closing a chat
+drops its claim. Who has the desk open and who is typing are in memory
+(`desk/hub.ts`), never stored. `saved_replies` are templates rendered like a
+stage email; for an anonymous chat the name reads "there" and the other
+details come out empty. A new chat
+alerts everyone in the app and by push; a later message in an anonymous chat
+pushes to whoever claimed it.
+
+The answer policy (`chat.answer_policy`, 17.3) is `people`, `ai_draft` or
+`ai_live`. `src/chat/ai.ts` builds the prompt from the business name, the
+admin's `chat.ai_notes`, saved replies, enabled booking links and the last
+30 chat lines, and never from a lead's fields. The model answers JSON
+`{ reply, handoff }`. `ai_draft` only proposes at the desk (`POST
+/chats/{id}/suggest`). `ai_live` answers after each visitor message unless the
+chat is claimed or `web_chats.ai_paused`; it hands off (a set message, push to
+everyone, `ai_paused` on) when the visitor asks for a person, the model hands
+off or fails to say anything, or after six AI answers. A person's reply sets
+`ai_paused` too, so the AI never talks over people. Its messages carry actor
+`ai:chat`; on a chat joined to a lead they go through the lead's approval rules.
+
+## Backups
+
+ADR-0039. A backup is the export archive (`src/transfer/archive.ts`, format
+2, which ends with an `end` line counting what came before, so a cut-short
+file is refused). `src/db/snapshot.ts` reads one consistent view without
+holding up writers: a second read-only SQLite connection in a read
+transaction, or a `REPEATABLE READ, READ ONLY` Postgres transaction.
+`holdFileDeletes` keeps file bytes in place while it runs. `src/backups/`
+writes the archive to a temp file, reads it back with `verifyArchive`, hands
+it to the target (`PHILO_BACKUP_DIR`, or the file bucket under `backups/`),
+prunes to `backup.keep`, and records `backup.last`. The schedule checks every
+five minutes and starts one a day from the admin's local hour on
+(`backup.scheduled_on` holds the day); a failure alerts admins.
+Restore is `philo import` into a fresh instance.
+
+Upgrades (18.2): `src/db/upgrade.ts` refuses a database whose newest applied
+migration is newer than this build's journal, and on SQLite copies the file
+to `pre-upgrade/` before migrating. `GET /settings/status` reports version,
+backends, migrations, the last backup, job heartbeats (`tenancy/jobs.ts`
+records each pass) and the daily release check (`src/update-check.ts`).
+
+Audit log (18.4): `src/audit/service.ts` `auditMiddleware` runs after the role
+guard in `app.ts` and writes an `audit_events` row for each 2xx change to an
+admin route, a person's API keys, and lead exports: account, credential,
+method + route pattern, the record from the path, and the body's top-level
+field names (never values). `GET /audit` reads it; a daily job prunes rows
+older than 365 days.
+
+Translations (ADR-0040): the PWA's words live in `apps/web/src/i18n/`, one
+English catalog (the source and the type) and a partial catalog per other
+language, read with `useT(area)` / `translate(area, key)`; plurals and slots
+are `Intl`. Each person's language is `users.language` (null follows the
+browser); the business's lead language is the `business.lead_language`
+setting. `test/i18n.test.tsx` fails on words typed into a translated screen.
+
+Two-step sign-in (18.3): `src/auth/totp.ts` (RFC 6238) and
+`src/auth/second-factor.ts` (`totp_factors`, `recovery_codes`,
+`auth.require_second_factor`). After a right password the dialog
+(`oauth/routes.ts`) answers with a code step, or a set-up step when required,
+carrying a ticket from `oauth/second-step.ts`: a JWT signed with the OIDC key,
+ten minutes, bound to the client. Own factor under `/account/second-factor`;
+admins reset one with `DELETE /users/{id}/second-factor` or
+`philo reset-two-step <email>`. Passkeys: `src/auth/webauthn.ts` checks
+WebAuthn answers on `node:crypto` (SPKI keys from the browser, no CBOR);
+`src/auth/passkeys.ts` keeps `passkeys` rows and one-use challenges in
+memory. The dialog's code step offers "Use a passkey", and its sign-in page
+"Sign in with a passkey" (`POST /oauth/passkey/options`).
+
+## AI layer
+
+ADR-0033. Off by default. An admin points the instance at any
+OpenAI-compatible chat-completions endpoint (`ai.base_url`, `ai.model`, a
+write-only `ai.api_key` cleared when the URL changes, `ai.daily_limit`) under
+Settings → AI, with a test button. `src/ai/client.ts` is one `fetch`, no
+redirects, 60-second timeout; `src/ai/service.ts` `callModel` enforces on/off,
+one call at a time per person, and the daily limit (business-time-zone days),
+and logs each call to `ai_requests` with counts and outcome only, pruned after
+90 days. A request carries one lead, never a field marked `aiExcluded`.
+Everything a model writes is a proposal a person accepts. A hosted module may
+supply its own `ModelProvider` (`@philo/contracts`). `PHILO_AI=off` locks all of
+it off for the deployment: `callModel` answers `ai_locked` before anything else,
+`/settings/ai` answers 409, and the PWA drops the page and the chat's AI choices.
+
+Lead brief (12.1): `src/ai/context.ts` builds one lead's context (name,
+funnel, stage, dates, whether it has an email or phone but not the
+addresses, typed fields and form answers not marked `aiExcluded`, checklist,
+then notes, stage moves and sent or received email newest first, within 24,000
+characters) and its hash. `POST /ai/leads/{id}/brief` stores the answer in
+`ai_briefs` with that hash; `GET` reports it `stale` when the hash differs.
+The PWA shows the panel only while AI is on.
+
+Reply drafts (12.2): `POST /ai/leads/{id}/reply` gives the model the lead's
+context, the business name, the asking person's name and an optional
+instruction, asks for JSON `{subject, body}`, and saves it through
+`composeMessage` as a draft with actor `ai:<user id>`, whatever the funnel's
+approval setting. A person approves it as any draft (ADR-0019). Reports count
+`ai:` moves with agents.
+
+Field suggestions (12.3): `POST /ai/leads/{id}/fields` lists the lead's empty,
+not-excluded fields with their types and choices, and asks for JSON
+suggestions each with a `quote`. A suggestion is kept only when its quote is
+found in the context the model was given and its value passes the same
+`checkValue` (or the intake coercion) a person's value does. The PWA's "Use"
+puts it in the field's input; the person still saves.
+
+Plain-language search (12.4): `POST /ai/search` gets the search syntax, the
+funnel's stage, form, field and checklist names, and today's date, never a
+lead. It answers `{ query }` in the search box's own syntax. The PWA parses
+it with the same resolver as typed text, shows it as chips, and runs it only
+when the person picks "Use this search"; a part the list can't search keeps
+that button off.
+
+Next step (12.5): `POST /ai/leads/{id}/next-step` reads the same lead context
+and today's date in the business's zone, and answers `{ suggestion }`: an
+`at` the next-step update would take, from today to 90 days out, a note cut to
+200 characters, and a one-sentence reason, or null when nothing is owed. The
+PWA's "Suggest with AI" fills the next-step form; the person saves it.
+
+## CSV import and export
+
+Roadmap phase 9. A file in, a file out; no sync, no mapping screen to keep.
+
+- **Export** is `GET /api/v1/leads/export`. It takes the lead list's own
+  filters, with no paging, and answers one `text/csv` file of at most 10,000
+  leads (more is a 400 `too_many_leads`: narrow the query). It is open to any
+  user, as every read is (ADR-0012). The columns are the lead's own (id,
+  dates, funnel, stage, contact, next step, attribution), then one
+  `field:<key>` column per typed field, then `details` and `intake` as JSON.
+  A cell a spreadsheet would run as a formula (`=`, `+`, `-`, `@`, tab or
+  return first) is written with a leading `'`, except a plain number or phone
+  number. **An exported file is out of erasure's reach**, as a webhook
+  receiver's copy is: deleting the lead later does not touch it.
+- **Import** is `POST /api/v1/funnels/{id}/import` with a `text/csv` body,
+  admin-only because it files many leads at once. At most 2 MB and 2,000
+  rows. Each row goes through `createLead`, as a lead filed through the API:
+  no acknowledgement or notification email goes out (there was no
+  submission), and the timeline's `created` event says `via: import`.
+  Webhooks and the change feed hear `lead.created` for each.
+- **Columns** are read as intake reads a form, so there is no mapping screen:
+  `name`, `email` and `phone` (one of the last two required), `source`
+  (default "CSV import"), `stage` (a stage name in this funnel; default the
+  first stage) and `created_at` (an ISO time, or a day in the business time
+  zone; not in the future, so historical leads keep their dates for reports).
+  `field:<key>` fills that typed field, read the way intake reads an answer.
+  Every other column is an intake key: it lands in the lead's intake answers
+  and fills whichever typed field lists it, as a form's would. The columns an
+  export writes and the server owns (id, timers, attribution, `details`) are
+  ignored, so an export imports back.
+- **All or nothing.** Every row is checked first; if any row is wrong, no
+  lead is filed and the answer (422 `invalid_rows`) lists each row and why.
+  `?dryRun=true` runs the checks alone. Rows are not matched against existing
+  leads: a reapplicant is a new lead, as at intake.
 
 ## Notifications
 
@@ -449,7 +804,9 @@ Full rationale: [ADR-0010](adr/0010-change-feed-and-webhooks.md).
   `lead.stage_changed` (with the stage it left), `lead.deleted` (the id
   only — see Erasure), `funnel.changed`, and `lead.message` when an email
   is received or sent on a lead (its id and metadata only, never the
-  subject, body or addresses, followed by `lead.updated` — ADR-0019).
+  subject, body or addresses, followed by `lead.updated` — ADR-0019),
+  and `lead.visited` when a known lead starts a new visit on the
+  operator's site (the visit's landing path and referrer host — ADR-0037).
   Quarantined leads publish nothing.
   An entrypoint that embeds the server can listen in process too:
   `bootServer` returns the feed as `changes`, listen-only, and `ChangeEvent`
@@ -634,6 +991,14 @@ and the end of phone hashes to Meta in
   `{{lead.email}}`, `{{lead.phone}}`, `{{lead.source}}`,
   `{{lead.fields.*}}`, `{{business.name}}`, `{{funnel.name}}`,
   `{{lead_url}}`. Each funnel has its own notify + ack pair, seeded with it.
+- **Every template email is `multipart/alternative`** (#175): `text/plain`
+  then `text/html`, as a composed message is. The text part is made from
+  the rendered HTML (whitespace collapsed, "- " list items, links as
+  `label (url)`), unless the template has its own `text_body`, rendered
+  with the same variables and not escaped. One that renders blank falls
+  back to the made text. The editor's Plain text tab previews it and can
+  start an override from the body's source. A stage email's preview hash
+  covers both parts. The SMTP settings test sends both parts too.
 - **Instance-wide vs funnel-scoped** ([ADR-0009](adr/0009-multiple-funnels.md)).
   The SMTP server and credentials and the business name are the instance's.
   A funnel may override the From display name, the From address (#157; the
@@ -674,7 +1039,11 @@ and the end of phone hashes to Meta in
   (`DELETE /messages/{id}`) a draft; `GET /messages/drafts` lists them
   across funnels. Only a person approves (`POST /messages/{id}/approve`,
   the PWA's own credential; others get `403 approval_needs_person`), which
-  queues and sends it under its author with `approved_by`. Only a person
+  queues and sends it under its author with `approved_by`. The approval
+  carries the draft's `draftHash` as the person read it (as `emailHash`),
+  and is refused with `409 draft_changed` if the stored subject or body is
+  no longer that text; an edit publishes `lead.message`, so an open page
+  reloads it. Only a person
   changes a funnel's `approval`, for the same reason. MCP has no approve.
 - **A submission, not every new row.** A lead *entered* through MCP or REST
   — an agent writing up a phone screen — sends neither email. Both
@@ -885,7 +1254,6 @@ an agent-oriented tour of every surface (a convention carried from Ollie).
 | Stage-transition push, and automatic stage emails | Stage emails a person confirms shipped with ADR-0019; nothing sends on a move by itself. |
 | Vector/semantic search | FTS5 suffices at MVP corpus size; sqlite-vec in the same file when a corpus worth embedding exists. |
 | ntfy third notification channel | Email is the guaranteed channel; add if push+email proves insufficient. Webhooks exist as an integration surface (ADR-0010), not as this. |
-| Repeat-applicant hint (email match on old lead) | Nice-to-have UI affordance, post-MVP. |
 | Passkeys / 2FA | argon2id + rate limiting + single-tenant blast radius is the MVP line. |
 | Delivery webhooks (bounce/open tracking) | Lost by choosing SMTP-generic; revisit only if deliverability becomes a real problem. |
 | Agent automation workflows (triage, shadow review) | Ollie's are repo-proven; adopt after there's code to review. |

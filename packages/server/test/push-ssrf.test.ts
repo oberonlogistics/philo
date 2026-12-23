@@ -10,7 +10,6 @@ import { desc } from 'drizzle-orm'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { leads, pushSubscriptions } from '../src/db/schema.ts'
 import { HONEYPOT_FIELD } from '../src/intake/payload.ts'
-import { loadOrCreateVapidKeys } from '../src/push/keys.ts'
 import { sendNewLeadPush, type PushDeps } from '../src/push/service.ts'
 import { listSubscriptions } from '../src/push/subscriptions.ts'
 import {
@@ -21,7 +20,6 @@ import {
   jsonPost,
   operatorAuth,
   setupAdmin,
-  TEST_APP_URL,
   type TestApp,
 } from './support/app.ts'
 
@@ -92,8 +90,8 @@ beforeAll(() => {
   process.env['NODE_TLS_REJECT_UNAUTHORIZED'] = '0'
 })
 
-afterEach(() => {
-  cleanupTestApps()
+afterEach(async () => {
+  await cleanupTestApps()
   dns.lookup = originalLookup
   dns.promises.lookup = originalPromiseLookup
 })
@@ -119,14 +117,13 @@ function authed(authorization: string, body: unknown): RequestInit {
 
 function pushDeps(testApp: TestApp): PushDeps {
   return {
-    db: testApp.db,
-    appUrl: TEST_APP_URL,
-    vapidKeys: loadOrCreateVapidKeys(testApp.dataDir).keys,
+    tenant: testApp.tenant,
+    vapidKeys: testApp.tenant.keys.vapid.keys,
   }
 }
 
-function store(testApp: TestApp, userId: number, endpoint: string, keys: PushKeys): void {
-  testApp.db.insert(pushSubscriptions).values({ userId, endpoint, p256dh: keys.p256dh, auth: keys.auth }).run()
+async function store(testApp: TestApp, userId: number, endpoint: string, keys: PushKeys): Promise<void> {
+  await testApp.db.insert(pushSubscriptions).values({ userId, endpoint, p256dh: keys.p256dh, auth: keys.auth })
 }
 
 async function openSink(): Promise<Sink & { close: () => Promise<void> }> {
@@ -227,7 +224,7 @@ function answerFrom(hosts: Record<string, ResolvedHost>): void {
   }) as typeof dns.promises.lookup
 }
 
-describe('push subscription SSRF', () => {
+describe('push subscription SSRF', async () => {
   const keys = browserKeys()
 
   it('does not let a non-admin point a new lead at a loopback push endpoint', async () => {
@@ -235,10 +232,10 @@ describe('push subscription SSRF', () => {
     try {
       // createLeadPushHook calls sendNewLeadPush and drops the promise. This
       // hook is that call, with the promise kept so the assertion can wait.
-      const { testApp, settled } = startApp()
+      const { testApp, settled } = await startApp()
 
       await setupAdmin(testApp)
-      const authorization = operatorAuth(testApp, createPerson(testApp))
+      const authorization = await operatorAuth(testApp, await createPerson(testApp))
       // Settings are admin-only. This token is a signed-in non-admin.
       const settings = await testApp.app.request('/api/v1/settings/email', { headers: { authorization } })
       expect(settings.status).toBe(403)
@@ -263,7 +260,7 @@ describe('push subscription SSRF', () => {
 
       expect({
         subscriptionStatus: subscribed.status,
-        stored: listSubscriptions(testApp.db).map((row) => row.endpoint),
+        stored: (await listSubscriptions(testApp.db)).map((row) => row.endpoint),
         intakeStatus: intake.status,
         intakeBody: intakeText,
         outbound: sink.hits,
@@ -282,9 +279,9 @@ describe('push subscription SSRF', () => {
   it('does not request a loopback endpoint that was already stored when a lead is accepted', async () => {
     const sink = await openSink()
     try {
-      const { testApp, settled } = startApp()
+      const { testApp, settled } = await startApp()
       await setupAdmin(testApp)
-      const userId = createPerson(testApp)
+      const userId = await createPerson(testApp)
       const endpoints = [
         `https://127.0.0.1:${sink.v4Port}/stored?via=row`,
         `https://127.0.0.2:${sink.altPort}/other-loopback`,
@@ -293,7 +290,7 @@ describe('push subscription SSRF', () => {
         `https://[::ffff:127.0.0.1]:${sink.v4Port}/mapped`,
         `https://0.0.0.0:${sink.v4Port}/unspecified`,
       ]
-      for (const endpoint of endpoints) store(testApp, userId, endpoint, keys)
+      for (const endpoint of endpoints) await store(testApp, userId, endpoint, keys)
 
       const intake = await testApp.app.request(
         `/api/intake/${defaultFormKey(testApp)}`,
@@ -310,10 +307,10 @@ describe('push subscription SSRF', () => {
   it('does not request a stored loopback endpoint when a quarantined lead is promoted', async () => {
     const sink = await openSink()
     try {
-      const { testApp, settled } = startApp()
+      const { testApp, settled } = await startApp()
       const authorization = await setupAdmin(testApp)
-      const userId = createPerson(testApp)
-      store(testApp, userId, `https://127.0.0.1:${sink.v4Port}/promoted?mutate=1`, keys)
+      const userId = await createPerson(testApp)
+      await store(testApp, userId, `https://127.0.0.1:${sink.v4Port}/promoted?mutate=1`, keys)
 
       const filed = await testApp.app.request(
         `/api/intake/${defaultFormKey(testApp)}`,
@@ -323,7 +320,7 @@ describe('push subscription SSRF', () => {
       await settled()
       expect(sink.hits).toEqual([])
 
-      const [lead] = testApp.db.select({ id: leads.id }).from(leads).orderBy(desc(leads.id)).limit(1).all()
+      const [lead] = await testApp.db.select({ id: leads.id }).from(leads).orderBy(desc(leads.id)).limit(1)
       if (lead === undefined) throw new Error('spam intake stored no lead')
       const promoted = await testApp.app.request(
         `/api/v1/leads/${lead.id}/not-spam`,
@@ -349,7 +346,7 @@ describe('push subscription SSRF', () => {
     })
     const sink = await openSink()
     try {
-      const { testApp, settled } = startApp()
+      const { testApp, settled } = await startApp()
       const authorization = await setupAdmin(testApp)
       const endpoint = `https://${RESOLVED_LOOPBACK_HOST}:${sink.altPort}/resolved`
       const subscribed = await testApp.app.request(
@@ -358,7 +355,7 @@ describe('push subscription SSRF', () => {
       )
       // A row saved ahead of the check — or accepted by a check that does not
       // resolve — must still not be dialed when the lead is pushed.
-      if (listSubscriptions(testApp.db).length === 0) store(testApp, createPerson(testApp), endpoint, keys)
+      if ((await listSubscriptions(testApp.db)).length === 0) await store(testApp, await createPerson(testApp), endpoint, keys)
       const intake = await testApp.app.request(
         `/api/intake/${defaultFormKey(testApp)}`,
         jsonPost({ name: 'Dana Rivers', email: 'dana@example.com' }),
@@ -391,14 +388,14 @@ describe('push subscription SSRF', () => {
     })
     const sink = await openSink()
     try {
-      const { testApp, settled } = startApp()
+      const { testApp, settled } = await startApp()
       const authorization = await setupAdmin(testApp)
       const endpoint = `https://${REBIND_HOST}:${sink.v4Port}/rebind?x=1`
       const subscribed = await testApp.app.request(
         '/api/v1/push/subscriptions',
         authed(authorization, { endpoint, keys }),
       )
-      if (listSubscriptions(testApp.db).length === 0) store(testApp, createPerson(testApp), endpoint, keys)
+      if ((await listSubscriptions(testApp.db)).length === 0) await store(testApp, await createPerson(testApp), endpoint, keys)
       const intake = await testApp.app.request(
         `/api/intake/${defaultFormKey(testApp)}`,
         jsonPost({ name: 'Dana Rivers', email: 'dana@example.com' }),
@@ -432,30 +429,30 @@ describe('push subscription SSRF', () => {
     ['unique-local ipv6', 'https://[fd00::1]/push'],
     ['ipv6 link-local', 'https://[fe80::1]/push'],
   ])('refuses a %s endpoint before storing it', async (_label, endpoint) => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const authorization = await setupAdmin(testApp)
 
     const res = await testApp.app.request('/api/v1/push/subscriptions', authed(authorization, { endpoint, keys }))
 
     expect(res.status).toBe(400)
     expect(await res.json()).toEqual({ error: 'invalid_subscription' })
-    expect(listSubscriptions(testApp.db)).toEqual([])
+    expect(await listSubscriptions(testApp.db)).toEqual([])
   })
 
   it('still stores a public https push endpoint', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const authorization = await setupAdmin(testApp)
     const endpoint = 'https://push.example.com/wpush/v2/device'
     const res = await testApp.app.request('/api/v1/push/subscriptions', authed(authorization, { endpoint, keys }))
     expect(res.status).toBe(201)
-    expect(listSubscriptions(testApp.db).map((row) => row.endpoint)).toEqual([endpoint])
+    expect((await listSubscriptions(testApp.db)).map((row) => row.endpoint)).toEqual([endpoint])
   })
 })
 
-function startApp(): { testApp: TestApp; settled: () => Promise<void> } {
+async function startApp(): Promise<{ testApp: TestApp; settled: () => Promise<void> }> {
   let pending: Promise<void> = Promise.resolve()
   let testApp!: TestApp
-  testApp = createTestApp({
+  testApp = await createTestApp({
     onLeadCreated: (lead) => {
       pending = sendNewLeadPush(pushDeps(testApp), lead.id)
     },

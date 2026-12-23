@@ -1,5 +1,7 @@
+import { randomBytes } from 'node:crypto'
 import { eq, isNull } from 'drizzle-orm'
 import type { Db } from './index.ts'
+import { transaction, type Executor } from './transaction.ts'
 import { emailTemplates, intakeForms, pipelines, settings, stages } from './schema.ts'
 
 export const DEFAULT_PIPELINE_NAME = 'Default'
@@ -40,28 +42,31 @@ export const DEFAULT_EMAIL_TEMPLATES = [
   },
 ] as const
 
-type Tx = Parameters<Parameters<Db['transaction']>[0]>[0]
-
 /**
  * What every funnel starts with: the default stages and the two templates.
  * Shared by the first-boot seed and by creating a funnel later (ADR-0009), so
  * a second funnel is born exactly as usable as the first.
  */
-export function insertFunnelDefaults(tx: Tx, pipelineId: number): void {
-  tx.insert(stages)
-    .values(
-      DEFAULT_STAGES.map((stage, position) => ({
-        pipelineId,
-        name: stage.name,
-        position,
-        isTerminal: stage.isTerminal,
-      })),
-    )
-    .run()
+export function funnelDefaultRows(pipelineId: number): {
+  stages: (typeof stages.$inferInsert)[]
+  templates: (typeof emailTemplates.$inferInsert)[]
+} {
+  return {
+    stages: DEFAULT_STAGES.map((stage, position) => ({
+      pipelineId,
+      name: stage.name,
+      position,
+      isTerminal: stage.isTerminal,
+    })),
+    templates: DEFAULT_EMAIL_TEMPLATES.map((template) => ({ ...template, pipelineId })),
+  }
+}
 
-  tx.insert(emailTemplates)
-    .values(DEFAULT_EMAIL_TEMPLATES.map((template) => ({ ...template, pipelineId })))
-    .run()
+/** The defaults, inside a caller's transaction — ADR-0028. */
+export async function insertFunnelDefaults(tx: Executor, pipelineId: number): Promise<void> {
+  const rows = funnelDefaultRows(pipelineId)
+  await tx.insert(stages).values(rows.stages)
+  await tx.insert(emailTemplates).values(rows.templates)
 }
 
 /** Settings key recording that first-boot seeding has happened. */
@@ -76,6 +81,10 @@ export const SEEDED_AT_KEY = 'seeded_at'
  *
  * Seeded data added after this point belongs in a migration, which has its own
  * once-per-database guarantee.
+ *
+ * Synchronous, like the migrations it follows: this is the SQLite backend
+ * bringing its own file to a usable state while it opens, before any request
+ * can run (ADR-0028). The Postgres opener runs `seedAsync`, the same seeds.
  */
 export function seed(db: Db): void {
   db.transaction((tx) => {
@@ -94,10 +103,37 @@ export function seed(db: Db): void {
       .all()
     if (pipeline === undefined) throw new Error('Failed to seed the default pipeline')
 
-    insertFunnelDefaults(tx, pipeline.id)
+    const defaults = funnelDefaultRows(pipeline.id)
+    tx.insert(stages).values(defaults.stages).run()
+    tx.insert(emailTemplates).values(defaults.templates).run()
     // Migration 0002 inserted the form before there was a funnel to put it in.
     tx.update(intakeForms).set({ pipelineId: pipeline.id }).where(isNull(intakeForms.pipelineId)).run()
 
     tx.insert(settings).values({ key: SEEDED_AT_KEY, value: new Date().toISOString() }).run()
+  })
+}
+
+/** `seed` for a backend whose queries are async — the Postgres opener (ADR-0027). */
+export async function seedAsync(db: Db): Promise<void> {
+  await transaction({ db }, async (tx) => {
+    const seeded = await tx.select({ key: settings.key }).from(settings).where(eq(settings.key, SEEDED_AT_KEY)).limit(1)
+    if (seeded.length > 0) return
+
+    const [pipeline] = await tx.insert(pipelines).values({ name: DEFAULT_PIPELINE_NAME }).returning({ id: pipelines.id })
+    if (pipeline === undefined) throw new Error('Failed to seed the default pipeline')
+    await insertFunnelDefaults(tx, pipeline.id)
+    // Migration 0001 inserted the form before there was a funnel to put it in.
+    await tx.update(intakeForms).set({ pipelineId: pipeline.id }).where(isNull(intakeForms.pipelineId))
+    // A tenant opened after the migration ran (ADR-0030) has no form yet: it
+    // gets the one every instance starts with, in its default funnel.
+    if ((await tx.select({ id: intakeForms.id }).from(intakeForms).limit(1)).length === 0) {
+      await tx.insert(intakeForms).values({
+        name: 'Default',
+        formKey: randomBytes(24).toString('hex'),
+        allowedOrigins: '["*"]',
+        pipelineId: pipeline.id,
+      })
+    }
+    await tx.insert(settings).values({ key: SEEDED_AT_KEY, value: new Date().toISOString() })
   })
 }

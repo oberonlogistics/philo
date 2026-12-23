@@ -1,3 +1,5 @@
+import { leadChannels, setLeadAddress, telegramStartLink } from '../channels/lead-channels.ts'
+import { channelsOf } from '../channels/registry.ts'
 import { planStageEmail, previewStageEmail, queueStageEmail, type StageEmailOutcome } from '../email/stage.ts'
 import { composeMessage, listMessages, sendMessage, toRecord, type MessageDeps, type MessageError } from '../messages/service.ts'
 import { importToLead, planImport, insiderAddresses } from '../inbound/import.ts'
@@ -6,10 +8,15 @@ import { leadMessages } from '../db/schema.ts'
 import { inArray } from 'drizzle-orm'
 import { Hono, type Context } from 'hono'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
-import { actorOf, type AuthEnv } from '../auth/middleware.ts'
+import { actorOf, currentUser, type AuthEnv } from '../auth/middleware.ts'
+import { touchClaim } from '../desk/service.ts'
+import { parseId } from '../path-id.ts'
+import { leadSequence, stopLeadSequence } from '../sequences/service.ts'
+import { leadBookingLinks, leadBookings } from '../bookings/service.ts'
+import { leadVisits } from '../tracking/service.ts'
 import type { ConcurrencyGate } from '../auth/rate-limit.ts'
 import type { Db } from '../db/index.ts'
-import type { ChangeFeed } from '../events/feed.ts'
+import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
 import { MAX_UTM_LENGTH } from '../intake/attribution.ts'
 import { readJsonBody } from '../json-body.ts'
 import { notifyLeadCreated, type LeadCreatedHook } from '../notify.ts'
@@ -30,6 +37,7 @@ import {
   deleteLead,
   findLead,
   getLead,
+  relatedLeads,
   listLeadEvents,
   listLeads,
   moveLeadStage,
@@ -57,19 +65,18 @@ import {
 } from '../checklist/service.ts'
 import { resolveFunnelId } from '../funnels/service.ts'
 import { NEXT_STEP_FILTERS, type NextStepFilter } from './next-step.ts'
-import { localDayBounds, readTimezone } from '../settings/zone.ts'
+import { localClock, localDayBounds, readTimezone } from '../settings/zone.ts'
+import { exportLeadsCsv, MAX_EXPORT_ROWS } from '../csv/export.ts'
+import { issuePortalLink, portalLinkState, readPortalSettings, revokePortalLinks } from '../portal/service.ts'
 
 export interface LeadRoutesDeps {
-  db: Db
+  /** The tenant this instance serves — ADR-0027, ADR-0028. */
+  tenant: PhiloTenantContext
   /** Re-fired when a quarantined lead is promoted — see clearLeadSpam. */
   onLeadCreated?: LeadCreatedHook | undefined
-  /** Told about every committed change — ADR-0010. */
-  changes: ChangeFeed
   attachmentQuota: AttachmentQuota
   /** One slot per upload body being buffered. app.ts refuses early when it is full. */
   attachmentUploads: ConcurrencyGate
-  /** Where `{{lead_url}}` points when a stage email renders. */
-  appUrl: string
   /** How a message to a lead goes out — ADR-0019. */
   messages: MessageDeps
 }
@@ -86,6 +93,11 @@ const MESSAGE_STATUS: Record<MessageError, ContentfulStatusCode> = {
   message_not_found: 404,
   not_a_draft: 409,
   approval_needs_person: 403,
+  draft_changed: 409,
+  // ADR-0034: the lead has not started a chat there, or opted out of it.
+  not_on_channel: 409,
+  opted_out: 409,
+  invalid_request: 400,
 }
 
 /**
@@ -144,12 +156,6 @@ export function contentDisposition(filename: string): string {
   const fallback = filename.replace(/[^\x20-\x7e]|["\\]/g, '_')
   const encoded = encodeURIComponent(filename).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`
-}
-
-function parseId(raw: string | undefined): number | undefined {
-  if (raw === undefined || !/^\d+$/.test(raw)) return undefined
-  const id = Number(raw)
-  return Number.isSafeInteger(id) && id > 0 ? id : undefined
 }
 
 function parsePositiveInt(raw: string | undefined): number | undefined | 'invalid' {
@@ -246,19 +252,19 @@ function choicesNamed(field: FieldDefinition, raw: string): string[] | undefined
  * rather than a list that quietly matches nothing. A choice is named by its
  * value or its label, any case, as intake reads one.
  */
-function parseFieldQuery(
+async function parseFieldQuery(
   db: Db,
   query: Record<string, string>,
   funnelId: number | undefined,
-): Result<Pick<ListLeadsFilters, 'funnelId' | 'fieldFilters' | 'sortField'>, 'invalid_request' | 'unknown_field'> {
+): Promise<Result<Pick<ListLeadsFilters, 'funnelId' | 'fieldFilters' | 'sortField'>, 'invalid_request' | 'unknown_field'>> {
   const keys = Object.keys(query).filter((name) => name.startsWith('f.'))
   const sort = query['sort']
   const sortKey = sort?.startsWith('field:') === true ? sort.slice('field:'.length) : undefined
   if (keys.length === 0 && sortKey === undefined) return ok({})
 
-  const scoped = resolveFunnelId(db, funnelId)
+  const scoped = await resolveFunnelId(db, funnelId)
   if (scoped === undefined) return err('invalid_request')
-  const definitions = fieldsOf(db, scoped)
+  const definitions = await fieldsOf(db, scoped)
   const find = (key: string) => definitions.find((field) => field.key === key)
 
   const fieldFilters: FieldFilter[] = []
@@ -308,16 +314,16 @@ const CHECK_PARAM = /^check\.([a-z][a-z0-9_]{0,63})$/
  * means something only within one funnel, so these scope the list to the
  * funnel named, or the default. A key the funnel's checklist lacks is a 400.
  */
-function parseCheckQuery(
+async function parseCheckQuery(
   db: Db,
   query: Record<string, string>,
   funnelId: number | undefined,
-): Result<Pick<ListLeadsFilters, 'funnelId' | 'itemFilters'>, 'invalid_request' | 'unknown_checklist_item'> {
+): Promise<Result<Pick<ListLeadsFilters, 'funnelId' | 'itemFilters'>, 'invalid_request' | 'unknown_checklist_item'>> {
   const names = Object.keys(query).filter((name) => name.startsWith('check.'))
   if (names.length === 0) return ok({})
-  const scoped = resolveFunnelId(db, funnelId)
+  const scoped = await resolveFunnelId(db, funnelId)
   if (scoped === undefined) return err('invalid_request')
-  const items = checklistOf(db, scoped)
+  const items = await checklistOf(db, scoped)
   const itemFilters: { key: string; result: ChecklistResult }[] = []
   for (const name of names) {
     const match = CHECK_PARAM.exec(name)
@@ -344,14 +350,15 @@ function parseUtmFilter(raw: string | undefined): string | undefined | 'invalid'
 
 type ListQueryError = 'invalid_request' | 'unknown_field' | 'unknown_checklist_item'
 
-function parseListQuery(c: Context, db: Db): Result<ListLeadsFilters, ListQueryError> {
+async function parseListQuery(c: Context, db: Db): Promise<Result<ListLeadsFilters, ListQueryError>> {
   const query = c.req.query()
   const funnelId = parsePositiveInt(query['funnel'])
   const stageId = parsePositiveInt(query['stage'])
   const formId = parsePositiveInt(query['form'])
   const isSpam = parseBoolean(query['spam'])
-  let zone: string | undefined
-  const timezone = () => (zone ??= readTimezone(db))
+  // Read up front: one settings row, and parseDate wants a plain function.
+  const zone = await readTimezone(db)
+  const timezone = () => zone
   const createdAfter = parseDate(query['createdAfter'], 'start', timezone)
   const createdBefore = parseDate(query['createdBefore'], 'end', timezone)
   const inStageOver = query['inStageOver'] === undefined ? undefined : parseBoundedInt(query['inStageOver'], 0, 1, MAX_TIMER_HOURS)
@@ -394,9 +401,9 @@ function parseListQuery(c: Context, db: Db): Result<ListLeadsFilters, ListQueryE
     return err('invalid_request')
   }
 
-  const typed = parseFieldQuery(db, query, funnelId)
+  const typed = await parseFieldQuery(db, query, funnelId)
   if (!typed.ok) return typed
-  const checks = parseCheckQuery(db, query, funnelId)
+  const checks = await parseCheckQuery(db, query, funnelId)
   if (!checks.ok) return checks
 
   return ok({
@@ -445,14 +452,14 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
   const routes = new Hono<AuthEnv>()
 
   /** Answers with the lead, and tells the feed it changed. */
-  function updated(c: Context<AuthEnv>, result: Result<LeadDetail, LeadError>) {
+  async function updated(c: Context<AuthEnv>, result: Result<LeadDetail, LeadError>) {
     if (!result.ok) return fail(c, result.error, result.key)
-    deps.changes.publishLead(deps.db, 'lead.updated', result.value.id, actorOf(c))
+    await deps.tenant.feed.publishLead(deps.tenant.db, 'lead.updated', result.value.id, actorOf(c))
     return c.json({ lead: result.value })
   }
 
-  routes.get('/', (c) => {
-    const filters = parseListQuery(c, deps.db)
+  routes.get('/', async (c) => {
+    const filters = await parseListQuery(c, deps.tenant.db)
     if (!filters.ok) {
       return c.json(
         filters.key === undefined
@@ -468,7 +475,23 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
         400,
       )
     }
-    return c.json(listLeads(deps.db, filters.value))
+    return c.json(await listLeads(deps.tenant, filters.value))
+  })
+
+  /**
+   * The leads a list query matches, as one CSV file — DESIGN.md (CSV import
+   * and export). The same filters as `GET /leads`, without paging.
+   */
+  routes.get('/export', async (c) => {
+    const filters = await parseListQuery(c, deps.tenant.db)
+    if (!filters.ok) return c.json(filters.key === undefined ? { error: filters.error } : { error: filters.error, key: filters.key }, 400)
+    const result = await exportLeadsCsv(deps.tenant, filters.value)
+    if (!result.ok) return c.json({ error: result.error, max: MAX_EXPORT_ROWS }, 400)
+    const day = localClock(await readTimezone(deps.tenant.db)).today
+    return c.body(result.value.csv, 200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': `attachment; filename="leads-${day}.csv"`,
+    })
   })
 
   /**
@@ -478,22 +501,23 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
   routes.post('/', async (c) => {
     const body = await readJsonBody(c)
     if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
-    const result = createLead(deps.db, body, actorOf(c))
+    const result = await createLead(deps.tenant, body, actorOf(c))
     if (!result.ok) return fail(c, result.error, result.key)
-    deps.changes.publishLead(deps.db, 'lead.created', result.value.id, actorOf(c))
+    await deps.tenant.feed.publishLead(deps.tenant.db, 'lead.created', result.value.id, actorOf(c))
     return c.json({ lead: result.value }, 201)
   })
 
-  routes.get('/:id', (c) => {
+  routes.get('/:id', async (c) => {
     const id = parseId(c.req.param('id'))
     if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
-    const lead = getLead(deps.db, id)
+    const lead = await getLead(deps.tenant.db, id)
     if (lead === undefined) return fail(c, 'not_found')
-    return c.json({ lead })
+    // The repeat-applicant hint, on a read only — DESIGN.md (Repeat applicants).
+    return c.json({ lead: { ...lead, related: await relatedLeads(deps.tenant.db, lead) } })
   })
 
   /** The timeline alone, newest first and paged — ADR-0014. */
-  routes.get('/:id/events', (c) => {
+  routes.get('/:id/events', async (c) => {
     const id = parseId(c.req.param('id'))
     const types = parseTypes(c.req.query('types'))
     const limit = parseBoundedInt(c.req.query('limit'), DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE)
@@ -501,7 +525,7 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
     if (id === undefined || types === 'invalid' || limit === 'invalid' || offset === 'invalid') {
       return c.json({ error: 'invalid_request' }, 400)
     }
-    const page = listLeadEvents(deps.db, id, { types, limit, offset })
+    const page = await listLeadEvents(deps.tenant, id, { types, limit, offset })
     if (page === undefined) return fail(c, 'not_found')
     return c.json(page)
   })
@@ -511,18 +535,18 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
     if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
     const body = await readJsonBody(c)
     if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
-    return updated(c, updateLead(deps.db, id, body, actorOf(c)))
+    return await updated(c, await updateLead(deps.tenant, id, body, actorOf(c)))
   })
 
   /** For good: no undo, no tombstone. Open to any credential — ADR-0007. */
-  routes.delete('/:id', (c) => {
+  routes.delete('/:id', async (c) => {
     const id = parseId(c.req.param('id'))
     if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
     // Read first: afterwards there is nothing left to say which funnel it was in.
-    const lead = findLead(deps.db, id)
-    if (lead === undefined || !deleteLead(deps.db, id, actorOf(c))) return fail(c, 'not_found')
+    const lead = await findLead(deps.tenant.db, id)
+    if (lead === undefined || !(await deleteLead(deps.tenant, id, actorOf(c)))) return fail(c, 'not_found')
     // The id alone — ADR-0010: an event naming the person would outlive the erasure.
-    if (!lead.isSpam) deps.changes.publish('lead.deleted', lead.funnelId, actorOf(c), { leadId: id })
+    if (!lead.isSpam) deps.tenant.feed.publish('lead.deleted', lead.funnelId, actorOf(c), { leadId: id })
     return c.body(null, 204)
   })
 
@@ -539,16 +563,16 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
     const emailHash = body['emailHash']
     if (emailHash !== undefined && typeof emailHash !== 'string') return c.json({ error: 'invalid_request' }, 400)
     if (sendEmail === true && emailHash !== undefined && Number.isSafeInteger(body['stageId'])) {
-      if (findLead(deps.db, id) === undefined) return fail(c, 'not_found')
-      const planned = planStageEmail(deps.db, deps.appUrl, id, body['stageId'] as number)
+      if (await findLead(deps.tenant.db, id) === undefined) return fail(c, 'not_found')
+      const planned = await planStageEmail(deps.tenant, deps.tenant.urls.appUrl, id, body['stageId'] as number)
       if (!planned.ok || planned.plan.hash !== emailHash) return c.json({ error: 'stage_email_changed' }, 409)
     }
-    const before = findLead(deps.db, id)
-    const result = moveLeadStage(deps.db, id, body['stageId'], actorOf(c))
+    const before = await findLead(deps.tenant.db, id)
+    const result = await moveLeadStage(deps.tenant, id, body['stageId'], actorOf(c))
     if (!result.ok) return fail(c, result.error)
     const moved = before !== undefined && before.stageId !== result.value.stageId
     if (moved) {
-      deps.changes.publishLead(deps.db, 'lead.stage_changed', id, actorOf(c), {
+      await deps.tenant.feed.publishLead(deps.tenant.db, 'lead.stage_changed', id, actorOf(c), {
         id: before.stageId,
         name: before.stageName,
         funnelId: before.funnelId,
@@ -558,9 +582,9 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
     if (sendEmail !== true) stageEmail = { status: 'not_sent', reason: 'not_requested' }
     else if (!moved) stageEmail = { status: 'not_sent', reason: 'unchanged' }
     else {
-      const planned = planStageEmail(deps.db, deps.appUrl, id, result.value.stageId)
+      const planned = await planStageEmail(deps.tenant, deps.tenant.urls.appUrl, id, result.value.stageId)
       if (planned.ok) {
-        const queued = queueStageEmail(deps.db, id, planned.plan, actorOf(c))
+        const queued = await queueStageEmail(deps.tenant, id, planned.plan, actorOf(c))
         if (queued.status === 'draft') stageEmail = { status: 'draft', to: planned.plan.to }
         else {
           stageEmail = { status: 'sending', to: planned.plan.to }
@@ -572,12 +596,116 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
   })
 
   /** The lead's thread, newest first — ADR-0019. */
-  routes.get('/:id/messages', (c) => {
+  routes.get('/:id/messages', async (c) => {
     const id = parseId(c.req.param('id'))
     if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
-    const result = listMessages(deps.db, id, { limit: c.req.query('limit'), before: c.req.query('before') })
+    const result = await listMessages(deps.tenant, id, { limit: c.req.query('limit'), before: c.req.query('before') })
     if (!result.ok) return c.json({ error: result.error }, MESSAGE_STATUS[result.error])
     return c.json(result.value)
+  })
+
+  /** The business's chat channels and where the lead stands on each — ADR-0034. */
+  routes.get('/:id/channels', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const result = await leadChannels(deps.tenant.db, id, deps.messages.channels ?? channelsOf(deps.tenant))
+    if (!result.ok) return c.json({ error: result.error }, 404)
+    return c.json({ channels: result.value })
+  })
+
+  /** A person sets the lead's address on a channel the business may open — ADR-0034. */
+  routes.post('/:id/channels/:channel/address', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const body = await readJsonBody(c)
+    if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const channel = c.req.param('channel')
+    const channels = deps.messages.channels ?? channelsOf(deps.tenant)
+    const result = await setLeadAddress(deps.tenant.db, id, channel, channels.get(channel), body['address'])
+    if (!result.ok) {
+      const status = result.error === 'not_found' ? 404 : result.error === 'invalid_address' ? 400 : 409
+      return c.json({ error: result.error }, status)
+    }
+    return c.json({ channel: result.value })
+  })
+
+  /** The lead's meetings, newest first — ADR-0036. */
+  /** The lead's website visits, newest first — ADR-0037. */
+  routes.get('/:id/visits', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    if ((await findLead(deps.tenant.db, id)) === undefined) return c.json({ error: 'not_found' }, 404)
+    return c.json({ visits: await leadVisits(deps.tenant.db, id) })
+  })
+
+  routes.get('/:id/bookings', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const result = await leadBookings(deps.tenant, id)
+    return result.ok ? c.json({ bookings: result.value }) : c.json({ error: result.error }, 404)
+  })
+
+  /** The lead's portal link, if a live one exists — ADR-0041. */
+  routes.get('/:id/portal-link', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    if ((await findLead(deps.tenant.db, id)) === undefined) return c.json({ error: 'not_found' }, 404)
+    const { enabled } = await readPortalSettings(deps.tenant.db)
+    return c.json({ portal: { enabled, link: (await portalLinkState(deps.tenant, id)) ?? null } })
+  })
+
+  /** A new portal link, voiding the old one. */
+  routes.post('/:id/portal-link', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const { enabled } = await readPortalSettings(deps.tenant.db)
+    if (!enabled) return c.json({ error: 'portal_off' }, 409)
+    const link = await issuePortalLink(deps.tenant, id)
+    if (link === undefined) return c.json({ error: 'not_found' }, 404)
+    return c.json({ portal: { enabled, link } }, 201)
+  })
+
+  routes.delete('/:id/portal-link', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    if ((await findLead(deps.tenant.db, id)) === undefined) return c.json({ error: 'not_found' }, 404)
+    await revokePortalLinks(deps.tenant.db, id)
+    return c.body(null, 204)
+  })
+
+  /** The lead's own link to each meeting type: it books as them — ADR-0036. */
+  routes.get('/:id/booking-links', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const result = await leadBookingLinks(deps.tenant, id)
+    return result.ok ? c.json({ links: result.value }) : c.json({ error: result.error }, 404)
+  })
+
+  /** The lead's follow-up sequence run, latest first — ADR-0035. */
+  routes.get('/:id/sequence', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const result = await leadSequence(deps.tenant, id)
+    return result.ok ? c.json({ run: result.value }) : c.json({ error: result.error }, 404)
+  })
+
+  /** A person stops the lead's sequence — ADR-0035. */
+  routes.post('/:id/sequence/stop', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const result = await stopLeadSequence(deps.tenant, id, actorOf(c))
+    if (!result.ok) return c.json({ error: result.error }, 404)
+    await deps.tenant.feed.publishLead(deps.tenant.db, 'lead.updated', id, actorOf(c))
+    return c.json({ run: result.value })
+  })
+
+  /** A link that starts a Telegram chat with the business's bot as this lead — ADR-0034. */
+  routes.post('/:id/channels/telegram/start-link', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const result = await telegramStartLink(deps.tenant.db, id)
+    if (!result.ok) return c.json({ error: result.error }, result.error === 'not_found' ? 404 : result.error === 'spam' ? 422 : 409)
+    return c.json({ link: result.value })
   })
 
   /** Writes to the lead: stored, then sent; the answer is the queued message. */
@@ -586,14 +714,15 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
     if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
     const body = await readJsonBody(c)
     if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
-    const result = composeMessage(
-      deps.db,
+    const result = await composeMessage(deps.tenant,
       id,
-      { subject: body['subject'], body: body['body'], draft: body['draft'] },
+      { subject: body['subject'], body: body['body'], draft: body['draft'], channel: body['channel'] },
       actorOf(c),
+      deps.messages.channels,
     )
     if (!result.ok) return c.json({ error: result.error }, MESSAGE_STATUS[result.error])
     if (result.value.status === 'queued') void sendMessage(deps.messages, result.value.id)
+    await touchClaim(deps.tenant.db, { kind: 'lead', id }, currentUser(c).id)
     return c.json({ message: result.value }, 201)
   })
 
@@ -614,7 +743,7 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
       discardUnreadBody(c)
       return c.json({ error: 'email_too_large' }, 413)
     }
-    if (findLead(deps.db, id) === undefined) {
+    if (await findLead(deps.tenant.db, id) === undefined) {
       discardUnreadBody(c)
       return fail(c, 'not_found')
     }
@@ -634,8 +763,8 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
       if (mail.from === '' && mail.text.trim() === '' && mail.attachments.length === 0) {
         return c.json({ error: 'invalid_email' }, 400)
       }
-      const insiders = insiderAddresses(deps.db)
-      const outcome = importToLead(deps.db, id, planImport(mail, 'upload', insiders), deps.attachmentQuota, {
+      const insiders = await insiderAddresses(deps.tenant.db)
+      const outcome = await importToLead(deps.tenant, id, planImport(mail, 'upload', insiders), deps.attachmentQuota, {
         actor: actorOf(c),
         insiders,
       })
@@ -643,8 +772,8 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
       const rows =
         outcome.ids.length === 0
           ? []
-          : deps.db.select().from(leadMessages).where(inArray(leadMessages.id, outcome.ids)).all()
-      deps.changes.publishMessages(deps.db, id, outcome.ids, actorOf(c))
+          : await deps.tenant.db.select().from(leadMessages).where(inArray(leadMessages.id, outcome.ids))
+      await deps.tenant.feed.publishMessages(deps.tenant.db, id, outcome.ids, actorOf(c))
       return c.json(
         { messages: rows.map(toRecord), duplicates: outcome.duplicates, dropped: outcome.dropped },
         outcome.ids.length > 0 ? 201 : 200,
@@ -655,12 +784,12 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
   })
 
   /** What moving into a stage would offer to send this lead, for the mover to read first. */
-  routes.get('/:id/stage-email/:stageId', (c) => {
+  routes.get('/:id/stage-email/:stageId', async (c) => {
     const id = parseId(c.req.param('id'))
     const stageId = parseId(c.req.param('stageId'))
     if (id === undefined || stageId === undefined) return c.json({ error: 'invalid_request' }, 400)
-    if (findLead(deps.db, id) === undefined) return fail(c, 'not_found')
-    return c.json(previewStageEmail(deps.db, deps.appUrl, id, stageId))
+    if (await findLead(deps.tenant.db, id) === undefined) return fail(c, 'not_found')
+    return c.json(await previewStageEmail(deps.tenant, deps.tenant.urls.appUrl, id, stageId))
   })
 
   routes.post('/:id/notes', async (c) => {
@@ -668,10 +797,10 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
     if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
     const body = await readJsonBody(c)
     if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
-    return updated(
+    return await updated(
       c,
-      addLeadNote(
-        deps.db,
+      await addLeadNote(
+        deps.tenant,
         id,
         { note: body['note'], contact: body['contact'], contactedAt: body['contactedAt'], nextStep: body['nextStep'] },
         actorOf(c),
@@ -685,16 +814,16 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
    * and only on the call that actually promotes it, so a double click cannot
    * send the acknowledgment twice.
    */
-  routes.post('/:id/not-spam', (c) => {
+  routes.post('/:id/not-spam', async (c) => {
     const id = parseId(c.req.param('id'))
     if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
-    const result = clearLeadSpam(deps.db, id, actorOf(c))
+    const result = await clearLeadSpam(deps.tenant, id, actorOf(c))
     if (!result.ok) return fail(c, result.error)
 
     const { lead, promoted, formId } = result.value
     if (promoted) {
       notifyLeadCreated(deps.onLeadCreated, { id: lead.id, formId, isSpam: false })
-      deps.changes.publishLead(deps.db, 'lead.created', lead.id, actorOf(c))
+      await deps.tenant.feed.publishLead(deps.tenant.db, 'lead.created', lead.id, actorOf(c))
     }
     return c.json({ lead })
   })
@@ -719,7 +848,7 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
     if (id === undefined) return refuse('invalid_request', 400)
     const declared = declaredLength(c)
     if (declared !== undefined && declared > MAX_ATTACHMENT_BYTES) return refuse('attachment_too_large', 413)
-    const room = attachmentRoom(deps.db, id, deps.attachmentQuota)
+    const room = await attachmentRoom(deps.tenant.db, id, deps.attachmentQuota)
     if (room === undefined) return refuse('not_found', 404)
     if (room === 0 || (declared !== undefined && declared > room)) return refuse('attachment_quota_exceeded', 413)
     if (!deps.attachmentUploads.tryAcquire()) return refuse('attachment_upload_busy', 429)
@@ -730,15 +859,15 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
         const error = cap === MAX_ATTACHMENT_BYTES ? 'attachment_too_large' : 'attachment_quota_exceeded'
         return c.json({ error }, 413)
       }
-      const result = addAttachment(
-        deps.db,
+      const result = await addAttachment(
+        deps.tenant,
         id,
         { filename: c.req.query('filename'), contentType: c.req.header('content-type'), data },
         actorOf(c),
         deps.attachmentQuota,
       )
       if (!result.ok) return c.json({ error: result.error }, ATTACHMENT_STATUS[result.error])
-      deps.changes.publishLead(deps.db, 'lead.updated', id, actorOf(c))
+      await deps.tenant.feed.publishLead(deps.tenant.db, 'lead.updated', id, actorOf(c))
       return c.json({ lead: result.value }, 201)
     } finally {
       deps.attachmentUploads.release()
@@ -749,28 +878,29 @@ export function createLeadRoutes(deps: LeadRoutesDeps): Hono<AuthEnv> {
    * Always a download, never a page: an uploaded HTML or SVG file served inline
    * from this origin would run with the API's authority.
    */
-  routes.get('/:id/attachments/:attachmentId', (c) => {
+  routes.get('/:id/attachments/:attachmentId', async (c) => {
     const id = parseId(c.req.param('id'))
     const attachmentId = parseId(c.req.param('attachmentId'))
     if (id === undefined || attachmentId === undefined) return c.json({ error: 'invalid_request' }, 400)
-    const result = getAttachmentFile(deps.db, id, attachmentId)
+    const result = await getAttachmentFile(deps.tenant, id, attachmentId)
     if (!result.ok) return c.json({ error: result.error }, ATTACHMENT_STATUS[result.error])
     const file = result.value
-    return c.body(new Uint8Array(file.data), 200, {
+    return c.body(file.body, 200, {
       'Content-Type': file.contentType,
+      'Content-Length': String(file.size),
       'Content-Disposition': contentDisposition(file.filename),
       'X-Content-Type-Options': 'nosniff',
       'Content-Security-Policy': "sandbox; default-src 'none'",
     })
   })
 
-  routes.delete('/:id/attachments/:attachmentId', (c) => {
+  routes.delete('/:id/attachments/:attachmentId', async (c) => {
     const id = parseId(c.req.param('id'))
     const attachmentId = parseId(c.req.param('attachmentId'))
     if (id === undefined || attachmentId === undefined) return c.json({ error: 'invalid_request' }, 400)
-    const result = removeAttachment(deps.db, id, attachmentId, actorOf(c))
+    const result = await removeAttachment(deps.tenant, id, attachmentId, actorOf(c))
     if (!result.ok) return c.json({ error: result.error }, ATTACHMENT_STATUS[result.error])
-    deps.changes.publishLead(deps.db, 'lead.updated', id, actorOf(c))
+    await deps.tenant.feed.publishLead(deps.tenant.db, 'lead.updated', id, actorOf(c))
     return c.json({ lead: result.value })
   })
 

@@ -1,4 +1,6 @@
+import { eq } from 'drizzle-orm'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { settings } from '../src/db/schema.ts'
 import { buildContext, renderBody, renderSubject, MAX_SUBJECT_LENGTH } from '../src/email/render.ts'
 import { retryDelayMs, MAX_SEND_ATTEMPTS } from '../src/email/retry.ts'
 import {
@@ -17,8 +19,8 @@ import {
 } from '../src/email/settings.ts'
 import { cleanupTestApps, createTestApp, TEST_EMAIL_SETTINGS } from './support/app.ts'
 
-afterEach(() => {
-  cleanupTestApps()
+afterEach(async () => {
+  await cleanupTestApps()
   vi.restoreAllMocks()
 })
 
@@ -223,30 +225,30 @@ describe('validateEmailSettings', () => {
 })
 
 describe('readEmailSettings / writeEmailSettings', () => {
-  it('defaults every value on a fresh database', () => {
-    const testApp = createTestApp()
-    expect(readEmailSettings(testApp.db)).toEqual(DEFAULT_EMAIL_SETTINGS)
+  it('defaults every value on a fresh database', async () => {
+    const testApp = await createTestApp()
+    expect(await readEmailSettings(testApp.db)).toEqual(DEFAULT_EMAIL_SETTINGS)
   })
 
-  it('round-trips a written configuration', () => {
-    const testApp = createTestApp()
-    writeEmailSettings(testApp.db, TEST_EMAIL_SETTINGS)
-    expect(readEmailSettings(testApp.db)).toEqual(TEST_EMAIL_SETTINGS)
+  it('round-trips a written configuration', async () => {
+    const testApp = await createTestApp()
+    await writeEmailSettings(testApp.tenant, TEST_EMAIL_SETTINGS)
+    expect(await readEmailSettings(testApp.db)).toEqual(TEST_EMAIL_SETTINGS)
   })
 
-  it('overwrites rather than appending on a second write', () => {
-    const testApp = createTestApp()
-    writeEmailSettings(testApp.db, TEST_EMAIL_SETTINGS)
-    writeEmailSettings(testApp.db, { ...TEST_EMAIL_SETTINGS, smtpHost: 'smtp2.example.com' })
-    expect(readEmailSettings(testApp.db).smtpHost).toBe('smtp2.example.com')
+  it('overwrites rather than appending on a second write', async () => {
+    const testApp = await createTestApp()
+    await writeEmailSettings(testApp.tenant, TEST_EMAIL_SETTINGS)
+    await writeEmailSettings(testApp.tenant, { ...TEST_EMAIL_SETTINGS, smtpHost: 'smtp2.example.com' })
+    expect((await readEmailSettings(testApp.db)).smtpHost).toBe('smtp2.example.com')
   })
 
-  it('falls back to the default port rather than refusing a hand-edited row', () => {
-    const testApp = createTestApp()
-    writeEmailSettings(testApp.db, { ...TEST_EMAIL_SETTINGS, smtpPort: 2525 })
-    // Writing through drizzle cannot produce this; a person with sqlite3 can.
-    testApp.db.$client.prepare("UPDATE settings SET value = 'nonsense' WHERE key = 'email.smtp_port'").run()
-    expect(readEmailSettings(testApp.db).smtpPort).toBe(DEFAULT_SMTP_PORT)
+  it('falls back to the default port rather than refusing a hand-edited row', async () => {
+    const testApp = await createTestApp()
+    await writeEmailSettings(testApp.tenant, { ...TEST_EMAIL_SETTINGS, smtpPort: 2525 })
+    // The service never writes this; a person editing the table by hand can.
+    await testApp.db.update(settings).set({ value: 'nonsense' }).where(eq(settings.key, 'email.smtp_port'))
+    expect((await readEmailSettings(testApp.db)).smtpPort).toBe(DEFAULT_SMTP_PORT)
   })
 })
 

@@ -10,6 +10,8 @@ import { DB_FILENAME, MIGRATIONS_DIR, openDatabase } from '../src/db/index.ts'
 import { DEFAULT_EMAIL_TEMPLATES, SEEDED_AT_KEY } from '../src/db/seed.ts'
 import { apiKeyDisplayPrefix, generateApiKey, hashApiKey } from '../src/auth/api-keys.ts'
 import { resolvePrincipal } from '../src/auth/middleware.ts'
+import { BLOB_DIRNAME, FsBlobStore } from '../src/blobs/fs-store.ts'
+import { SingleTenantProvider } from '../src/tenancy/single-tenant.ts'
 import { emailTemplates, intakeForms, leadEvents, leads, pipelines, settings, stages, users } from '../src/db/schema.ts'
 
 interface Journal {
@@ -295,7 +297,11 @@ describe('roles (ADR-0012)', () => {
     // Confirmed at upgrade time, so an external-IdP account's keys get the full window.
     expect(owner!.confirmed!.getTime()).toBeGreaterThanOrEqual(before - 1000)
 
-    const principal = await resolvePrincipal({ db, trustProxy: false }, key)
+    const tenant = (await SingleTenantProvider.open(db, new FsBlobStore(join(dataDir, BLOB_DIRNAME)), {
+      dataDir,
+      urls: { publicBaseUrl: 'https://crm.example.com', appUrl: 'https://crm.example.com', mcpUrl: 'https://crm.example.com/mcp' },
+    })).resolve()
+    const principal = await resolvePrincipal({ tenant, trustProxy: false }, key)
     expect(principal).toMatchObject({ role: 'admin', actor: 'api_key:1' })
   })
 })

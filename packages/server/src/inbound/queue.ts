@@ -1,9 +1,14 @@
+import { linkIdentity } from '../channels/identities.ts'
 import { and, asc, desc, eq, inArray, isNull, lt } from 'drizzle-orm'
-import type { Db } from '../db/index.ts'
+import type { BlobStore } from '@philo/contracts'
+import { buffer } from 'node:stream/consumers'
+import { transaction, type Executor } from '../db/transaction.ts'
+import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
 import { heldAttachments, leadEvents, leadMessages, leads } from '../db/schema.ts'
-import { addAttachment, type AttachmentQuota } from '../leads/attachments.ts'
+import { addAttachment, streamOf, type AttachmentQuota } from '../leads/attachments.ts'
 import { MAX_MESSAGE_PAGE, toRecord, type MessageRecord } from '../messages/service.ts'
 import { err, ok, type Result } from '../result.ts'
+import { withDroppedNotice } from './mail.ts'
 
 /*
  * The review queue — ADR-0019: inbound mail that named no lead. Any user
@@ -27,13 +32,14 @@ export interface UnmatchedMessage extends MessageRecord {
 export interface HeldFile {
   filename: string
   contentType: string
-  data: Buffer
+  size: number
+  body: ReadableStream<Uint8Array>
 }
 
-function heldOf(db: Db, messageIds: number[]): Map<number, HeldAttachment[]> {
+async function heldOf(db: Executor, messageIds: number[]): Promise<Map<number, HeldAttachment[]>> {
   const byMessage = new Map<number, HeldAttachment[]>()
   if (messageIds.length === 0) return byMessage
-  const rows = db
+  const rows = await db
     .select({
       id: heldAttachments.id,
       messageId: heldAttachments.messageId,
@@ -44,22 +50,42 @@ function heldOf(db: Db, messageIds: number[]): Map<number, HeldAttachment[]> {
     .from(heldAttachments)
     .where(inArray(heldAttachments.messageId, messageIds))
     .orderBy(asc(heldAttachments.id))
-    .all()
   for (const { messageId, ...file } of rows) {
     byMessage.set(messageId, [...(byMessage.get(messageId) ?? []), file])
   }
   return byMessage
 }
 
+/** A held file's bytes, from the blob store or, before the boot move reaches it, from SQLite. */
+async function heldBody(
+  blobs: BlobStore,
+  row: { data: Buffer | null; blobKey: string | null },
+): Promise<ReadableStream<Uint8Array> | undefined> {
+  if (row.blobKey !== null) return blobs.get(row.blobKey)
+  return row.data === null ? undefined : streamOf(row.data)
+}
+
 /** A held file's bytes, for a person deciding where the message belongs. */
-export function getHeldAttachment(db: Db, messageId: number, attachmentId: number): HeldFile | undefined {
-  const [row] = db
-    .select({ filename: heldAttachments.filename, contentType: heldAttachments.contentType, data: heldAttachments.data })
+export async function getHeldAttachment(
+  ctx: PhiloTenantContext,
+  messageId: number,
+  attachmentId: number,
+): Promise<HeldFile | undefined> {
+  const { db, blobs } = ctx
+  const [row] = await db
+    .select({
+      filename: heldAttachments.filename,
+      contentType: heldAttachments.contentType,
+      size: heldAttachments.size,
+      data: heldAttachments.data,
+      blobKey: heldAttachments.blobKey,
+    })
     .from(heldAttachments)
     .where(and(eq(heldAttachments.id, attachmentId), eq(heldAttachments.messageId, messageId)))
     .limit(1)
-    .all()
-  return row
+  if (row === undefined) return undefined
+  const body = await heldBody(blobs, row)
+  return body === undefined ? undefined : { filename: row.filename, contentType: row.contentType, size: row.size, body }
 }
 
 export interface UnmatchedPage {
@@ -69,24 +95,24 @@ export interface UnmatchedPage {
 
 export type QueueError = 'invalid_query' | 'message_not_found' | 'lead_not_found' | 'invalid_lead'
 
-function suggestions(db: Db, from: string): number[] {
+async function suggestions(db: Executor, from: string): Promise<number[]> {
   if (from === '') return []
-  return db
+  return (await db
     .select({ id: leads.id })
     .from(leads)
     .where(eq(leads.email, from))
     .orderBy(desc(leads.id))
-    .limit(5)
-    .all()
+    .limit(5))
     .map((row) => row.id)
 }
 
-export function listUnmatched(db: Db, query: { limit?: unknown; before?: unknown }): Result<UnmatchedPage, QueueError> {
+export async function listUnmatched(ctx: PhiloTenantContext, query: { limit?: unknown; before?: unknown }): Promise<Result<UnmatchedPage, QueueError>> {
+  const { db } = ctx
   const limit = query.limit === undefined ? 50 : Number(query.limit)
   const before = query.before === undefined ? undefined : Number(query.before)
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_MESSAGE_PAGE) return err('invalid_query')
   if (before !== undefined && (!Number.isSafeInteger(before) || before < 1)) return err('invalid_query')
-  const rows = db
+  const rows = await db
     .select()
     .from(leadMessages)
     .where(
@@ -98,15 +124,14 @@ export function listUnmatched(db: Db, query: { limit?: unknown; before?: unknown
     )
     .orderBy(desc(leadMessages.id))
     .limit(limit + 1)
-    .all()
   const page = rows.slice(0, limit)
-  const held = heldOf(db, page.map((row) => row.id))
+  const held = await heldOf(db, page.map((row) => row.id))
+  const messages: UnmatchedMessage[] = []
+  for (const row of page) {
+    messages.push({ ...toRecord(row), suggestedLeadIds: await suggestions(db, row.fromAddr), attachments: held.get(row.id) ?? [] })
+  }
   return ok({
-    messages: page.map((row) => ({
-      ...toRecord(row),
-      suggestedLeadIds: suggestions(db, row.fromAddr),
-      attachments: held.get(row.id) ?? [],
-    })),
+    messages,
     nextBefore: rows.length > limit ? page[page.length - 1]!.id : null,
   })
 }
@@ -117,79 +142,91 @@ export function listUnmatched(db: Db, query: { limit?: unknown; before?: unknown
  * assigner's hand. Held attachments then become lead attachments under the
  * usual limits; one that no longer fits is named in the message.
  */
-export function assignUnmatched(
-  db: Db,
+export async function assignUnmatched(
+  ctx: PhiloTenantContext,
   messageId: number,
   rawLeadId: unknown,
   actor: string,
   quota: AttachmentQuota,
-): Result<MessageRecord, QueueError> {
+): Promise<Result<MessageRecord, QueueError>> {
+  const { db, blobs } = ctx
   const leadId = typeof rawLeadId === 'number' ? rawLeadId : Number.NaN
   if (!Number.isSafeInteger(leadId) || leadId < 1) return err('invalid_lead')
-  const assigned = db.transaction((tx) => {
-    const [row] = tx
+  // Read before the held rows go: once they do, their bytes are queued for deletion.
+  const heldRows = await db
+    .select({
+      filename: heldAttachments.filename,
+      contentType: heldAttachments.contentType,
+      data: heldAttachments.data,
+      blobKey: heldAttachments.blobKey,
+    })
+    .from(heldAttachments)
+    .where(eq(heldAttachments.messageId, messageId))
+    .orderBy(asc(heldAttachments.id))
+  const files: { filename: string; contentType: string; data: Buffer }[] = []
+  for (const row of heldRows) {
+    const body = await heldBody(blobs, row)
+    if (body !== undefined) files.push({ filename: row.filename, contentType: row.contentType, data: await buffer(body) })
+  }
+  const assigned = await transaction(ctx, async (tx) => {
+    const [row] = await tx
       .select()
       .from(leadMessages)
       .where(and(eq(leadMessages.id, messageId), eq(leadMessages.status, 'unmatched')))
       .limit(1)
-      .all()
     if (row === undefined) return err('message_not_found')
-    const [lead] = tx
+    const [lead] = await tx
       .select({ createdAt: leads.createdAt, lastReplyAt: leads.lastReplyAt })
       .from(leads)
       .where(eq(leads.id, leadId))
       .limit(1)
-      .all()
     if (lead === undefined) return err('lead_not_found')
     const now = new Date()
     let sentAt = row.sentAt ?? row.createdAt
     if (sentAt < lead.createdAt) sentAt = lead.createdAt
     if (sentAt > now) sentAt = now
-    const [updated] = tx
+    const [updated] = await tx
       .update(leadMessages)
       .set({ leadId, status: 'received', sentAt })
       .where(eq(leadMessages.id, messageId))
       .returning()
-      .all()
-    tx.insert(leadEvents)
+    await tx.insert(leadEvents)
       .values({
         leadId,
         type: 'message_received',
         payload: JSON.stringify({ messageId, direction: 'in', kind: row.kind, assigned: true }),
         actor,
       })
-      .run()
     if (!row.auto && (lead.lastReplyAt === null || lead.lastReplyAt < sentAt)) {
-      tx.update(leads).set({ lastReplyAt: sentAt }).where(eq(leads.id, leadId)).run()
+      await tx.update(leads).set({ lastReplyAt: sentAt }).where(eq(leads.id, leadId))
     }
+    // A chat filed by a person: the sender is now this lead on that channel — ADR-0034.
+    if (row.channel !== 'email') await linkIdentity(tx, leadId, row.channel, row.fromAddr)
     // Out of the held table in the same write, so they stop counting there
     // before they are counted on the lead.
-    const files = tx
-      .select({ filename: heldAttachments.filename, contentType: heldAttachments.contentType, data: heldAttachments.data })
-      .from(heldAttachments)
-      .where(eq(heldAttachments.messageId, messageId))
-      .orderBy(asc(heldAttachments.id))
-      .all()
-    tx.delete(heldAttachments).where(eq(heldAttachments.messageId, messageId)).run()
-    return ok({ row: updated!, files })
+    await tx.delete(heldAttachments).where(eq(heldAttachments.messageId, messageId))
+    return ok({ row: updated! })
   })
   if (!assigned.ok) return assigned
-  const { row, files } = assigned.value
-  const dropped = files
-    .filter((file) => !addAttachment(db, leadId, { filename: file.filename, contentType: file.contentType, data: file.data }, actor, quota).ok)
-    .map((file) => file.filename)
+  const { row } = assigned.value
+  const dropped: string[] = []
+  for (const file of files) {
+    const added = await addAttachment(ctx, leadId, file, actor, quota)
+    if (!added.ok) dropped.push(file.filename)
+  }
   if (dropped.length === 0) return ok(toRecord(row))
-  const bodyText = `${row.bodyText}\n\n[Philo did not keep ${dropped.length === 1 ? 'an attachment' : `${dropped.length} attachments`} (over the size or storage limit): ${dropped.join(', ')}]`
-  db.update(leadMessages).set({ bodyText }).where(eq(leadMessages.id, messageId)).run()
+  const bodyText = withDroppedNotice(row.bodyText, dropped)
+  await db.update(leadMessages).set({ bodyText }).where(eq(leadMessages.id, messageId))
   return ok(toRecord({ ...row, bodyText }))
 }
 
 /** Gone for good. Only a queued message: one on a lead goes with the lead. */
-export function discardUnmatched(db: Db, messageId: number): boolean {
+export async function discardUnmatched(ctx: PhiloTenantContext, messageId: number): Promise<boolean> {
+  const { db } = ctx
   return (
-    db
+    (await db
       .delete(leadMessages)
       .where(and(eq(leadMessages.id, messageId), eq(leadMessages.status, 'unmatched')))
-      .run().changes > 0
+      .returning({ id: leadMessages.id })).length > 0
   )
 }

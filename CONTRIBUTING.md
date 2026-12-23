@@ -16,10 +16,19 @@ chooses to keep lives in a lead's free-form `details`
 operator defines for a funnel
 ([ADR-0014](docs/adr/0014-typed-fields-checklists-stage-timers.md)).
 
+## License of contributions
+
+Philo is licensed under the [AGPL-3.0](LICENSE) with the
+[Philo Module Exception](LICENSE-EXCEPTION.md), an additional permission under
+section 7 of the AGPL. By contributing, you license your contribution under
+those same terms: the AGPL together with that exception. You keep the
+copyright in your contribution; there is no contributor license agreement.
+
 ## Developer Certificate of Origin (DCO)
 
 All commits must be signed off. Signing off certifies that you wrote the patch
-or otherwise have the right to submit it under the project's license, per the
+or otherwise have the right to submit it under the project's license (the AGPL
+with the Philo Module Exception), per the
 [Developer Certificate of Origin](https://developercertificate.org/).
 
 Add a sign-off to each commit:
@@ -68,7 +77,8 @@ The container is built from the repo root and keeps all state in one volume:
 
 ## Database changes
 
-The schema is Drizzle, in `packages/server/src/db/schema.ts`. Migrations are plain SQL
+The schema is Drizzle, in `packages/server/src/db/sqlite/schema.ts` (`src/db/schema.ts`,
+which services import, picks it or the Postgres one). Migrations are plain SQL
 in `packages/server/drizzle/`, generated from the schema and committed — the server
 applies them at startup and never generates anything at runtime. After editing
 the schema:
@@ -76,7 +86,27 @@ the schema:
     npm run db:generate -- --name=short_description
 
 Commit the generated `.sql` file and the `meta/` update together with the
-schema change. **Never edit a migration that has already shipped** — an
+schema change.
+
+Postgres (ADR-0027) has its own schema module, `src/db/pg/schema.ts`, and its
+own migrations in `packages/server/drizzle-pg/`. Make the same change there and
+run
+
+    npm run db:generate:pg -- --name=short_description
+
+`test/pg-schema.test.ts` fails until both modules describe the same tables,
+columns, indexes, keys and checks. Lead search on Postgres is a generated
+`tsvector` column (`drizzle-pg/0001_search_triggers_defaults.sql`), so a
+change to what search covers goes in both places too.
+
+The suites run on SQLite by default. To run them on Postgres too, as CI
+does, point them at a server whose role can create databases:
+
+    PHILO_DB=postgres PHILO_TEST_DATABASE_URL=postgres://postgres@localhost:5432/postgres npm test -w @philo/server
+
+Each test gets a database of its own, copied from a template migrated once
+per run. SQL that differs between the two goes in `src/db/dialect.ts`
+(ADR-0028). **Never edit a migration that has already shipped** — an
 installed instance has recorded it as applied and will not re-run it; correct
 it with a new migration instead.
 
@@ -107,6 +137,15 @@ migration that gets either half wrong fails the suite.
 The option lives in the table's own config, so it goes with the table, and
 without it a deleted lead stays readable in the index's old segments. The same
 test checks it.
+
+## Translations
+
+Philo's own words live in `apps/web/src/i18n/` (ADR-0040). To add a language,
+copy `es.ts` to a file named for its code, translate what you can (a key left
+out shows in English), and list it in `LANGUAGE_NAMES` there and in
+`packages/server/src/i18n/languages.ts` and the SDK's `Language` type. To fix a
+translation, edit the catalog; never translate what an operator typed. New
+words on a translated screen go in `en.ts` first.
 
 ## Architecture decisions
 

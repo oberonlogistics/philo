@@ -1,10 +1,14 @@
+import { translate, type TranslationKey } from './i18n/index.ts'
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
 import {
   apiErrorMessage,
   approveDraft,
   discardMessage,
+  draftAiReply,
+  fetchAiEnabled,
   fetchLeadMessages,
   importLeadEmail,
+  saveAndApproveDraft,
   updateDraft,
   sendLeadMessage,
   MAX_MESSAGE_BODY_LENGTH,
@@ -12,16 +16,18 @@ import {
   type LeadMessage,
 } from './api.ts'
 import { PreviewFrame } from './EmailTemplates.tsx'
-import { actorLabel, formatDateTime, sensitiveNotice } from './format.ts'
-import { useResource } from './useResource.ts'
+import { aiRequestMessage } from './LeadBrief.tsx'
+import { actorLabel, channelName, formatDateTime, sensitiveNotice } from './format.ts'
+import { LeadChats } from './LeadChats.tsx'
+import { useRefreshOn, useResource } from './useResource.ts'
 
-const STATUS_LABELS: Record<LeadMessage['status'], string> = {
-  draft: 'Waiting for approval',
-  queued: 'Sending…',
-  sent: 'Sent',
-  failed: 'Not sent',
-  received: 'Received',
-  unmatched: 'Waiting to be filed',
+const STATUS_LABELS: Record<LeadMessage['status'], TranslationKey<'messages'>> = {
+  draft: 'stDraft',
+  queued: 'stQueued',
+  sent: 'stSent',
+  failed: 'stFailed',
+  received: 'stReceived',
+  unmatched: 'stUnmatched',
 }
 
 /** How soon a queued message is looked at again, while one is on screen. */
@@ -51,21 +57,42 @@ export function LeadMessagesPanel({ leadId, email, version, currentUserId, peopl
   const [error, setError] = useState<unknown>(undefined)
   const [open, setOpen] = useState<number | undefined>(undefined)
   const [notice, setNotice] = useState<string | undefined>(undefined)
+  const [chatVersion, setChatVersion] = useState(0)
 
   const { refresh } = thread
-  useEffect(() => {
-    if (version > 0) refresh()
-  }, [version, refresh])
+  const loadAi = useCallback((signal: AbortSignal) => fetchAiEnabled(signal), [])
+  const ai = useResource(loadAi)
+  const [instruction, setInstruction] = useState('')
+  const [aiError, setAiError] = useState<unknown>(undefined)
+
+  /** ADR-0033: the model's reply goes to the approval queue, never straight out. */
+  async function handleAiDraft() {
+    if (busy) return
+    setBusy(true)
+    setAiError(undefined)
+    setNotice(undefined)
+    try {
+      await draftAiReply(leadId, instruction)
+      setInstruction('')
+      setNotice(translate('messages', 'aiDraftSaved'))
+      refresh()
+    } catch (caught) {
+      setAiError(caught)
+    } finally {
+      setBusy(false)
+    }
+  }
+  useRefreshOn(version, refresh)
 
   const data = thread.data
   const messages = data?.messages ?? []
   const pending = messages.some((message) => message.status === 'queued')
-  // A queued message settles within a moment; look again until it has.
+  // A queued message settles within a moment; look again until it has, a failed look included.
   useEffect(() => {
     if (!pending) return
     const timer = setTimeout(refresh, RECHECK_MS)
     return () => clearTimeout(timer)
-  }, [pending, data, refresh])
+  }, [pending, data, thread.error, refresh])
 
   /** A .eml from the person's mail client, filed with its own date — roadmap 5.5. */
   async function handleImport(event: ChangeEvent<HTMLInputElement>) {
@@ -80,8 +107,14 @@ export function LeadMessagesPanel({ leadId, email, version, currentUserId, peopl
       const count = result.messages.length
       setNotice(
         count === 0
-          ? 'That email is already on this lead.'
-          : `Imported ${count === 1 ? 'an email' : `${count} emails`}${result.dropped.length > 0 ? `; ${result.dropped.length} attachment(s) did not fit` : ''}.`,
+          ? translate('messages', 'alreadyHere')
+          : translate('messages', 'imported', {
+              what: translate('messages', 'importedCount', { count }),
+              dropped:
+                result.dropped.length > 0
+                  ? translate('messages', 'droppedFit', { count: result.dropped.length })
+                  : '',
+            }),
       )
       refresh()
     } catch (caught) {
@@ -104,7 +137,7 @@ export function LeadMessagesPanel({ leadId, email, version, currentUserId, peopl
       setSubject('')
       setBody('')
       // This funnel holds email for approval — ADR-0019.
-      if (stored.status === 'draft') setNotice('Saved as a draft: it goes once someone approves it below.')
+      if (stored.status === 'draft') setNotice(translate('messages', 'savedDraft'))
       refresh()
     } catch (caught) {
       setError(caught)
@@ -115,17 +148,17 @@ export function LeadMessagesPanel({ leadId, email, version, currentUserId, peopl
 
   return (
     <div className="panel lead-messages">
-      <h2>Email</h2>
+      <h2>{translate('messages', 'email')}</h2>
       {email === null ? (
-        <p className="hint">This lead has no email address to write to.</p>
+        <p className="hint">{translate('messages', 'noAddress')}</p>
       ) : (
-        <form className="message-form" aria-label="Write an email" onSubmit={handleSend}>
+        <form className="message-form" aria-label={translate('messages', 'write')} onSubmit={handleSend}>
           <p className="hint">
-            To <strong>{email}</strong>, from the funnel&apos;s sender. Replies go to its reply-to address. Once
-            sent it cannot be taken back.
+            {translate('messages', 'to')} <strong>{email}</strong>
+            {translate('messages', 'toNote')}
           </p>
           <label className="field">
-            <span className="field-label">Subject</span>
+            <span className="field-label">{translate('messages', 'subject')}</span>
             <input
               value={subject}
               maxLength={MAX_MESSAGE_SUBJECT_LENGTH}
@@ -133,7 +166,7 @@ export function LeadMessagesPanel({ leadId, email, version, currentUserId, peopl
             />
           </label>
           <label className="field">
-            <span className="field-label">Message</span>
+            <span className="field-label">{translate('messages', 'message')}</span>
             <textarea
               value={body}
               rows={6}
@@ -153,18 +186,47 @@ export function LeadMessagesPanel({ leadId, email, version, currentUserId, peopl
           )}
           <div className="settings-actions">
             <button type="submit" disabled={busy || subject.trim() === '' || body.trim() === ''}>
-              {busy ? 'Sending…' : 'Send email'}
+              {busy ? translate('messages', 'sending') : translate('messages', 'send')}
             </button>
           </div>
+          {ai.data === true && (
+            <div className="ai-draft">
+              <label className="field">
+                <span className="field-label">{translate('messages', 'aiAsk')}</span>
+                <input
+                  value={instruction}
+                  maxLength={500}
+                  placeholder={translate('messages', 'aiPlaceholder')}
+                  onChange={(event) => setInstruction(event.target.value)}
+                />
+              </label>
+              <button type="button" className="secondary" disabled={busy} onClick={() => void handleAiDraft()}>
+                {translate('messages', 'draftAi')}
+              </button>
+              {aiError !== undefined && (
+                <p className="notice notice-error" role="alert">
+                  {aiRequestMessage(aiError)}
+                </p>
+              )}
+            </div>
+          )}
         </form>
       )}
 
+      <LeadChats
+        leadId={leadId}
+        version={version + chatVersion}
+        onSent={() => {
+          setChatVersion((current) => current + 1)
+          refresh()
+        }}
+      />
+
       <label className="field import-email">
-        <span className="field-label">Import an email (.eml)</span>
+        <span className="field-label">{translate('messages', 'importEml')}</span>
         <input type="file" accept=".eml,message/rfc822" disabled={busy} onChange={(event) => void handleImport(event)} />
         <span className="hint">
-          Save an email from your mail client as a file and add it here, or forward it to this lead&apos;s reply
-          address. It keeps its own date.
+          {translate('messages', 'importHint')}
         </span>
       </label>
       {email === null && error !== undefined && (
@@ -183,7 +245,7 @@ export function LeadMessagesPanel({ leadId, email, version, currentUserId, peopl
           {apiErrorMessage(thread.error)}
         </p>
       ) : messages.length === 0 ? (
-        thread.data === undefined ? null : <p className="empty">No emails yet.</p>
+        thread.data === undefined ? null : <p className="empty">{translate('messages', 'none')}</p>
       ) : (
         <ol className="message-list">
           {messages.map((message) => (
@@ -194,13 +256,25 @@ export function LeadMessagesPanel({ leadId, email, version, currentUserId, peopl
                 aria-expanded={open === message.id}
                 onClick={() => setOpen(open === message.id ? undefined : message.id)}
               >
-                <span className="message-subject">{message.subject === '' ? '(no subject)' : message.subject}</span>
+                <span className="message-subject">
+                  {message.channel !== 'email'
+                    ? translate('messages', 'channelMessage', { channel: channelLabel(message.channel) })
+                    : message.subject === ''
+                      ? translate('messages', 'noSubject')
+                      : message.subject}
+                </span>
                 <span className="muted">
                   {message.kind === 'imported'
-                    ? `Imported · ${message.direction === 'in' ? 'from' : 'sent by'} ${message.from || 'unknown sender'}`
+                    ? translate('messages', message.direction === 'in' ? 'importedFrom' : 'importedSentBy', {
+                        from: message.from || translate('messages', 'unknownSender'),
+                      })
                     : message.direction === 'in'
-                      ? `${message.auto ? 'Automatic reply' : 'Reply'} from ${message.from}`
-                      : `${STATUS_LABELS[message.status]} · ${actorLabel(message.actor, currentUserId, people)}`}{' '}
+                      ? translate('messages', message.auto ? 'autoReplyFrom' : 'replyFrom', { from: message.from })
+                      : `${translate('messages', STATUS_LABELS[message.status])} · ${actorLabel(
+                          message.actor,
+                          currentUserId,
+                          people,
+                        )}`}{' '}
                   · {formatDateTime(message.sentAt ?? message.createdAt)}
                 </span>
               </button>
@@ -209,17 +283,16 @@ export function LeadMessagesPanel({ leadId, email, version, currentUserId, peopl
               )}
               {message.flags.includes('unverified') && (
                 <p className="notice notice-warn">
-                  The sender's domain did not vouch for this email (DMARC), so it may not be from who it says.
+                  {translate('messages', 'dmarc')}
                 </p>
               )}
               {message.flags.includes('unsplit') && (
                 <p className="hint">
-                  Forwarded to Philo, but its messages could not be told apart, so it is kept whole and does not move
-                  the lead&apos;s contact or reply times.
+                  {translate('messages', 'forwardWhole')}
                 </p>
               )}
               {message.status === 'failed' && message.lastError !== null && (
-                <p className="notice notice-error">Gave up after {message.attempts} attempts: {message.lastError}</p>
+                <p className="notice notice-error">{translate('messages', 'gaveUp', { count: message.attempts, error: message.lastError ?? '' })}</p>
               )}
               {message.status === 'draft' ? (
                 <DraftControls message={message} onChanged={refresh} />
@@ -227,7 +300,7 @@ export function LeadMessagesPanel({ leadId, email, version, currentUserId, peopl
                 (message.bodyHtml === null ? (
                   <p className="message-body">{message.bodyText}</p>
                 ) : (
-                  <PreviewFrame html={message.bodyHtml} title={`${message.subject} email`} />
+                  <PreviewFrame html={message.bodyHtml} title={translate('messages', 'previewTitle', { subject: message.subject })} />
                 ))}
             </li>
           ))}
@@ -269,28 +342,30 @@ export function DraftControls({ message, onChanged }: DraftControlsProps) {
   return (
     <form
       className="message-form"
-      aria-label={`Draft “${message.subject}”`}
+      aria-label={translate('messages', 'draftNamed', { subject: message.subject })}
       onSubmit={(event) => {
         event.preventDefault()
-        void act(async () => {
-          if (changed) await updateDraft(message.id, body === message.bodyText ? { subject } : { subject, body })
-          await approveDraft(message.id)
-        })
+        void act(() =>
+          changed
+            ? saveAndApproveDraft(message, body === message.bodyText ? { subject } : { subject, body })
+            : approveDraft(message.id, message.draftHash ?? ''),
+        )
       }}
     >
       <p className="hint">
-        To <strong>{message.to}</strong>. {message.bodyHtml === null ? '' : 'Editing turns the formatted email into plain text. '}
-        Approving sends it, and it cannot be taken back.
+        {translate('messages', 'draftTo')} <strong>{message.to}</strong>.{' '}
+        {message.bodyHtml === null ? '' : `${translate('messages', 'editingPlain')} `}
+        {translate('messages', 'approvingSends')}
       </p>
       <label className="field">
-        <span className="field-label">Subject</span>
+        <span className="field-label">{translate('messages', 'subject')}</span>
         <input value={subject} maxLength={MAX_MESSAGE_SUBJECT_LENGTH} onChange={(event) => setSubject(event.target.value)} />
       </label>
       {message.bodyHtml !== null && body === message.bodyText ? (
-        <PreviewFrame html={message.bodyHtml} title={`${message.subject} email`} />
+        <PreviewFrame html={message.bodyHtml} title={translate('messages', 'previewTitle', { subject: message.subject })} />
       ) : null}
       <label className="field">
-        <span className="field-label">Message</span>
+        <span className="field-label">{translate('messages', 'message')}</span>
         <textarea value={body} rows={6} maxLength={MAX_MESSAGE_BODY_LENGTH} onChange={(event) => setBody(event.target.value)} />
       </label>
       {error !== undefined && (
@@ -300,19 +375,25 @@ export function DraftControls({ message, onChanged }: DraftControlsProps) {
       )}
       <div className="settings-actions">
         <button type="submit" disabled={busy || subject.trim() === '' || body.trim() === ''}>
-          Approve and send
+          {translate('messages', 'approve')}
         </button>
         <button
           type="button"
           disabled={busy || !changed}
           onClick={() => void act(() => updateDraft(message.id, body === message.bodyText ? { subject } : { subject, body }))}
         >
-          Save draft
+          {translate('messages', 'saveDraft')}
         </button>
         <button type="button" disabled={busy} onClick={() => void act(() => discardMessage(message.id))}>
-          Discard draft
+          {translate('messages', 'discard')}
         </button>
       </div>
     </form>
   )
+}
+
+/** `Telegram message`, not `telegram message`. */
+function channelLabel(channel: string): string {
+  const name = channelName(channel)
+  return name.charAt(0).toUpperCase() + name.slice(1)
 }

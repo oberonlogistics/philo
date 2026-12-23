@@ -10,8 +10,8 @@
  * persist, and a lead that arrives while no tab is open still gets its email.
  */
 
-import type { Db } from '../db/index.ts'
-import { getLead } from '../leads/service.ts'
+import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
+import { findLead } from '../leads/service.ts'
 import type { LeadCreatedHook } from '../notify.ts'
 import type { Context } from 'hono'
 import type { AuthEnv } from '../auth/middleware.ts'
@@ -54,18 +54,16 @@ export class LiveFeed {
 }
 
 export interface LiveHookDeps {
-  db: Db
-  appUrl: string
-  feed: LiveFeed
+  tenant: PhiloTenantContext
 }
 
 /** What `AppOptions.onLeadCreated` is wired to beside email and push — see boot.ts. */
 export function createLiveLeadHook(deps: LiveHookDeps): LeadCreatedHook {
-  return (created) => {
+  return async (created) => {
     if (created.isSpam) return
-    const lead = getLead(deps.db, created.id)
+    const lead = await findLead(deps.tenant.db, created.id)
     if (lead === undefined || lead.isSpam) return
-    deps.feed.publish(buildLeadNotification(lead, deps.appUrl).notification)
+    deps.tenant.live.publish(buildLeadNotification(lead, deps.tenant.urls.appUrl).notification)
   }
 }
 

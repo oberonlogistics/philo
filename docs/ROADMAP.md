@@ -6,7 +6,8 @@
 This is the order the team builds in. Each phase starts with its design step:
 an ADR, an ADR amendment, or a DESIGN.md change. No code lands for a phase
 until that step is merged. The design rules in [AGENTS.md](../AGENTS.md) still
-govern every item: design first, single-tenant, and the scope guardrail.
+govern every item: design first, a single-tenant build with tenancy as a
+provider (ADR-0027), and the scope guardrail.
 
 The order comes from a comparison of Philo with general-purpose CRMs and with
 hiring platforms. Philo is already strong on intake, agent access and erasure.
@@ -45,10 +46,21 @@ flowchart LR
   P10 -.-> P2
   P8["8. Repeat-applicant hint"]
   P9["9. CSV import/export"]
+  P10 --> P11["11. Philo-hosted forms"]
+  P12["12. AI layer"]
+  P5 --> P13["13. Communication channels"]
+  P13 --> P14["14. Follow-up sequences"]
+  P4 --> P15["15. Booking links"]
+  P10 --> P16["16. First-party site activity"]
+  P13 --> P17["17. Live chat and the desk"]
+  P16 --> P17
+  P12 -.-> P17
+  P18["18. Operator tooling"]
+  P17 --> P19["19. Lead portal"]
 ```
 
 Solid arrows are hard dependencies and dotted arrows are optional ones. Phases
-8 and 9 depend on nothing and can fill gaps at any time. Phase 10 depends on
+8, 9 and 18 depend on nothing and can fill gaps at any time. Phase 10 depends on
 nothing either, but it is placed beside phase 2 because funnel reports
 (phase 7) need it to break leads down by source and campaign.
 
@@ -127,7 +139,8 @@ intake has none of this as data Philo understands:
   (A lead from a Meta lead form still carries its `lead_id`.)
 
 Philo records what the website hands over at submission. It sets no cookies
-and does not follow visitors around a site.
+and does not follow visitors around a site. (Phase 16 adds first-party site
+activity on top of this.)
 
 - [x] 10.0 [ADR-0018](adr/0018-lead-attribution.md), lead attribution,
       amending ADR-0015 (#124). A fixed `attribution` record per lead, first
@@ -216,7 +229,8 @@ Slices are ordered so that each one is useful alone. D1 and D2 were decided on
       (`<token>@<reply domain>`) (#138); review-queue mail keeps its attachments
 - [x] 5.6 Flag inbound content that looks sensitive, in the form D1 settles
       (flag only, no new permissions) (#139)
-- [ ] SMS: its own ADR, honoring opt-outs only (D2). Not scheduled.
+- [ ] SMS: moved to phase 13. SMS becomes a channel driver, sold as a hosted
+      module, and still honors opt-outs only (D2).
 
 ## Phase 6: saved views and a close reason
 
@@ -239,7 +253,7 @@ Depends on phase 1, which provides the filters.
 Depends on 1.1. Phases 6 and 10 are optional: close reasons and attribution
 make the reports richer.
 
-- [ ] 7.0 New ADR. It should decide:
+- [x] 7.0 New ADR. It should decide:
   - the metric definitions: conversion between stages, median time in
     stage, new leads by week, and moves made by rules versus by people
   - breakdowns by intake form and, once phase 10 has landed, by UTM source,
@@ -249,28 +263,186 @@ make the reports richer.
     stored aggregates
   - how the report states that deleted leads are not counted. Erasure
     removes their events, so the report says so instead of keeping tombstones.
-- [ ] 7.1 Report endpoints, SDK and an MCP `funnel_report` tool
-- [ ] 7.2 PWA reports page
+- [x] 7.1 Report endpoints, SDK and an MCP `funnel_report` tool
+- [x] 7.2 PWA reports page
 
 ## Phase 8: repeat-applicant hint (any time)
 
-- [ ] 8.0 A DESIGN.md change that lifts the deferral. It should say:
+- [x] 8.0 A DESIGN.md change that lifts the deferral. It should say:
   - matches are exact email or phone matches against existing leads only
   - the hint alerts and never merges
   - a reapplicant is still a new lead
-- [ ] 8.1 Related leads on `get_lead` (REST, SDK, MCP) and a banner in the PWA
+- [x] 8.1 Related leads on `get_lead` (REST, SDK, MCP) and a banner in the PWA
 
 ## Phase 9: CSV import and export (any time)
 
-- [ ] 9.0 A DESIGN.md change. It should say:
+- [x] 9.0 A DESIGN.md change. It should say:
   - import goes through `createLead`, marked as entered, so it sends no
     email
   - the column mapping reuses intake keys
   - the limits on size and row count
   - export is open to any user, as reads are, and the docs say that an
     exported file is out of erasure's reach, as a webhook receiver's copy is
-- [ ] 9.1 Export
-- [ ] 9.2 Import
+- [x] 9.1 Export
+- [x] 9.2 Import
+
+## Open core and hosted modules (phases 11 to 19)
+
+Phases 11 to 19 come from the frontier-features review of 2026-12-21, which
+compared Philo with the CRMs leading the market. They run after phases 7, 9
+and 8, in the order below.
+
+Each phase is split the same way:
+
+- **Core (this repository)**: every feature, built on open standards (SMTP,
+  ICS, CalDAV, webhooks, MCP, an OpenAI-compatible model endpoint,
+  S3-compatible storage). A self-hoster can run a whole funnel with no paid
+  module.
+- **Hosted modules (private repository)**: connections to named vendors that
+  cost money, need an approved OAuth app or partner agreement, or need
+  someone to keep them working. Each one plugs into an interface the core
+  publishes in [MODULE-INTERFACES.md](MODULE-INTERFACES.md) under the module
+  exception (ADR-0026), so self-hosters can still write their own.
+
+A driver or adapter that starts as a hosted module may be opened later, once
+it is simple to run. The Meta and Google Ads conversion adapters (phase 2)
+stay in the core; later ad platforms are hosted modules.
+
+## Phase 11: forms served by Philo
+
+Depends on 1.2 (typed fields) and phase 10. Intake today needs the operator's
+own website to post a form.
+
+- [x] 11.0 New ADR: a form built from a funnel's typed fields, served as a
+      public page and as an embed; conditional questions; file uploads into
+      attachments; spam protection with no captcha vendor; attribution
+      capture built in
+- [x] 11.1 Form definitions in the service, REST, SDK and MCP
+- [x] 11.2 Public form page and embed
+- [x] 11.3 PWA form builder
+
+## Phase 12: AI layer
+
+Depends on nothing; better after phase 7. The core talks to any
+OpenAI-compatible endpoint, so a self-hoster can run a local model or bring a
+key. Everything it does is a proposal a person accepts (ADR-0007, ADR-0019's
+approve-before-send).
+
+- [x] 12.0 New ADR: the model-provider interface, per-instance settings,
+      what is sent to the model and what never is, limits and logging
+- [x] 12.1 Lead brief at the top of the lead page
+- [x] 12.2 Reply drafts into the approval queue
+- [x] 12.3 Suggested field values pulled from inbound messages
+- [x] 12.4 Plain-language search compiled to ADR-0022 syntax, shown as chips
+- [x] 12.5 Suggested next step after a contact
+- [x] 12.6 A deployment setting that locks AI off (`PHILO_AI=off`)
+
+Hosted: managed AI with no keys and usage included.
+
+## Phase 13: communication channels
+
+Depends on phase 5. Messaging becomes one conversation per lead across
+channels, each served by a driver that sends, receives and reports delivery.
+Drafts, the unfiled queue, reply alerts, sensitive-content flags and erasure
+then work on every channel.
+
+- [x] 13.0 New ADR amending ADR-0019: the driver interface (identity per
+      channel, who may speak first, reply windows and templates, opt-outs,
+      capabilities), messages gain a channel
+- [x] 13.1 Send queue and inbound filing made channel-aware (email keeps its
+      own path, ADR-0034), with no visible change
+- [x] 13.2 Telegram driver (open Bot API, no approval), started by a link
+      that carries the lead's reply token
+- [x] 13.3 Generic webhook driver, so a self-hoster can bridge any gateway
+
+Hosted: SMS and MMS (A2P 10DLC registration handled), WhatsApp, Messenger and
+Instagram drivers.
+
+## Phase 14: follow-up sequences
+
+Depends on phase 13. Bounded, so it is not the general automation engine ruled
+out below: one cadence per stage, previewed like rules.
+
+- [x] 14.0 New ADR: steps and delays, stop on reply, stage change or
+      opt-out, business hours, optional approval per step (ADR-0035)
+- [x] 14.1 Service, REST, SDK and MCP
+- [x] 14.2 PWA sequence editor and per-lead status
+
+## Phase 15: booking links
+
+Depends on phase 4.
+
+- [x] 15.0 New ADR: availability in Philo, booking pages, ICS invites by
+      email, CalDAV free/busy; a booking sets the next step and may move
+      the stage (ADR-0036)
+- [x] 15.1 Service and booking page
+- [x] 15.2 PWA availability settings and bookings on the lead
+- [x] 15.3 CalDAV free/busy
+
+Hosted: two-way Google and Microsoft calendar and mail sync, meeting links.
+
+## Phase 16: first-party website activity
+
+Depends on phase 10. Supersedes the part of ADR-0018 that ruled out Philo's
+own tracking (decided 2026-12-21).
+
+- [x] 16.0 New ADR (ADR-0037): one Philo-served script that also carries the
+      attribution snippet and the chat widget; a first-party visitor id;
+      page views per visit; joining visits to a lead on form, chat or a
+      tracked email link; Global Privacy Control and Do Not Track honored; a
+      consent hook; anonymous visits deleted after a set period; erasure
+      removes a lead's visits
+- [x] 16.1 Script, collection endpoint and storage
+- [x] 16.2 Visits on the lead timeline and "back on site" alerts
+- [x] 16.3 Visit conditions in rules and sequences
+- [x] 16.4 Multi-touch breakdowns in funnel reports
+
+Hosted: company identification from IP, enrichment, tracking across domains.
+
+## Phase 17: live chat and the desk
+
+Depends on phases 13 and 16. Phase 12 is optional: it adds the AI first
+responder.
+
+- [x] 17.0 New ADR (ADR-0038): web chat as a channel driver; anonymous conversations
+      that expire until a visitor gives contact details; the desk; a claim on
+      a conversation, not an owner on the lead (ADR-0012 stands); a
+      per-channel answer policy: AI live, AI draft, or people only
+- [x] 17.1 Web chat driver and widget
+- [x] 17.2 PWA desk: open conversations on every channel, presence, typing,
+      saved replies, notes, alerts
+- [x] 17.3 AI first responder with hand-off to a person
+
+Hosted: managed AI agent trained on the site and past chats, voice and video,
+analytics across sites, an AI voice agent that pre-screens new leads by phone.
+
+## Phase 18: operator tooling (any time)
+
+- [x] 18.1 Scheduled backups to disk or S3-compatible storage, and a tested
+      restore command
+- [x] 18.2 Upgrade check that runs migrations safely, and a health page
+- [x] 18.3 Passkeys and TOTP
+- [x] 18.4 Audit log of admin and settings changes
+- [x] 18.5 Translations (ADR-0040): PWA screens, pages leads see, sign-in pages and the daily digest, in English and Spanish
+
+Hosted: SSO and SCIM, point-in-time restore, custom domains.
+
+## Phase 19: lead portal (later)
+
+Depends on phase 17. A magic link where a lead sees their status, answers
+missing questions, uploads requested files, or reschedules. No
+compliance-mandated forms.
+
+- [x] 19.0 ADR-0041
+- [x] 19.1 Portal (ADR-0041; 19.1a links, status page and settings done; 19.1b requests and answers done; 19.1c meetings and chat done)
+
+## Hosted modules with no core phase
+
+These live only in the private repository, on interfaces the phases above
+publish: job-board and lead-ad connectors (lead-source interface); TikTok,
+LinkedIn, Microsoft and Snap conversion adapters (ADR-0015); Slack and Teams
+alerts, listed Zapier and Make apps, e-signature; email and phone
+verification and a managed sending domain; the background-check module.
 
 ## Open decisions
 
@@ -287,14 +459,15 @@ it.
 These are left out on purpose. Revisit one only with a new ADR.
 
 - Background checks, verification services, and rule conditions that read
-  them. The guardrail rules these out permanently.
+  them. The guardrail rules these out of this repository permanently; a
+  deployer may build one as a separate module (ADR-0027).
 - Built-in applicant scoring on driving history or similar records. An
   operator's agent can score through MCP into the operator's own fields.
 - Lead owners and assignment routing, until a team needs them (ADR-0012).
 - A general automation engine. Rules grow one previewed condition at a time
   (ADR-0014).
-- Multi-touch attribution models, visitor tracking, and cookies or pixels set
-  by Philo. Philo records where a lead came from at submission (phase 10);
-  analytics tools own the visitor's path.
+- Third-party trackers and pixels in Philo's own script. First-party site
+  activity is phase 16; company identification and enrichment are hosted
+  modules.
 - Separate contact, company and deal objects, until the sales use case needs
   one person with several deals (ADR-0003).

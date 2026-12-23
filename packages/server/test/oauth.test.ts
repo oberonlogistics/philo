@@ -18,8 +18,8 @@ import {
   type TestApp,
 } from './support/app.ts'
 
-afterEach(() => {
-  cleanupTestApps()
+afterEach(async () => {
+  await cleanupTestApps()
 })
 
 const REDIRECT_URI = 'https://claude.example.com/api/mcp/auth_callback'
@@ -155,7 +155,7 @@ function apiGet(token: string): RequestInit {
 
 describe('oauth discovery', () => {
   it('advertises the authorization server at the RFC 8414 path', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const res = await testApp.app.request('/.well-known/oauth-authorization-server')
 
     expect(res.status).toBe(200)
@@ -172,7 +172,7 @@ describe('oauth discovery', () => {
   })
 
   it('serves the same document as OIDC discovery, with the OIDC endpoints', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const res = await testApp.app.request('/.well-known/openid-configuration')
 
     expect(res.status).toBe(200)
@@ -187,7 +187,7 @@ describe('oauth discovery', () => {
   })
 
   it('advertises the API as a protected resource of its own issuer', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const res = await testApp.app.request('/.well-known/oauth-protected-resource')
 
     expect(res.status).toBe(200)
@@ -199,7 +199,7 @@ describe('oauth discovery', () => {
   })
 
   it('404s an unknown well-known path instead of serving the app shell', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const res = await testApp.app.request('/.well-known/nonsense')
 
     expect(res.status).toBe(404)
@@ -209,7 +209,7 @@ describe('oauth discovery', () => {
 
 describe('oauth dynamic client registration', () => {
   it('registers a client and issues a non-expiring secret', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const res = await testApp.app.request('/oauth/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -227,16 +227,16 @@ describe('oauth dynamic client registration', () => {
   })
 
   it('registers a public client with no secret when asked', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const client = await register(testApp, { token_endpoint_auth_method: 'none' })
 
     expect(client.client_secret).toBeUndefined()
   })
 
   it('never stores the secret it handed out', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const client = await register(testApp)
-    const [row] = testApp.db.select().from(oauthClients).all()
+    const [row] = await testApp.db.select().from(oauthClients)
 
     expect(row?.clientSecretHash).not.toBe(client.client_secret)
     expect(JSON.stringify(row)).not.toContain(client.client_secret)
@@ -248,7 +248,7 @@ describe('oauth dynamic client registration', () => {
     ['no redirect at all', { redirect_uris: [] }],
     ['an auth method it cannot honour', { token_endpoint_auth_method: 'private_key_jwt' }],
   ])('refuses %s', async (_label, metadata) => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const res = await testApp.app.request('/oauth/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -259,7 +259,7 @@ describe('oauth dynamic client registration', () => {
   })
 
   it('accepts a loopback redirect on any port, for a local MCP client', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const client = await register(testApp, { redirect_uris: ['http://127.0.0.1:1/callback'] })
 
     expect(typeof client.client_id).toBe('string')
@@ -269,10 +269,10 @@ describe('oauth dynamic client registration', () => {
    * Straight to the table: driving hundreds of registrations through the
    * endpoint would spend the throttle's real delays for nothing.
    */
-  function fillClientTable(testApp: TestApp): void {
+  async function fillClientTable(testApp: TestApp): Promise<void> {
     const now = new Date()
     for (let i = 0; i < MAX_REGISTERED_CLIENTS; i += 1) {
-      testApp.db
+      await testApp.db
         .insert(oauthClients)
         .values({
           clientId: `client-${i}`,
@@ -281,31 +281,30 @@ describe('oauth dynamic client registration', () => {
           tokenEndpointAuthMethod: 'client_secret_basic',
           createdAt: new Date(now.getTime() + i),
         })
-        .run()
     }
   }
 
   it('makes room by evicting an unused registration when the table is full', async () => {
-    const testApp = createTestApp()
-    fillClientTable(testApp)
+    const testApp = await createTestApp()
+    await fillClientTable(testApp)
 
     // This endpoint is unauthenticated, so refusing here would let a stranger
     // fill the table and keep the operator from ever connecting a client.
     const client = await register(testApp)
 
-    const rows = testApp.db.select().from(oauthClients).all()
+    const rows = await testApp.db.select().from(oauthClients)
     expect(rows).toHaveLength(MAX_REGISTERED_CLIENTS)
     expect(rows.map((row) => row.clientId)).toContain(client.client_id)
     expect(rows.map((row) => row.clientId)).not.toContain('client-0')
   })
 
   it('refuses only when every registration holds a live grant', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
-    fillClientTable(testApp)
+    await fillClientTable(testApp)
     const now = new Date()
     for (let i = 0; i < MAX_REGISTERED_CLIENTS; i += 1) {
-      testApp.db
+      await testApp.db
         .insert(accessTokens)
         .values({
           tokenHash: `hash-${i}`,
@@ -316,7 +315,6 @@ describe('oauth dynamic client registration', () => {
           createdAt: now,
           expiresAt: new Date(now.getTime() + 60_000),
         })
-        .run()
     }
 
     const res = await testApp.app.request('/oauth/register', {
@@ -329,7 +327,7 @@ describe('oauth dynamic client registration', () => {
   })
 
   it('bounds the request body', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const res = await testApp.app.request('/oauth/register', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -342,7 +340,7 @@ describe('oauth dynamic client registration', () => {
 
 describe('oauth authorize', () => {
   it('shows the consent page for a valid request', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { challenge } = pkce()
@@ -357,8 +355,28 @@ describe('oauth authorize', () => {
     expect(res.headers.get('Cache-Control')).toBe('no-store')
   })
 
+  it('speaks the browser’s language before anyone is signed in — ADR-0040', async () => {
+    const testApp = await createTestApp()
+    await setupAdmin(testApp)
+    const client = await register(testApp)
+    const { challenge } = pkce()
+
+    const res = await testApp.app.request(`/oauth/authorize?${authorizeQuery(client, challenge)}`, {
+      headers: { 'accept-language': 'es-MX,es;q=0.9,en;q=0.5' },
+    })
+    const body = await res.text()
+    expect(body).toContain('<html lang="es">')
+    expect(body).toContain('Contraseña')
+    expect(body).toContain('Example Connector')
+
+    const refused = await testApp.app.request('/oauth/authorize?response_type=code', {
+      headers: { 'accept-language': 'es' },
+    })
+    expect(await refused.text()).toContain('La solicitud no indicó ninguna aplicación.')
+  })
+
   it('caps the name and URI a client registered for itself', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const res = await testApp.app.request('/oauth/register', {
       method: 'POST',
@@ -388,7 +406,7 @@ describe('oauth authorize', () => {
   })
 
   it('makes Approve the default button and lets Cancel skip validation', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { challenge } = pkce()
@@ -405,7 +423,7 @@ describe('oauth authorize', () => {
   })
 
   it('escapes the name a client registered for itself', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp, { client_name: '<script>alert(1)</script>' })
     const { challenge } = pkce()
@@ -421,7 +439,7 @@ describe('oauth authorize', () => {
     ['an unknown client', { client_id: 'not-a-client' }],
     ['a redirect the client never registered', { redirect_uri: 'https://evil.example.com/cb' }],
   ])('refuses %s on the page rather than redirecting', async (_label, overrides) => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { challenge } = pkce()
@@ -441,7 +459,7 @@ describe('oauth authorize', () => {
     ['a plain PKCE method', { code_challenge_method: 'plain' }, 'invalid_request'],
     ['a resource this server does not host', { resource: 'https://elsewhere.example.com/mcp' }, 'invalid_target'],
   ])('sends %s back to the client as an error', async (_label, overrides, expected) => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { challenge } = pkce()
@@ -458,7 +476,7 @@ describe('oauth authorize', () => {
   })
 
   it('issues a code and echoes state when the operator approves', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { challenge } = pkce()
@@ -470,7 +488,7 @@ describe('oauth authorize', () => {
   })
 
   it('refuses a wrong password without issuing anything', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { challenge } = pkce()
@@ -495,7 +513,7 @@ describe('oauth authorize', () => {
   })
 
   it('sends access_denied back when the operator cancels', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { challenge } = pkce()
@@ -514,7 +532,7 @@ describe('oauth authorize', () => {
     // the configured one and nothing else. Without `Sec-Fetch-Site` to fall
     // back on, a request-derived origin check would refuse this.
     const publicBaseUrl = 'https://philo.example.com'
-    const testApp = createTestApp({ publicBaseUrl })
+    const testApp = await createTestApp({ publicBaseUrl })
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { challenge } = pkce()
@@ -536,7 +554,7 @@ describe('oauth authorize', () => {
   })
 
   it('refuses a form posted from another origin', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { challenge } = pkce()
@@ -560,7 +578,7 @@ describe('oauth authorize', () => {
 
 describe('oauth token', () => {
   it('exchanges a code for a usable access token', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const { tokens } = await connect(testApp)
 
     expect(tokens.token_type).toBe('Bearer')
@@ -571,7 +589,7 @@ describe('oauth token', () => {
   })
 
   it('keeps the token response out of shared caches', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { verifier, challenge } = pkce()
@@ -586,7 +604,7 @@ describe('oauth token', () => {
   })
 
   it('refuses the wrong PKCE verifier', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { challenge } = pkce()
@@ -606,7 +624,7 @@ describe('oauth token', () => {
   })
 
   it('burns the code even when the exchange fails', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { verifier, challenge } = pkce()
@@ -628,7 +646,7 @@ describe('oauth token', () => {
   })
 
   it('refuses a code redeemed a second time', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { verifier, challenge } = pkce()
@@ -644,7 +662,7 @@ describe('oauth token', () => {
   })
 
   it('refuses a code presented by a different client', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const other = await register(testApp, { client_name: 'Someone Else' })
@@ -661,7 +679,7 @@ describe('oauth token', () => {
   })
 
   it('refuses a confidential client that presents no secret', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { verifier, challenge } = pkce()
@@ -682,7 +700,7 @@ describe('oauth token', () => {
   })
 
   it('accepts the secret over HTTP Basic as well as in the body', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { verifier, challenge } = pkce()
@@ -702,7 +720,7 @@ describe('oauth token', () => {
   })
 
   it('refuses a redirect_uri that does not match the authorization request', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { verifier, challenge } = pkce()
@@ -723,7 +741,7 @@ describe('oauth token', () => {
   })
 
   it('refuses a grant type it does not implement', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
 
@@ -739,15 +757,14 @@ describe('oauth token', () => {
 
 describe('oauth refresh', () => {
   it('mints a working access token after the first one expires', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const { client, tokens } = await connect(testApp)
 
     // Age the access token rather than the clock: everything else in the flow
     // is unaffected, which is exactly the situation a refresh exists for.
-    testApp.db
+    await testApp.db
       .update(accessTokens)
       .set({ expiresAt: new Date(Date.now() - 1000) })
-      .run()
     expect((await testApp.app.request('/api/v1/leads', apiGet(tokens.access_token))).status).toBe(401)
 
     const res = await testApp.app.request(
@@ -762,7 +779,7 @@ describe('oauth refresh', () => {
   })
 
   it('rotates the refresh token, so the spent one stops working', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const { client, tokens } = await connect(testApp)
 
     const first = await testApp.app.request(
@@ -782,7 +799,7 @@ describe('oauth refresh', () => {
   })
 
   it('refuses a refresh token presented by a different client without spending it', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const { client, tokens } = await connect(testApp)
     const other = await register(testApp, { client_name: 'Someone Else' })
 
@@ -796,7 +813,7 @@ describe('oauth refresh', () => {
     // way to break the operator's connector anyway — registration is open, so
     // authenticating as some other client costs an attacker nothing.
     expect(
-      testApp.db.select().from(refreshTokens).where(eq(refreshTokens.clientId, client.client_id)).all(),
+      await testApp.db.select().from(refreshTokens).where(eq(refreshTokens.clientId, client.client_id)),
     ).toHaveLength(1)
     const owner = await testApp.app.request(
       '/oauth/token',
@@ -806,7 +823,7 @@ describe('oauth refresh', () => {
   })
 
   it('refuses a mismatched resource without spending the token', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const { client, tokens } = await connect(testApp)
 
     const res = await testApp.app.request(
@@ -831,12 +848,11 @@ describe('oauth refresh', () => {
   })
 
   it('refuses an expired refresh token', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const { client, tokens } = await connect(testApp)
-    testApp.db
+    await testApp.db
       .update(refreshTokens)
       .set({ expiresAt: new Date(Date.now() - 1000) })
-      .run()
 
     const res = await testApp.app.request(
       '/oauth/token',
@@ -849,7 +865,7 @@ describe('oauth refresh', () => {
 
 describe('a connector token at the API', () => {
   it('reaches the API with the authority of the person who approved it', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const { tokens } = await connect(testApp)
 
     for (const path of ['/api/v1/leads', '/api/v1/api-keys', '/api/v1/settings/email']) {
@@ -858,7 +874,7 @@ describe('a connector token at the API', () => {
   })
 
   it('is labelled mcp even when it asks for operator', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const client = await register(testApp)
     const { verifier, challenge } = pkce()
@@ -874,7 +890,7 @@ describe('a connector token at the API', () => {
   })
 
   it('records the client on the timeline, not the operator', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const { client, tokens } = await connect(testApp)
 
     const created = await testApp.app.request('/api/v1/leads', {
@@ -886,16 +902,16 @@ describe('a connector token at the API', () => {
 
     // DESIGN.md (Auth and access): one identity per credential, so a lead moved
     // by a connector is distinguishable from one moved by a person.
-    const [event] = testApp.db.select().from(leadEvents).where(eq(leadEvents.type, 'created')).all()
+    const [event] = await testApp.db.select().from(leadEvents).where(eq(leadEvents.type, 'created'))
     expect(event?.actor).toBe(`oauth:${client.client_id}`)
   })
 
   it('stops accepting a token the instant its row is gone', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const { tokens } = await connect(testApp)
 
     expect((await testApp.app.request('/api/v1/leads', apiGet(tokens.access_token))).status).toBe(200)
-    testApp.db.delete(accessTokens).run()
+    await testApp.db.delete(accessTokens)
 
     expect((await testApp.app.request('/api/v1/leads', apiGet(tokens.access_token))).status).toBe(401)
   })
@@ -903,7 +919,7 @@ describe('a connector token at the API', () => {
 
 describe('oauth route surface', () => {
   it('404s an unknown /oauth path instead of serving the app shell', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     // GET /oauth/token is a real mistake to make, and an HTML 200 would be an
     // unparseable success to the client that made it.
     const res = await testApp.app.request('/oauth/token')

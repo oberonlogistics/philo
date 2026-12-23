@@ -9,6 +9,7 @@ import {
   createTestApp,
   operatorAuth,
   recordingSender,
+  settle,
   setupAdmin,
   type TestApp,
 } from './support/app.ts'
@@ -17,8 +18,8 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => {})
 })
 
-afterEach(() => {
-  cleanupTestApps()
+afterEach(async () => {
+  await cleanupTestApps()
   vi.restoreAllMocks()
 })
 
@@ -30,18 +31,14 @@ function request(method: string, body: unknown, authorization: string): RequestI
   }
 }
 
-async function settle(): Promise<void> {
-  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve))
-}
-
 async function setup(approval: 'off' | 'agents' | 'everyone') {
   const sender = recordingSender()
-  const testApp = createTestApp({ createEmailSender: sender.factory })
+  const testApp = await createTestApp({ createEmailSender: sender.factory })
   const admin = await setupAdmin(testApp)
-  const personId = createPerson(testApp)
-  const user = operatorAuth(testApp, personId)
+  const personId = await createPerson(testApp)
+  const user = await operatorAuth(testApp, personId)
   const agent = (await agentAuth(testApp, personId)).authorization
-  configureEmail(testApp)
+  await configureEmail(testApp)
   const set = await testApp.app.request('/api/v1/funnels/1', request('PATCH', { approval }, admin))
   expect(set.status).toBe(200)
   expect(((await set.json()) as { funnel: { approval: string } }).funnel.approval).toBe(approval)
@@ -58,7 +55,8 @@ function compose(testApp: TestApp, auth: string, leadId: number, extra: Record<s
 }
 
 async function messageOf(res: Response) {
-  return ((await res.json()) as { message: { id: number; status: string; approvedBy: string | null } }).message
+  return ((await res.json()) as { message: { id: number; status: string; approvedBy: string | null; draftHash: string | null } })
+    .message
 }
 
 describe('approve before send (ADR-0019, 5.4)', () => {
@@ -72,7 +70,7 @@ describe('approve before send (ADR-0019, 5.4)', () => {
     await settle()
     expect(sender.sent).toHaveLength(1)
 
-    const events = testApp.db.select().from(leadEvents).where(eq(leadEvents.leadId, leadId)).all()
+    const events = await testApp.db.select().from(leadEvents).where(eq(leadEvents.leadId, leadId))
     const draftedEvent = events.find((event) => event.type === 'message_drafted')
     expect(JSON.parse(draftedEvent!.payload)).toEqual({ messageId: drafted.id, direction: 'out', kind: 'composed' })
     expect(draftedEvent?.actor).toMatch(/^oauth:/)
@@ -90,22 +88,23 @@ describe('approve before send (ADR-0019, 5.4)', () => {
       request('PATCH', { body: 'Tuesday at 10?' }, agent),
     )
     expect(edited.status).toBe(200)
+    const { draftHash } = await messageOf(edited)
 
     // An agent never approves.
     const refused = await testApp.app.request(`/api/v1/messages/${drafted.id}/approve`, request('POST', {}, agent))
     expect(refused.status).toBe(403)
     expect(((await refused.json()) as { error: string }).error).toBe('approval_needs_person')
 
-    const approved = await testApp.app.request(`/api/v1/messages/${drafted.id}/approve`, request('POST', {}, user))
+    const approved = await testApp.app.request(`/api/v1/messages/${drafted.id}/approve`, request('POST', { emailHash: draftHash }, user))
     expect(approved.status).toBe(200)
     expect((await messageOf(approved)).approvedBy).toMatch(/^user:/)
     await settle()
     expect(sender.sent.map((email) => email.text)).toEqual(['Tuesday at 10?'])
-    const [row] = testApp.db.select().from(leadMessages).where(eq(leadMessages.id, drafted.id)).all()
+    const [row] = await testApp.db.select().from(leadMessages).where(eq(leadMessages.id, drafted.id))
     expect(row).toMatchObject({ status: 'sent' })
     expect(row?.actor).toMatch(/^oauth:/)
 
-    const again = await testApp.app.request(`/api/v1/messages/${drafted.id}/approve`, request('POST', {}, user))
+    const again = await testApp.app.request(`/api/v1/messages/${drafted.id}/approve`, request('POST', { emailHash: draftHash }, user))
     expect(again.status).toBe(404)
   })
 
@@ -113,7 +112,10 @@ describe('approve before send (ADR-0019, 5.4)', () => {
     const { testApp, sender, user, leadId } = await setup('everyone')
     const drafted = await messageOf(await compose(testApp, user, leadId))
     expect(drafted.status).toBe('draft')
-    const approved = await testApp.app.request(`/api/v1/messages/${drafted.id}/approve`, request('POST', {}, user))
+    const approved = await testApp.app.request(
+      `/api/v1/messages/${drafted.id}/approve`,
+      request('POST', { emailHash: drafted.draftHash }, user),
+    )
     expect(approved.status).toBe(200)
     await settle()
     expect(sender.sent).toHaveLength(1)
@@ -127,7 +129,7 @@ describe('approve before send (ADR-0019, 5.4)', () => {
     expect(gone.status).toBe(204)
     await settle()
     expect(sender.sent).toHaveLength(0)
-    expect(testApp.db.select().from(leadMessages).all()).toEqual([])
+    expect(await testApp.db.select().from(leadMessages)).toEqual([])
   })
 
   it('turns an agent\'s confirmed stage email into a draft', async () => {
@@ -145,13 +147,13 @@ describe('approve before send (ADR-0019, 5.4)', () => {
     expect(((await moved.json()) as { stageEmail: unknown }).stageEmail).toEqual({ status: 'draft', to: 'dana@example.com' })
     await settle()
     expect(sender.sent).toHaveLength(0)
-    expect(testApp.db.select().from(leadMessages).all()[0]).toMatchObject({ status: 'draft', kind: 'stage_email' })
+    expect((await testApp.db.select().from(leadMessages))[0]).toMatchObject({ status: 'draft', kind: 'stage_email' })
   })
 
   it('lets only a person change the approval setting', async () => {
     const sender = recordingSender()
-    const testApp = createTestApp({ createEmailSender: sender.factory })
-    const adminId = createPerson(testApp, { email: 'boss@example.com', role: 'admin' })
+    const testApp = await createTestApp({ createEmailSender: sender.factory })
+    const adminId = await createPerson(testApp, { email: 'boss@example.com', role: 'admin' })
     const agent = (await agentAuth(testApp, adminId)).authorization
     const res = await testApp.app.request('/api/v1/funnels/1', request('PATCH', { approval: 'off' }, agent))
     expect(res.status).toBe(403)
@@ -162,6 +164,6 @@ describe('approve before send (ADR-0019, 5.4)', () => {
     const { testApp, admin } = await setup('off')
     const res = await testApp.app.request('/api/v1/funnels/1', request('PATCH', { approval: 'sometimes' }, admin))
     expect(res.status).toBe(400)
-    expect(testApp.db.select({ approval: pipelines.approval }).from(pipelines).all()[0]?.approval).toBe('off')
+    expect((await testApp.db.select({ approval: pipelines.approval }).from(pipelines))[0]?.approval).toBe('off')
   })
 })

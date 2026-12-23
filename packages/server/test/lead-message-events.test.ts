@@ -1,3 +1,4 @@
+import { SingleTenantProvider } from '../src/tenancy/single-tenant.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { eq } from 'drizzle-orm'
 import { createTransport } from 'nodemailer'
@@ -16,6 +17,7 @@ import {
   createTestApp,
   operatorAuth,
   recordingSender,
+  settle,
   setupAdmin,
   TEST_APP_URL,
   type TestApp,
@@ -38,7 +40,7 @@ beforeEach(() => {
 afterEach(async () => {
   await receiver?.close()
   receiver = undefined
-  cleanupTestApps()
+  await cleanupTestApps()
   vi.restoreAllMocks()
 })
 
@@ -50,26 +52,21 @@ function request(method: string, body: unknown, authorization: string): RequestI
   }
 }
 
-async function settle(): Promise<void> {
-  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve))
-}
-
 async function setup() {
   const sender = recordingSender()
   const changes = new ChangeFeed()
   const live = new LiveFeed()
-  const testApp = createTestApp({ createEmailSender: sender.factory, changeFeed: changes, liveFeed: live })
+  const testApp = await createTestApp({ createEmailSender: sender.factory, changeFeed: changes, liveFeed: live })
   await setupAdmin(testApp)
-  const userId = createPerson(testApp, { email: USER_EMAIL })
-  const user = operatorAuth(testApp, userId)
-  configureEmail(testApp, { replyDomain: REPLY_DOMAIN })
+  const userId = await createPerson(testApp, { email: USER_EMAIL })
+  const user = await operatorAuth(testApp, userId)
+  await configureEmail(testApp, { replyDomain: REPLY_DOMAIN })
   receiver = await startReceiver({
-    db: testApp.db,
+    tenants: new SingleTenantProvider(testApp.tenant),
     host: '127.0.0.1',
     port: 0,
     quota: { leadBytes: 1024 * 1024, totalBytes: 2 * 1024 * 1024 },
     checkDmarc: async () => 'pass' as const,
-    changes,
   })
   const res = await testApp.app.request('/api/v1/leads', request('POST', { name: 'Dana', email: 'dana@example.com' }, user))
   const lead = ((await res.json()) as { lead: { id: number; funnelId: number } }).lead
@@ -77,7 +74,7 @@ async function setup() {
   changes.listen((event) => events.push(event))
   const notices: LiveNotification[] = []
   live.listen((notice) => notices.push(notice))
-  startReplyNotifications({ db: testApp.db, appUrl: TEST_APP_URL, changes, live })
+  startReplyNotifications({ tenant: testApp.tenant })
   return { testApp, sender, user, userId, leadId: lead.id, funnelId: lead.funnelId, port: receiver.port, events, notices }
 }
 
@@ -115,7 +112,7 @@ describe('lead.message (ADR-0019, #144)', () => {
 
     const [message] = ofType(events, 'lead.message')
     expect(ofType(events, 'lead.message')).toHaveLength(1)
-    const [row] = testApp.db.select().from(leadMessages).where(eq(leadMessages.leadId, leadId)).all()
+    const [row] = await testApp.db.select().from(leadMessages).where(eq(leadMessages.leadId, leadId))
     expect(message).toMatchObject({
       actor: `user:${userId}`,
       funnelId,
@@ -176,7 +173,7 @@ describe('lead.message (ADR-0019, #144)', () => {
     await settle()
     expect(events).toEqual([])
 
-    const [queued] = testApp.db.select().from(leadMessages).where(eq(leadMessages.status, 'unmatched')).all()
+    const [queued] = await testApp.db.select().from(leadMessages).where(eq(leadMessages.status, 'unmatched'))
     const assigned = await testApp.app.request(`/api/v1/messages/${queued!.id}/assign`, request('POST', { leadId }, user))
     expect(assigned.status).toBe(200)
     expect(ofType(events, 'lead.message')).toHaveLength(1)
@@ -191,11 +188,10 @@ describe('lead.message (ADR-0019, #144)', () => {
 
   it('announces each message a forward stores, as the forwarder, without notifying', async () => {
     const { testApp, userId, leadId, port, events, notices } = await setup()
-    testApp.db
+    await testApp.db
       .update(leads)
       .set({ createdAt: new Date('2026-01-01T00:00:00Z'), replyToken: 'abcdefghij' })
       .where(eq(leads.id, leadId))
-      .run()
     const thread = `FYI
 
 ---------- Forwarded message ---------
@@ -255,7 +251,7 @@ Can you come in Tuesday?
   it('announces nothing about a lead in the spam quarantine', async () => {
     const { testApp, sender, user, leadId, port, events, notices } = await setup()
     const { replyTo } = await writeToLead(testApp, user, leadId, sender)
-    testApp.db.update(leads).set({ isSpam: true }).where(eq(leads.id, leadId)).run()
+    await testApp.db.update(leads).set({ isSpam: true }).where(eq(leads.id, leadId))
     events.length = 0
     await mail(port, { to: replyTo })
     await settle()
@@ -266,15 +262,15 @@ Can you come in Tuesday?
   it('reaches a webhook subscribed to it on that funnel, and no other', async () => {
     const { testApp, sender, user, leadId, funnelId, port, events } = await setup()
     const { replyTo } = await writeToLead(testApp, user, leadId, sender)
-    const wants = createWebhook(testApp.db, { url: 'https://hooks.example.com/a', funnelId, events: ['lead.message'] }, 'test')
-    const others = createWebhook(testApp.db, { url: 'https://hooks.example.com/b', events: ['lead.updated'] }, 'test')
-    const every = createWebhook(testApp.db, { url: 'https://hooks.example.com/c' }, 'test')
+    const wants = await createWebhook(testApp.tenant, { url: 'https://hooks.example.com/a', funnelId, events: ['lead.message'] }, 'test')
+    const others = await createWebhook(testApp.tenant, { url: 'https://hooks.example.com/b', events: ['lead.updated'] }, 'test')
+    const every = await createWebhook(testApp.tenant, { url: 'https://hooks.example.com/c' }, 'test')
     expect(wants.ok && others.ok && every.ok).toBe(true)
     events.length = 0
     await mail(port, { to: replyTo })
     await settle()
     const [event] = ofType(events, 'lead.message')
-    const targets = webhooksFor(testApp.db, event!).map((target) => target.url)
+    const targets = (await webhooksFor(testApp.db, event!)).map((target) => target.url)
     expect(targets).toEqual(['https://hooks.example.com/a', 'https://hooks.example.com/c'])
   })
 })
@@ -299,30 +295,25 @@ describe('reply notifications (ADR-0019, #144)', () => {
 
   it('pushes "Reply received" to subscribed devices', async () => {
     const { testApp, sender, user, userId, leadId, port } = await setup()
-    testApp.db
+    await testApp.db
       .insert(pushSubscriptions)
       .values({ userId, endpoint: 'https://push.example.com/1', p256dh: 'BNc-public-key', auth: 'auth-secret' })
-      .run()
     const pushed: unknown[] = []
     const send: SendPush = async (_subscription, payload) => {
       pushed.push(JSON.parse(payload))
     }
-    const changes = new ChangeFeed()
     startReplyNotifications({
-      db: testApp.db,
-      appUrl: TEST_APP_URL,
-      changes,
-      push: { db: testApp.db, appUrl: TEST_APP_URL, vapidKeys: { publicKey: testApp.vapidPublicKey, privateKey: 'private' }, send },
+      tenant: testApp.tenant,
+      push: { tenant: testApp.tenant, vapidKeys: { publicKey: testApp.vapidPublicKey, privateKey: 'private' }, send },
     })
     const { replyTo } = await writeToLead(testApp, user, leadId, sender)
     await receiver?.close()
     receiver = await startReceiver({
-      db: testApp.db,
+      tenants: new SingleTenantProvider(testApp.tenant),
       host: '127.0.0.1',
       port: 0,
       quota: { leadBytes: 1024 * 1024, totalBytes: 2 * 1024 * 1024 },
       checkDmarc: async () => 'pass' as const,
-      changes,
     })
     expect(port).not.toBe(receiver.port)
     await mail(receiver.port, { to: replyTo })

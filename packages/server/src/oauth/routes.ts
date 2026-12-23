@@ -14,11 +14,22 @@ import {
 import { ROLES_ON_ACCOUNTS, userWithAccess } from '../auth/access.ts'
 import { bearerToken } from '../auth/middleware.ts'
 import { hashPassword } from '../auth/password.ts'
+import { authenticationOptions, hasPasskeys, verifyPasskey } from '../auth/passkeys.ts'
+import type { AssertionAnswer } from '../auth/webauthn.ts'
+import {
+  confirmTotp,
+  hasSecondFactor,
+  pendingTotp,
+  secondFactorRequired,
+  startTotp,
+  verifySecondFactor,
+} from '../auth/second-factor.ts'
 import type { AuthGuards } from '../auth/routes.ts'
 import { waitOut } from '../auth/rate-limit.ts'
 import type { SessionUser } from '../auth/session.ts'
 import { clientKey } from '../client-key.ts'
-import type { Db } from '../db/index.ts'
+import type { Executor } from '../db/transaction.ts'
+import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
 import {
   canonicalRedirectUri,
   getClient,
@@ -26,7 +37,14 @@ import {
   clientSecretMatches,
   type RegisteredClient,
 } from './clients.ts'
-import { renderAuthorizeError, renderConsentPage, type ConsentPage, type ConsentRequest } from './consent.ts'
+import {
+  renderAuthorizeError,
+  renderConsentPage,
+  type ConsentPage,
+  type ConsentRequest,
+  type SecondStepPage,
+} from './consent.ts'
+import { issueTicket, readTicket, type SecondStep } from './second-step.ts'
 import { FIRST_PARTY_CLIENT_ID } from './first-party.ts'
 import { refuseFraming } from './framing.ts'
 import {
@@ -52,6 +70,8 @@ import {
   type GrantSubject,
   type IssuedTokens,
 } from './tokens.ts'
+import { translator, type TranslationKey } from '../i18n/catalog.ts'
+import { pickLanguage } from '../i18n/languages.ts'
 
 /**
  * Ceiling on an OAuth request body. A registration document is the largest
@@ -74,15 +94,12 @@ const MAX_SCOPE_LENGTH = 512
 const MAX_NAME_LENGTH = 200
 
 export interface OAuthDeps {
-  db: Db
-  /** Externally reachable origin. The issuer, and what every advertised URL is built from. */
-  publicBaseUrl: string
+  /** The tenant whose clients and grants these are — ADR-0027, ADR-0028. */
+  tenant: PhiloTenantContext
   trustProxy: boolean
   guards: AuthGuards
   /** Signs id_tokens; published at `/oauth/jwks`. */
   signingKey: SigningKey
-  /** The MCP app's URL — a resource a token may name besides this server. */
-  mcpUrl: string
 }
 
 /** A form or query value, when it is a string rather than an uploaded file. */
@@ -116,7 +133,7 @@ function redirectWithError(
 }
 
 type AuthorizeCheck =
-  | { kind: 'refuse'; message: string }
+  | { kind: 'refuse'; message: TranslationKey<'signIn'> }
   | { kind: 'redirect'; redirectUri: string; state: string | undefined; error: string; description: string }
   | { kind: 'ok'; client: RegisteredClient; request: ConsentRequest }
 
@@ -128,13 +145,13 @@ type AuthorizeCheck =
  * Run identically for the `GET` that renders the page and the `POST` that acts
  * on it, so a form field edited in the browser buys nothing.
  */
-function checkAuthorizeRequest(deps: OAuthDeps, params: Record<string, unknown>): AuthorizeCheck {
+async function checkAuthorizeRequest(deps: OAuthDeps, params: Record<string, unknown>): Promise<AuthorizeCheck> {
   const clientId = field(params, 'client_id')
-  if (clientId === undefined) return { kind: 'refuse', message: 'The request did not name a client.' }
+  if (clientId === undefined) return { kind: 'refuse', message: 'noClient' }
 
-  const client = getClient(deps.db, clientId)
+  const client = await getClient(deps.tenant, clientId)
   if (client === undefined) {
-    return { kind: 'refuse', message: 'This application is not registered with Philo.' }
+    return { kind: 'refuse', message: 'notRegistered' }
   }
 
   const requested = field(params, 'redirect_uri')
@@ -143,7 +160,7 @@ function checkAuthorizeRequest(deps: OAuthDeps, params: Record<string, unknown>)
     // Permitted only when there is no ambiguity about what it would have been.
     const [only] = client.redirectUris
     if (only === undefined || client.redirectUris.length !== 1) {
-      return { kind: 'refuse', message: 'The request did not say where to send the response.' }
+      return { kind: 'refuse', message: 'noRedirect' }
     }
     redirectUri = only
   } else {
@@ -155,7 +172,7 @@ function checkAuthorizeRequest(deps: OAuthDeps, params: Record<string, unknown>)
       canonical === undefined ||
       !client.redirectUris.some((registered) => redirectUriMatches(canonical, registered))
     ) {
-      return { kind: 'refuse', message: 'This application asked to be sent somewhere it did not register.' }
+      return { kind: 'refuse', message: 'badRedirect' }
     }
     redirectUri = canonical
   }
@@ -176,7 +193,7 @@ function checkAuthorizeRequest(deps: OAuthDeps, params: Record<string, unknown>)
     (scope !== undefined && scope.length > MAX_SCOPE_LENGTH) ||
     (nonce !== undefined && nonce.length > MAX_NONCE_LENGTH)
   ) {
-    return { kind: 'refuse', message: 'The request was too large to process.' }
+    return { kind: 'refuse', message: 'tooLarge' }
   }
   if (field(params, 'response_type') !== 'code') {
     return fail('unsupported_response_type', 'Only the authorization code flow is supported.')
@@ -207,7 +224,7 @@ function checkAuthorizeRequest(deps: OAuthDeps, params: Record<string, unknown>)
  * forwards it to the API. Clients differ on whether the identifier includes a
  * path, so the bare base URL and the API prefix name the instance too.
  */
-function resourceMatches(deps: Pick<OAuthDeps, 'publicBaseUrl' | 'mcpUrl'>, resource: string): boolean {
+function resourceMatches(deps: Pick<OAuthDeps, 'tenant'>, resource: string): boolean {
   let normalized: string
   try {
     const url = new URL(resource)
@@ -216,7 +233,7 @@ function resourceMatches(deps: Pick<OAuthDeps, 'publicBaseUrl' | 'mcpUrl'>, reso
   } catch {
     return false
   }
-  return [deps.publicBaseUrl, `${deps.publicBaseUrl}/api/v1`, deps.mcpUrl].includes(normalized)
+  return [deps.tenant.urls.publicBaseUrl, `${deps.tenant.urls.publicBaseUrl}/api/v1`, deps.tenant.urls.mcpUrl].includes(normalized)
 }
 
 /**
@@ -225,9 +242,9 @@ function resourceMatches(deps: Pick<OAuthDeps, 'publicBaseUrl' | 'mcpUrl'>, reso
  * that account is made — ADR-0006. A third-party client on an empty instance
  * sees the consent page, whose sign-in cannot succeed until setup is done.
  */
-function dialogMode(db: Db, clientId: string): ConsentPage['mode'] {
+async function dialogMode(db: Executor, clientId: string): Promise<ConsentPage['mode']> {
   if (clientId !== FIRST_PARTY_CLIENT_ID) return 'consent'
-  return hasAnyUser(db) ? 'signin' : 'setup'
+  return (await hasAnyUser(db)) ? 'signin' : 'setup'
 }
 
 /**
@@ -285,7 +302,7 @@ export function createOAuthRoutes(deps: OAuthDeps): Hono {
       return oauthError(c, 400, 'invalid_request', 'The request was cancelled.')
     }
 
-    const result = registerClient(deps.db, body)
+    const result = await registerClient(deps.tenant, body)
     if (!result.ok) {
       if (result.error === 'too_many_clients') {
         return oauthError(
@@ -319,33 +336,53 @@ export function createOAuthRoutes(deps: OAuthDeps): Hono {
   // from the socket — so behind the TLS-terminating proxy DESIGN.md deploys
   // against, the server would compute `http://host` while the browser sends
   // `https://host`, and approval would rest entirely on `Sec-Fetch-Site`.
-  routes.use('/authorize', csrf({ origin: new URL(deps.publicBaseUrl).origin }))
+  routes.use('/authorize', csrf({ origin: new URL(deps.tenant.urls.publicBaseUrl).origin }))
+
+  // A challenge for the dialog's passkey button — ADR-0039. With a ticket, for
+  // that person's second step; without, for a passkey-only sign-in.
+  routes.post('/passkey/options', async (c) => {
+    const body = (await c.req.json().catch(() => undefined)) as Record<string, unknown> | undefined
+    const clientId = typeof body?.['client_id'] === 'string' ? body['client_id'] : undefined
+    const ticketToken = typeof body?.['ticket'] === 'string' && body['ticket'] !== '' ? body['ticket'] : undefined
+    if (clientId === undefined) return c.json({ error: 'invalid_request' }, 400)
+    let userId: number | null = null
+    if (ticketToken !== undefined) {
+      const ticket = await readTicket(deps.signingKey, deps.tenant.urls.publicBaseUrl, ticketToken, clientId)
+      if (ticket === undefined || ticket.step !== 'code') return c.json({ error: 'expired' }, 401)
+      userId = ticket.userId
+    }
+    return c.json(await authenticationOptions(deps.tenant, userId))
+  })
 
   routes.get('/authorize', async (c) => {
-    const check = checkAuthorizeRequest(deps, c.req.query())
-    if (check.kind === 'refuse') return c.html(renderAuthorizeError(check.message), 400)
+    const language = pickLanguage(c.req.header('accept-language'))
+    const check = await checkAuthorizeRequest(deps, c.req.query())
+    if (check.kind === 'refuse') return c.html(renderAuthorizeError(check.message, language), 400)
     if (check.kind === 'redirect') {
       return redirectWithError(c, check.redirectUri, check.state, check.error, check.description)
     }
     return c.html(
       renderConsentPage({
         ...check.request,
-        mode: dialogMode(deps.db, check.request.clientId),
+        mode: await dialogMode(deps.tenant.db, check.request.clientId),
         clientName: check.client.clientName,
         clientUri: check.client.clientUri,
+        passkeys: await hasPasskeys(deps.tenant.db),
+        language,
       }),
     )
   })
 
   routes.post('/authorize', async (c) => {
+    const language = pickLanguage(c.req.header('accept-language'))
     const body = await c.req.parseBody()
-    const check = checkAuthorizeRequest(deps, body)
-    if (check.kind === 'refuse') return c.html(renderAuthorizeError(check.message), 400)
+    const check = await checkAuthorizeRequest(deps, body)
+    if (check.kind === 'refuse') return c.html(renderAuthorizeError(check.message, language), 400)
     if (check.kind === 'redirect') {
       return redirectWithError(c, check.redirectUri, check.state, check.error, check.description)
     }
     const { request } = check
-    const mode = dialogMode(deps.db, request.clientId)
+    const mode = await dialogMode(deps.tenant.db, request.clientId)
 
     if (field(body, 'deny') !== undefined) {
       return redirectWithError(
@@ -361,20 +398,22 @@ export function createOAuthRoutes(deps: OAuthDeps): Hono {
     const password = validatePassword(field(body, 'password'))
     const { throttle, hashGate } = deps.guards
 
-    const refuse = (message: string, status: 400 | 401 | 409 | 429) =>
+    const refuse = async (message: TranslationKey<'signIn'>, status: 400 | 401 | 409 | 429) =>
       c.html(
         renderConsentPage({
           ...request,
-          mode: dialogMode(deps.db, request.clientId),
+          mode: await dialogMode(deps.tenant.db, request.clientId),
           clientName: check.client.clientName,
           clientUri: check.client.clientUri,
-          error: message,
+          error: translator(language)('signIn', message),
           email: email ?? undefined,
+          language,
+          passkeys: await hasPasskeys(deps.tenant.db),
         }),
         status,
       )
-    const approve = (account: SessionUser) => {
-      const code = createAuthorizationCode(deps.db, {
+    const approve = async (account: SessionUser) => {
+      const code = await createAuthorizationCode(deps.tenant, {
         clientId: request.clientId,
         userId: account.id,
         redirectUri: request.redirectUri,
@@ -389,24 +428,113 @@ export function createOAuthRoutes(deps: OAuthDeps): Hono {
       return c.redirect(url.toString(), 302)
     }
 
+    const issuer = deps.tenant.urls.publicBaseUrl
+    const page = (second: SecondStepPage, error?: TranslationKey<'signIn'>) =>
+      renderConsentPage({
+        ...request,
+        mode,
+        clientName: check.client.clientName,
+        clientUri: check.client.clientUri,
+        second,
+        error: error === undefined ? undefined : translator(language)('signIn', error),
+        language,
+      })
+    const ticketFor = (userId: number, step: SecondStep) =>
+      issueTicket(deps.signingKey, issuer, { userId, step, clientId: request.clientId })
+    /** After a right password: the second factor, setting one up, or straight in — ADR-0039. */
+    const afterPassword = async (account: SessionUser) => {
+      if (await hasSecondFactor(deps.tenant.db, account.id)) {
+        const passkey = await hasPasskeys(deps.tenant.db, account.id)
+        return c.html(page({ step: 'code', ticket: await ticketFor(account.id, 'code'), passkey }))
+      }
+      if (await secondFactorRequired(deps.tenant.db)) {
+        const started = await startTotp(deps.tenant, account, 'Philo')
+        if (started.ok) {
+          return c.html(page({ step: 'enroll', ticket: await ticketFor(account.id, 'enroll'), ...started.value }))
+        }
+      }
+      return approve(account)
+    }
+
+    const ticketToken = field(body, 'ticket')
+    if (ticketToken !== undefined) {
+      const ticket = await readTicket(deps.signingKey, issuer, ticketToken, request.clientId)
+      const account =
+        ticket === undefined ? undefined : await userWithAccess(deps.tenant.db, ticket.userId, ROLES_ON_ACCOUNTS)
+      if (ticket === undefined || account === undefined) {
+        return refuse('tookTooLong', 401)
+      }
+      if (ticket.step === 'codes') return approve(account)
+      const passkeyAnswer = passkeyResponse(body)
+      if (passkeyAnswer !== undefined && ticket.step === 'code') {
+        const { challengeId, response } = passkeyAnswer
+        if ((await verifyPasskey(deps.tenant, challengeId, response, account.id)) === undefined) {
+          const retry = page(
+            { step: 'code', ticket: ticketToken, passkey: true },
+            'passkeyRetry',
+          )
+          return c.html(retry, 401)
+        }
+        return approve(account)
+      }
+
+      // Six digits are guessable without a limit: the same buckets as passwords, per account.
+      const codeKey = `second:${account.id}`
+      if (!(await waitOut(throttle.recordAttempt(codeKey), c.req.raw.signal))) {
+        return refuse('cancelled', 400)
+      }
+      const code = field(body, 'code') ?? ''
+      if (ticket.step === 'code') {
+        if ((await verifySecondFactor(deps.tenant.db, account.id, code)) === undefined) {
+          const passkey = await hasPasskeys(deps.tenant.db, account.id)
+          return c.html(page({ step: 'code', ticket: ticketToken, passkey }, 'wrongCode'), 401)
+        }
+        throttle.reset(codeKey)
+        return approve(account)
+      }
+      const confirmed = await confirmTotp(deps.tenant, account.id, code)
+      if (!confirmed.ok) {
+        const pending = await pendingTotp(deps.tenant.db, account, 'Philo')
+        if (pending === undefined) return refuse('tookTooLong', 401)
+        return c.html(page({ step: 'enroll', ticket: ticketToken, ...pending }, 'wrongCode'), 401)
+      }
+      throttle.reset(codeKey)
+      return c.html(page({ step: 'codes', ticket: await ticketFor(account.id, 'codes'), codes: confirmed.value }))
+    }
+
+    // A passkey on its own: the device checked who holds it, so it stands for both steps.
+    const passkeyOnly = passkeyResponse(body)
+    if (passkeyOnly !== undefined) {
+      const ipKey = `ip:${clientKey(c, deps.trustProxy)}`
+      if (!(await waitOut(throttle.recordAttempt(ipKey), c.req.raw.signal))) {
+        return refuse('cancelled', 400)
+      }
+      const userId = await verifyPasskey(deps.tenant, passkeyOnly.challengeId, passkeyOnly.response, null)
+      const account =
+        userId === undefined ? undefined : await userWithAccess(deps.tenant.db, userId, ROLES_ON_ACCOUNTS)
+      if (account === undefined) return refuse('passkeyRefused', 401)
+      throttle.reset(ipKey)
+      return approve(account)
+    }
+
     if (field(body, 'setup') !== undefined) {
       // Decided by the server's state, not the form: a setup POST to an
       // instance that has an account is refused, whatever the page said.
-      if (mode !== 'setup') return refuse('This instance already has an account. Sign in instead.', 409)
+      if (mode !== 'setup') return refuse('alreadySetUp', 409)
 
       // Every attempt counts while the window is open, not only failures —
       // there is no account to lock anyone out of, and the first success
       // closes the window for good.
       const setupKey = `setup:${clientKey(c, deps.trustProxy)}`
       if (!(await waitOut(throttle.recordAttempt(setupKey), c.req.raw.signal))) {
-        return refuse('The request was cancelled. Try again.', 400)
+        return refuse('cancelled', 400)
       }
 
-      if (email === undefined) return refuse('Enter a valid email address.', 400)
-      if (password === undefined) return refuse('Choose a longer password.', 400)
+      if (email === undefined) return refuse('badEmail', 400)
+      if (password === undefined) return refuse('longerPassword', 400)
       if (!hashGate.tryAcquire()) {
         c.header('Retry-After', '1')
-        return refuse('Philo is busy. Try again.', 429)
+        return refuse('busy', 429)
       }
       let passwordHash: string
       try {
@@ -416,8 +544,8 @@ export function createOAuthRoutes(deps: OAuthDeps): Hono {
       }
       const rawName = field(body, 'name')?.trim()
       const name = rawName === undefined || rawName === '' ? null : rawName.slice(0, MAX_NAME_LENGTH)
-      const created = createFirstUser(deps.db, { email, passwordHash, name })
-      if (created === undefined) return refuse('This instance already has an account. Sign in instead.', 409)
+      const created = await createFirstUser(deps.tenant, { email, passwordHash, name })
+      if (created === undefined) return refuse('alreadySetUp', 409)
       return approve(created)
     }
 
@@ -431,29 +559,29 @@ export function createOAuthRoutes(deps: OAuthDeps): Hono {
     const stillThere = await waitOut(Math.max(ipWait, emailWait), c.req.raw.signal)
 
     if (!stillThere || email === undefined || password === undefined) {
-      return refuse('That email or password is not right.', 401)
+      return refuse('wrongPassword', 401)
     }
     if (!hashGate.tryAcquire()) {
       c.header('Retry-After', '1')
-      return refuse('Philo is busy checking other sign-ins. Try again.', 429)
+      return refuse('busyChecking', 429)
     }
 
     let account: SessionUser | undefined
     try {
-      account = await verifyCredentials(deps.db, email, password)
+      account = await verifyCredentials(deps.tenant.db, email, password)
     } finally {
       hashGate.release()
     }
-    if (account === undefined) return refuse('That email or password is not right.', 401)
+    if (account === undefined) return refuse('wrongPassword', 401)
 
     throttle.reset(ipKey)
     if (emailKey !== undefined) throttle.reset(emailKey)
-    return approve(account)
+    return afterPassword(account)
   })
 
   routes.post('/token', async (c) => {
     const body = await c.req.parseBody()
-    const client = authenticateClient(deps.db, c, body)
+    const client = await authenticateClient(deps.tenant, c, body)
     if (client === undefined) {
       return oauthError(c, 401, 'invalid_client', 'Client authentication failed.')
     }
@@ -468,26 +596,26 @@ export function createOAuthRoutes(deps: OAuthDeps): Hono {
   // forgetting it locally.
   routes.post('/revoke', async (c) => {
     const body = await c.req.parseBody()
-    const client = authenticateClient(deps.db, c, body)
+    const client = await authenticateClient(deps.tenant, c, body)
     if (client === undefined) {
       return oauthError(c, 401, 'invalid_client', 'Client authentication failed.')
     }
     const token = field(body, 'token')
     if (token === undefined) return oauthError(c, 400, 'invalid_request', 'token is required.')
-    revokeToken(deps.db, token, client.clientId)
+    await revokeToken(deps.tenant, token, client.clientId)
     return c.body(null, 200)
   })
 
   // OIDC Core §5.3. Only for a token granted `openid`: identity is what the
   // client asked to learn, and a token that never asked has no business here.
-  routes.on(['GET', 'POST'], '/userinfo', (c) => {
+  routes.on(['GET', 'POST'], '/userinfo', async (c) => {
     const token = bearerToken(c.req.header('authorization'))
-    const grant = token === undefined ? undefined : resolveAccessToken(deps.db, token)
+    const grant = token === undefined ? undefined : await resolveAccessToken(deps.tenant, token)
     if (grant === undefined || !hasScope(grant.scope, OPENID_SCOPE)) {
       c.header('WWW-Authenticate', 'Bearer realm="philo", error="invalid_token"')
       return c.json({ error: 'invalid_token' }, 401)
     }
-    const user = userClaims(deps.db, grant.userId)
+    const user = await userClaims(deps.tenant.db, grant.userId)
     if (user === undefined) {
       c.header('WWW-Authenticate', 'Bearer realm="philo", error="invalid_token"')
       return c.json({ error: 'invalid_token' }, 401)
@@ -505,20 +633,20 @@ export function createOAuthRoutes(deps: OAuthDeps): Hono {
  * ADR-0012's one predicate, so a deactivated or role-less account is never
  * vouched for. The built-in IdP only runs with roles on the account.
  */
-function userClaims(db: Db, userId: number): { sub: string; email: string; name?: string } | undefined {
-  const user = userWithAccess(db, userId, ROLES_ON_ACCOUNTS)
+async function userClaims(db: Executor, userId: number): Promise<{ sub: string; email: string; name?: string } | undefined> {
+  const user = await userWithAccess(db, userId, ROLES_ON_ACCOUNTS)
   if (user === undefined) return undefined
   return { sub: String(userId), email: user.email, ...(user.name === null ? {} : { name: user.name }) }
 }
 
 /** OIDC Core §2. Signed, never encrypted: it travels only in a TLS response to its own client. */
 async function idToken(deps: OAuthDeps, subject: GrantSubject, nonce: string | null): Promise<string | undefined> {
-  const claims = userClaims(deps.db, subject.userId)
+  const claims = await userClaims(deps.tenant.db, subject.userId)
   if (claims === undefined) return undefined
   const { sub, ...rest } = claims
   const jwt = new SignJWT({ ...rest, ...(nonce === null ? {} : { nonce }) })
     .setProtectedHeader({ alg: ID_TOKEN_ALG, kid: deps.signingKey.kid, typ: 'JWT' })
-    .setIssuer(deps.publicBaseUrl)
+    .setIssuer(deps.tenant.urls.publicBaseUrl)
     .setSubject(sub)
     .setAudience(subject.clientId)
     .setIssuedAt()
@@ -540,7 +668,7 @@ async function exchangeCode(
 
   // Redeeming consumes the code whether or not the rest of this succeeds, so a
   // failed exchange cannot be retried with a different verifier.
-  const grant = redeemAuthorizationCode(deps.db, code)
+  const grant = await redeemAuthorizationCode(deps.tenant, code)
   if (grant === undefined || grant.clientId !== client.clientId) {
     return oauthError(c, 400, 'invalid_grant', 'That authorization code is not valid.')
   }
@@ -558,7 +686,7 @@ async function exchangeCode(
     return oauthError(c, 400, 'invalid_target', 'That resource is not one this server issues tokens for.')
   }
   // Access can go between consent and exchange — ADR-0012.
-  if (userWithAccess(deps.db, grant.userId, ROLES_ON_ACCOUNTS) === undefined) {
+  if ((await userWithAccess(deps.tenant.db, grant.userId, ROLES_ON_ACCOUNTS)) === undefined) {
     return oauthError(c, 400, 'invalid_grant', 'That authorization code is not valid.')
   }
 
@@ -568,12 +696,12 @@ async function exchangeCode(
     resource: grant.resource,
     scope: grant.scope,
   }
-  const tokens = issueTokens(deps.db, subject)
+  const tokens = await issueTokens(deps.tenant, subject)
   const id = hasScope(grant.scope, OPENID_SCOPE) ? await idToken(deps, subject, grant.nonce) : undefined
   return tokenResponse(c, tokens, id)
 }
 
-function exchangeRefreshToken(
+async function exchangeRefreshToken(
   deps: OAuthDeps,
   c: Context,
   client: RegisteredClient,
@@ -598,17 +726,17 @@ function exchangeRefreshToken(
 
   // The client is part of the lookup, so presenting someone else's token spends
   // nothing — see `redeemRefreshToken`.
-  const subject = redeemRefreshToken(deps.db, presented, client.clientId)
+  const subject = await redeemRefreshToken(deps.tenant, presented, client.clientId)
   if (subject === undefined) {
     return oauthError(c, 400, 'invalid_grant', 'That refresh token is not valid.')
   }
   // After the redemption, unlike the refusals above, and on purpose: a grant
   // whose account has lost access (ADR-0012) is dead, and spending it is the
   // right outcome rather than a cost.
-  if (userWithAccess(deps.db, subject.userId, ROLES_ON_ACCOUNTS) === undefined) {
+  if ((await userWithAccess(deps.tenant.db, subject.userId, ROLES_ON_ACCOUNTS)) === undefined) {
     return oauthError(c, 400, 'invalid_grant', 'That refresh token is not valid.')
   }
-  return tokenResponse(c, issueTokens(deps.db, subject))
+  return tokenResponse(c, await issueTokens(deps.tenant, subject))
 }
 
 function tokenResponse(c: Context, tokens: IssuedTokens, signedIdToken?: string | undefined) {
@@ -628,16 +756,16 @@ function tokenResponse(c: Context, tokens: IssuedTokens, signedIdToken?: string 
  * `client_secret_basic` or `client_secret_post`; a public client presents only
  * its id, and PKCE is what stands in for the secret it does not have.
  */
-function authenticateClient(
-  db: Db,
+async function authenticateClient(
+  ctx: PhiloTenantContext,
   c: Context,
   body: Record<string, unknown>,
-): RegisteredClient | undefined {
+): Promise<RegisteredClient | undefined> {
   const basic = parseBasicAuth(c.req.header('authorization'))
   const clientId = basic?.clientId ?? field(body, 'client_id')
   if (clientId === undefined) return undefined
 
-  const client = getClient(db, clientId)
+  const client = await getClient(ctx, clientId)
   if (client === undefined) return undefined
 
   if (client.clientSecretHash === null) return client
@@ -674,15 +802,33 @@ function parseBasicAuth(header: string | undefined): { clientId: string; clientS
  * Discovery, mounted at `/.well-known`. Public, and read by clients that have
  * no credential yet — which is the whole point of them.
  */
-export function createWellKnownRoutes(deps: { publicBaseUrl: string }): Hono {
+export function createWellKnownRoutes(deps: { tenant: PhiloTenantContext }): Hono {
   const routes = new Hono()
   routes.use('/*', cors())
   const prefix = '/.well-known'
   for (const path of [AUTHORIZATION_SERVER_METADATA_PATH, OPENID_CONFIGURATION_PATH]) {
-    routes.get(path.slice(prefix.length), (c) => c.json(authorizationServerMetadata(deps.publicBaseUrl)))
+    routes.get(path.slice(prefix.length), (c) => c.json(authorizationServerMetadata(deps.tenant.urls.publicBaseUrl)))
   }
   routes.get(PROTECTED_RESOURCE_METADATA_PATH.slice(prefix.length), (c) =>
-    c.json(protectedResourceMetadata(deps.publicBaseUrl, deps.publicBaseUrl)),
+    c.json(protectedResourceMetadata(deps.tenant.urls.publicBaseUrl, deps.tenant.urls.publicBaseUrl)),
   )
   return routes
+}
+
+/** The passkey answer the dialog's script put in the form, if any. */
+function passkeyResponse(
+  body: Record<string, unknown>,
+): { challengeId: string; response: AssertionAnswer } | undefined {
+  const raw = field(body, 'passkey')
+  const challengeId = field(body, 'challenge_id')
+  if (raw === undefined || raw === '' || challengeId === undefined || challengeId === '') return undefined
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || typeof (parsed as { id?: unknown }).id !== 'string') {
+      return undefined
+    }
+    return { challengeId, response: parsed as AssertionAnswer }
+  } catch {
+    return undefined
+  }
 }
