@@ -111,6 +111,9 @@ Two ways to authenticate, both bearer tokens:
   its own OIDC identity provider — dynamic client registration, PKCE, refresh
   tokens, one sign-in-and-consent page — or defers to one you already run.
 
+An agent can also be told when a lead arrives, writes back, books, comes due or
+goes quiet, through MCP events, and have a draft waiting for you to approve.
+
 There is also a hand-written `GET /llms.txt` — a tour of every machine-facing
 surface, written for an agent that has just arrived and has no credential yet.
 
@@ -160,8 +163,9 @@ lets MCP clients create, update, reorder and delete pipeline stages. `v0.12.0`
 adds Postgres, S3 file storage and moving an install between them. `v0.13.0`
 adds everything in [docs/ROADMAP.md](docs/ROADMAP.md) since: Philo's own forms,
 follow-ups, booking links, website chat, the lead portal, reports, AI help,
-backups and Spanish. Run the latest release unless you want `main`, which `:edge`
-tracks.
+backups and Spanish. `v0.14.0` adds bulk actions on the lead list, and MCP
+events and in-chat cards for agents. Run the latest release unless you want
+`main`, which `:edge` tracks.
 
 ## Naming
 

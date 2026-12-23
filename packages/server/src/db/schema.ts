@@ -60,3 +60,5 @@ export const totpFactors = tables.totpFactors
 export const recoveryCodes = tables.recoveryCodes
 export const passkeys = tables.passkeys
 export const portalLinks = tables.portalLinks
+export const agentEvents = tables.agentEvents
+export const agentEventSubscriptions = tables.agentEventSubscriptions

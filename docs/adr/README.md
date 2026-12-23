@@ -63,3 +63,6 @@ named `NNNN-short-kebab-title.md`.
 - [0039 — Operator tooling: backups, upgrades, sign-in factors, audit log](0039-operator-tooling.md)
 - [0040 — Translations](0040-translations.md)
 - [0041 — Lead portal: one link per lead, status, requests, bookings and messages](0041-lead-portal.md)
+- [0042 — Bulk actions: preview every lead, then apply only what was shown](0042-bulk-actions.md)
+- [0043 — MCP events: agents hear when a lead needs something](0043-mcp-events.md)
+- [0044 — MCP Apps: a lead, an email and a rule preview, shown in the chat](0044-mcp-apps.md)

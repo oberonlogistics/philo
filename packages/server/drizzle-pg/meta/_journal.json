@@ -169,6 +169,13 @@
       "when": 1798000000000,
       "tag": "0023_conversion_send_audit",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1798000000001,
+      "tag": "0023_agent_events",
+      "breakpoints": true
     }
   ]
 }

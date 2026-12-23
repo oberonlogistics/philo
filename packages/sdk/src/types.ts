@@ -1,4 +1,4 @@
-import type { ChangeType, ChecklistResult, ChecklistStatus, ContactKind, ConversionContactField, ConversionProvider, FieldAnswerOp, FieldType, LeadEventType, LeadSort, NextStepFilter, RuleCondition } from './limits.ts'
+import type { AgentEventName, ChangeType, ChecklistResult, ChecklistStatus, ContactKind, ConversionContactField, ConversionProvider, FieldAnswerOp, FieldType, LeadEventType, LeadSort, NextStepFilter, RuleCondition } from './limits.ts'
 
 // The REST shapes are the contract. Each one mirrors a response the server
 // builds; a change on either side lands in the same PR.
@@ -716,6 +716,81 @@ export interface StageEmailPreview {
   hash: string
 }
 
+/** What to do to many leads at once — ADR-0042. Mirrors packages/server/src/leads/bulk.ts. */
+export type BulkAction =
+  | {
+      type: 'move'
+      stageId: number
+      /** Send the stage's email to each lead it can go to. Default false. */
+      sendEmail?: boolean | undefined
+      /** One value for the field the stage asks for (ADR-0024), such as a close reason. */
+      answer?: FieldValue | undefined
+    }
+  | {
+      type: 'message'
+      /** Both take the stage email placeholders, such as `{{lead.name}}`. */
+      subject: string
+      /** Plain text. */
+      body: string
+      /** Save drafts for a person to approve instead of sending. */
+      draft?: boolean | undefined
+    }
+
+/** Why a bulk action leaves a lead alone. */
+export type BulkSkip =
+  | 'not_found'
+  | 'spam'
+  | 'unchanged'
+  | 'no_email'
+  | 'not_configured'
+  | 'duplicate_email'
+  | 'render_failed'
+
+export interface BulkEmail {
+  to: string
+  subject: string
+  text: string
+  /** Saved for a person to approve rather than sent — ADR-0019. */
+  draft: boolean
+}
+
+export interface BulkPreviewItem {
+  leadId: number
+  name: string | null
+  /** Where the lead is now, or null when there is no such lead. */
+  stage: { id: number; name: string; funnelId: number } | null
+  /** Null when the lead is ready. */
+  skipped: BulkSkip | null
+  /** Pass back in `applyBulk`, so only what was shown happens. Null when skipped. */
+  hash: string | null
+  email: BulkEmail | null
+  /** A move that asked for the stage's email: why this lead gets none. */
+  emailSkipped: StageEmailSkip | null
+  /** The move's `answer` overwrites a different one this lead has. */
+  replacesAnswer: boolean
+}
+
+export interface BulkPreview {
+  items: BulkPreviewItem[]
+  ready: number
+  skipped: number
+  /** A move's target, and whether entering it starts automatic follow-ups — ADR-0035. */
+  stage: { id: number; name: string; funnelId: number; isTerminal: boolean; startsSequence: boolean } | null
+}
+
+export interface BulkResultItem {
+  leadId: number
+  /** `changed`: no longer what the preview showed, so left alone. */
+  status: 'done' | 'skipped' | 'changed' | 'failed'
+  skipped: BulkSkip | null
+  email: 'sending' | 'draft' | null
+}
+
+export interface BulkResult {
+  results: BulkResultItem[]
+  done: number
+}
+
 /** An email to (or, from 5.3, from) a lead — ADR-0019. Mirrors packages/server/src/messages/service.ts. */
 export interface LeadMessage {
   id: number
@@ -985,6 +1060,8 @@ export interface Principal {
   role: Role
   /** How the timeline names this credential: `user:<id>`, `api_key:<id>` or `oauth:<client>`. */
   actor: string
+  /** Where a person opens Philo, for a client that links into it. */
+  appUrl: string
 }
 
 export interface VersionInfo {
@@ -1743,4 +1820,81 @@ export interface PasskeyRegistration {
     publicKeyAlgorithm: number
     transports?: string[]
   }
+}
+
+/** An event an agent asked for — ADR-0043. Ids, times and flags; read the lead for the rest. */
+export interface AgentEvent {
+  eventId: string
+  name: AgentEventName
+  occurredAt: string
+  /** `leadId` and `funnelId`, and what the event name adds. */
+  data: Record<string, unknown>
+  /** Where a reader that has handled this event resumes. */
+  cursor: number
+}
+
+export interface AgentEventPage {
+  events: AgentEvent[]
+  /** Pass as `after` next time. */
+  cursor: number
+  /** Events since `after` are no longer held: they are kept for a week. */
+  truncated: boolean
+  hasMore: boolean
+}
+
+export interface AgentEventQuery {
+  name: AgentEventName
+  /** The event's own filters, e.g. `{ funnelId: 1 }`. */
+  arguments?: Record<string, unknown> | undefined
+  /** Left out: start from now, and get only a cursor. */
+  after?: number | undefined
+  limit?: number | undefined
+}
+
+/** What tells one of a caller's subscriptions from another. */
+export interface AgentSubscriptionTarget {
+  name: string
+  arguments?: Record<string, unknown> | undefined
+  /** `https`, at a public address. */
+  url: string
+}
+
+export interface NewAgentSubscription extends AgentSubscriptionTarget {
+  /** The caller's own signing secret: `whsec_` and the base64 of 24 to 64 bytes. */
+  secret: string
+  cursor?: number | null | undefined
+  maxAgeMs?: number | undefined
+  /** Granted up to a day; null asks for no expiry, and gets the day. */
+  ttlMs?: number | null | undefined
+}
+
+export interface AgentDeliveryStatus {
+  /** False once retries ran out; subscribing again resumes it. */
+  active: boolean
+  lastDeliveryAt: string | null
+  lastError: 'connection_refused' | 'timeout' | 'tls_error' | 'http_4xx' | 'http_5xx' | 'challenge_failed' | null
+  failedSince: string | null
+}
+
+export interface AgentSubscriptionGrant {
+  id: string
+  /** Subscribe again before this, or it ends. */
+  refreshBefore: string
+  cursor: number
+  truncated: boolean
+  /** Only on a renewal. */
+  deliveryStatus?: AgentDeliveryStatus | undefined
+}
+
+export interface AgentSubscriptionRecord {
+  id: string
+  userId: number
+  /** The credential that subscribed, as the timeline names it. */
+  actor: string
+  name: AgentEventName
+  arguments: Record<string, unknown>
+  url: string
+  createdAt: string
+  expiresAt: string
+  deliveryStatus: AgentDeliveryStatus
 }

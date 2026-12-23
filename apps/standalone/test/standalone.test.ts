@@ -42,6 +42,7 @@ function createWebDir({ withPwaFiles = true } = {}): string {
   writeFileSync(join(dir, 'host', 'chrome.js'), 'window.PhiloHost = { mount() {} }')
   if (withPwaFiles) {
     writeFileSync(join(dir, 'sw.js'), 'self.addEventListener("push", () => {})')
+    writeFileSync(join(dir, 'build.json'), '{"build":"abc123"}')
     writeFileSync(join(dir, 'manifest.webmanifest'), '{"name":"Philo","short_name":"Philo"}')
   }
   return dir
@@ -97,6 +98,13 @@ describe('routing', () => {
     expect(await metadata.json()).toMatchObject({ authorization_servers: [TEST_PUBLIC_BASE_URL] })
   })
 
+  it('serves the MCP server card and its catalog', async () => {
+    const { app } = await standalone()
+    const catalog = (await (await app.request('/.well-known/ai-catalog.json')).json()) as { entries: { url: string }[] }
+    expect(catalog.entries[0]!.url).toBe(`${TEST_PUBLIC_BASE_URL}/mcp/server-card`)
+    expect(await (await app.request('/mcp/server-card')).json()).toMatchObject({ remotes: [{ url: `${TEST_PUBLIC_BASE_URL}/mcp` }] })
+  })
+
   it('keeps the server’s own protected-resource metadata at the bare path', async () => {
     const { app } = await standalone()
     const res = await app.request('/.well-known/oauth-protected-resource')
@@ -147,7 +155,7 @@ describe('static PWA', () => {
     )
   })
 
-  it.each(['/sw.js', '/manifest.webmanifest', '/icon-512.png', '/favicon.svg'])(
+  it.each(['/sw.js', '/build.json', '/manifest.webmanifest', '/icon-512.png', '/favicon.svg'])(
     '404s %s when the build did not emit it, instead of answering with the shell',
     async (path) => {
       // HTML where a script, a manifest or an icon was asked for fails inside
@@ -199,7 +207,7 @@ describe('caching', () => {
   })
 
   // A cached service worker is a deploy that never lands.
-  it.each(['/sw.js', '/manifest.webmanifest'])('makes %s revalidate', async (path) => {
+  it.each(['/sw.js', '/build.json', '/manifest.webmanifest'])('makes %s revalidate', async (path) => {
     const res = await (await standalone()).app.request(path)
     expect(res.headers.get('cache-control')).toBe('no-cache')
   })
@@ -384,6 +392,8 @@ describe('security headers', () => {
     ['/oauth/nope', 'GET'],
     ['/.well-known/openid-configuration', 'GET'],
     ['/.well-known/oauth-protected-resource/mcp', 'GET'],
+    ['/.well-known/ai-catalog.json', 'GET'],
+    ['/mcp/server-card', 'GET'],
     ['/version', 'GET'],
     ['/llms.txt', 'GET'],
     ['/mcp', 'POST'],
