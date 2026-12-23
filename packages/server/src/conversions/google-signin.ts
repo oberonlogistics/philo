@@ -8,8 +8,10 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
+import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
 import type { Db } from '../db/index.ts'
 import { err, ok, type Result } from '../result.ts'
+import { trimTrailingSlashes } from '../trim-slashes.ts'
 import { authorizationUrl, exchangeCode, googleProvider, isServiceAccount, type GoogleConfig } from './google.ts'
 import type { SendContext } from './provider.ts'
 import { findTarget, storeSecret, type ConversionError } from './service.ts'
@@ -39,25 +41,18 @@ function pendingOf(db: Db): Map<string, Pending> {
   return byState
 }
 
-/** Without trailing slashes. A loop, not a `/+$` pattern, which backtracks on a long run of them. */
-export function trimTrailingSlashes(url: string): string {
-  let end = url.length
-  while (end > 0 && url[end - 1] === '/') end -= 1
-  return url.slice(0, end)
-}
-
 export function googleRedirectUri(publicBaseUrl: string): string {
   return `${trimTrailingSlashes(publicBaseUrl)}${GOOGLE_CALLBACK_PATH}`
 }
 
 /** Google's consent page for this connection, or why it cannot have one. */
-export function startGoogleSignIn(
-  db: Db,
+export async function startGoogleSignIn(
+  ctx: PhiloTenantContext,
   funnelId: number,
   connectionId: number,
   publicBaseUrl: string,
-): Result<{ url: string; redirectUri: string }, ConversionError> {
-  const target = findTarget(db, funnelId, connectionId)
+): Promise<Result<{ url: string; redirectUri: string }, ConversionError>> {
+  const target = await findTarget(ctx, funnelId, connectionId)
   if (!target.ok) return target
   if (target.value.provider.id !== googleProvider.id) return err('invalid_provider')
   const config = target.value.config as unknown as GoogleConfig
@@ -65,7 +60,7 @@ export function startGoogleSignIn(
   const state = randomBytes(32).toString('base64url')
   const verifier = randomBytes(48).toString('base64url')
   const challenge = createHash('sha256').update(verifier).digest('base64url')
-  const pending = pendingOf(db)
+  const pending = pendingOf(ctx.db)
   while (pending.size >= MAX_PENDING) pending.delete(pending.keys().next().value!)
   pending.set(state, {
     funnelId,
@@ -88,11 +83,12 @@ export interface SignInFinish {
 
 /** The callback's work: check the state, trade the code, keep the refresh token. */
 export async function finishGoogleSignIn(
-  db: Db,
+  ctx: PhiloTenantContext,
   query: { state?: string | undefined; code?: string | undefined; error?: string | undefined },
   publicBaseUrl: string,
   context: SendContext,
 ): Promise<SignInFinish> {
+  const { db } = ctx
   const pending = query.state === undefined ? undefined : pendingOf(db).get(query.state)
   if (pending === undefined) return { result: 'expired' }
   // Single use, whatever happens next.
@@ -100,7 +96,7 @@ export async function finishGoogleSignIn(
   const { funnelId } = pending
   if (query.error !== undefined || query.code === undefined || query.code === '') return { result: 'denied', funnelId }
 
-  const target = findTarget(db, funnelId, pending.connectionId)
+  const target = await findTarget(ctx, funnelId, pending.connectionId)
   if (!target.ok || target.value.provider.id !== googleProvider.id) return { result: 'changed', funnelId }
   const config = target.value.config as unknown as GoogleConfig
   const secret = googleProvider.parseSecret(target.value.secret)
@@ -119,7 +115,7 @@ export async function finishGoogleSignIn(
     console.error(`Google sign-in for conversion connection ${pending.connectionId} failed: ${exchanged.error}`)
     return { result: 'failed', funnelId }
   }
-  const stored = storeSecret(db, funnelId, pending.connectionId, {
+  const stored = await storeSecret(ctx, funnelId, pending.connectionId, {
     clientSecret: secret.value.clientSecret,
     refreshToken: exchanged.value.refreshToken,
     account: exchanged.value.account,

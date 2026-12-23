@@ -15,6 +15,8 @@ describe('loadConfig', () => {
     const config = loadConfig({
       PHILO_PORT: '8080',
       PHILO_DATA_DIR: '/srv/philo-data',
+      PHILO_DB: 'postgres',
+      PHILO_DATABASE_URL: 'postgres://philo:secret@db.example.com/philo',
       PHILO_PUBLIC_BASE_URL: 'https://crm.example.com',
       PHILO_TRUSTED_PROXY: 'true',
       PHILO_APP_URL: 'https://app.example.com/',
@@ -35,6 +37,7 @@ describe('loadConfig', () => {
     expect(config).toEqual({
       port: 8080,
       dataDir: '/srv/philo-data',
+      database: { kind: 'postgres', url: 'postgres://philo:secret@db.example.com/philo' },
       publicBaseUrl: 'https://crm.example.com',
       trustProxy: true,
       appUrl: 'https://app.example.com',
@@ -57,6 +60,9 @@ describe('loadConfig', () => {
       webAssetOrigins: [],
       attachmentQuota: { leadBytes: 50 * 1024 * 1024, totalBytes: 2048 * 1024 * 1024 },
       smtpReceiver: undefined,
+      storage: { kind: 'fs' },
+      backup: { kind: 'disk', dir: '/srv/philo-data/backups' },
+      updateCheck: true,
     })
   })
 
@@ -110,6 +116,32 @@ describe('loadConfig', () => {
     // Without the role scopes, nothing changes: one account, no agent scope to advertise.
     expect(config.externalIdp?.roles).toBeUndefined()
     expect(config.externalIdp?.agentScope).toBeUndefined()
+  })
+
+  describe('database (ADR-0027)', () => {
+    it('is the SQLite file unless PHILO_DB says otherwise', () => {
+      expect(loadConfig({}).database).toEqual({ kind: 'sqlite' })
+      expect(loadConfig({ PHILO_DB: '' }).database).toEqual({ kind: 'sqlite' })
+    })
+
+    it('refuses an unknown database', () => {
+      expect(() => loadConfig({ PHILO_DB: 'mysql' })).toThrow(/PHILO_DB must be sqlite or postgres/)
+    })
+
+    it('needs a postgres URL for Postgres', () => {
+      expect(() => loadConfig({ PHILO_DB: 'postgres' })).toThrow(/needs PHILO_DATABASE_URL/)
+      expect(() => loadConfig({ PHILO_DB: 'postgres', PHILO_DATABASE_URL: 'mysql://db.example.com/philo' })).toThrow(
+        /must start with postgres:\/\//,
+      )
+      expect(loadConfig({ PHILO_DB: 'postgres', PHILO_DATABASE_URL: 'postgresql://db.example.com/philo' }).database).toEqual({
+        kind: 'postgres',
+        url: 'postgresql://db.example.com/philo',
+      })
+    })
+
+    it('refuses a database URL without PHILO_DB, rather than ignore it', () => {
+      expect(() => loadConfig({ PHILO_DATABASE_URL: 'postgres://db.example.com/philo' })).toThrow(/set PHILO_DB=postgres/)
+    })
   })
 
   describe('role scopes (ADR-0012)', () => {
@@ -335,4 +367,58 @@ describe('loadConfig', () => {
       expect(() => loadConfig({ PHILO_PUBLIC_BASE_URL: url })).toThrow(/PHILO_PUBLIC_BASE_URL/)
     },
   )
+})
+
+describe('file storage', () => {
+  const s3 = {
+    PHILO_STORAGE: 's3',
+    PHILO_S3_BUCKET: 'philo-files',
+    PHILO_S3_ACCESS_KEY_ID: 'KEYID',
+    PHILO_S3_SECRET_ACCESS_KEY: 'secret',
+  }
+
+  it('keeps files on disk by default', () => {
+    expect(loadConfig({}).storage).toEqual({ kind: 'fs' })
+    expect(loadConfig({ PHILO_STORAGE: 'fs' }).storage).toEqual({ kind: 'fs' })
+  })
+
+  it('reads an AWS bucket, addressed by host name', () => {
+    expect(loadConfig({ ...s3, PHILO_S3_REGION: 'eu-west-1' }).storage).toEqual({
+      kind: 's3',
+      bucket: 'philo-files',
+      region: 'eu-west-1',
+      endpoint: 'https://s3.eu-west-1.amazonaws.com',
+      pathStyle: false,
+      accessKeyId: 'KEYID',
+      secretAccessKey: 'secret',
+      prefix: '',
+    })
+  })
+
+  it('reads an S3-compatible endpoint, path style unless told otherwise', () => {
+    const storage = loadConfig({ ...s3, PHILO_S3_ENDPOINT: 'https://files.example.com/ignored', PHILO_S3_PREFIX: '/philo' })
+      .storage
+    expect(storage).toMatchObject({ endpoint: 'https://files.example.com', pathStyle: true, prefix: 'philo/', region: 'us-east-1' })
+    expect(loadConfig({ ...s3, PHILO_S3_ENDPOINT: 'https://files.example.com', PHILO_S3_PATH_STYLE: 'false' }).storage)
+      .toMatchObject({ pathStyle: false })
+  })
+
+  it('reads a customer-provided encryption key, and refuses one that is not 32 bytes or has no bucket', () => {
+    const key = Buffer.alloc(32, 7).toString('base64')
+    expect(loadConfig({ ...s3, PHILO_S3_ENCRYPTION_KEY: key }).storage).toMatchObject({ encryptionKey: key })
+    expect(() => loadConfig({ ...s3, PHILO_S3_ENCRYPTION_KEY: Buffer.alloc(16).toString('base64') })).toThrow(
+      /PHILO_S3_ENCRYPTION_KEY/,
+    )
+    expect(() => loadConfig({ ...s3, PHILO_S3_ENCRYPTION_KEY: 'not base64!' })).toThrow(/PHILO_S3_ENCRYPTION_KEY/)
+    expect(() => loadConfig({ PHILO_S3_ENCRYPTION_KEY: key })).toThrow(/PHILO_S3_ENCRYPTION_KEY/)
+  })
+
+  it('refuses incomplete or contradictory settings', () => {
+    expect(() => loadConfig({ PHILO_STORAGE: 'gcs' })).toThrow(/PHILO_STORAGE/)
+    expect(() => loadConfig({ PHILO_S3_BUCKET: 'philo-files' })).toThrow(/PHILO_S3_BUCKET/)
+    expect(() => loadConfig({ ...s3, PHILO_S3_BUCKET: '' })).toThrow(/PHILO_S3_BUCKET/)
+    expect(() => loadConfig({ ...s3, PHILO_S3_SECRET_ACCESS_KEY: undefined })).toThrow(/PHILO_S3_SECRET_ACCESS_KEY/)
+    expect(() => loadConfig({ ...s3, PHILO_S3_PATH_STYLE: 'maybe' })).toThrow(/PHILO_S3_PATH_STYLE/)
+    expect(() => loadConfig({ ...s3, PHILO_S3_ENDPOINT: 'not a url' })).toThrow(/PHILO_S3_ENDPOINT/)
+  })
 })

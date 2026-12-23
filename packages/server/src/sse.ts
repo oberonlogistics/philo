@@ -37,18 +37,51 @@ const HEADERS = {
 } as const
 
 /**
+ * A count shared by every tenant's app in a process — ADR-0030 — so many
+ * tenants' allowances cannot add up past what one process can hold.
+ */
+export class SlotCeiling {
+  #held = 0
+  readonly max: number
+
+  constructor(max = MAX_STREAMS_PER_PROCESS) {
+    this.max = max
+  }
+
+  /** Takes a slot, or returns undefined at the ceiling. The release is safe to call more than once. */
+  acquire(): (() => void) | undefined {
+    if (this.#held >= this.max) return undefined
+    this.#held += 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.#held -= 1
+    }
+  }
+}
+
+/**
  * Who holds which open stream. Keyed on the user, not the credential, so every
  * session, API key and OAuth grant of an account draws on the same allowance.
- * One per app, and one app per process.
+ * One per app, so one per tenant (ADR-0030); `ceiling`, when given, is shared
+ * with the process's other tenants.
  */
 export class StreamSlots {
   readonly #perUser = new Map<number, number>()
   #total = 0
 
-  constructor(
-    readonly maxPerUser = MAX_STREAMS_PER_USER,
-    readonly maxTotal = MAX_STREAMS_PER_PROCESS,
-  ) {}
+  readonly maxPerUser: number
+  readonly maxTotal: number
+  readonly #ceiling: SlotCeiling | undefined
+
+  // Plain fields, not parameter properties: the CLI runs this file through
+  // Node's type stripping, which refuses them.
+  constructor(maxPerUser = MAX_STREAMS_PER_USER, maxTotal = MAX_STREAMS_PER_PROCESS, ceiling?: SlotCeiling) {
+    this.maxPerUser = maxPerUser
+    this.maxTotal = maxTotal
+    this.#ceiling = ceiling
+  }
 
   /**
    * Takes a slot for `userId`, or returns undefined when either ceiling is
@@ -58,12 +91,15 @@ export class StreamSlots {
   acquire(userId: number): (() => void) | undefined {
     const held = this.#perUser.get(userId) ?? 0
     if (held >= this.maxPerUser || this.#total >= this.maxTotal) return undefined
+    const shared = this.#ceiling === undefined ? () => {} : this.#ceiling.acquire()
+    if (shared === undefined) return undefined
     this.#perUser.set(userId, held + 1)
     this.#total += 1
     let released = false
     return () => {
       if (released) return
       released = true
+      shared()
       this.#total -= 1
       const remaining = (this.#perUser.get(userId) ?? 1) - 1
       if (remaining > 0) this.#perUser.set(userId, remaining)
@@ -94,8 +130,30 @@ export function openEventStream(
   return eventStream(subscribe, tuning, release)
 }
 
+/**
+ * A stream for a public caller — the chat widget, ADR-0038 — charged to `key`
+ * in `slots` instead of a user. Undefined past a ceiling. `headers` adds the
+ * CORS answer.
+ */
+export function openKeyedEventStream(
+  slots: StreamSlots,
+  key: number,
+  subscribe: Subscribe,
+  tuning: LiveTuning = {},
+  headers: Record<string, string> = {},
+): Response | undefined {
+  const release = slots.acquire(key)
+  if (release === undefined) return undefined
+  return eventStream(subscribe, tuning, release, headers)
+}
+
 /** `onClose` runs once, whichever way the stream ends. */
-function eventStream(subscribe: Subscribe, tuning: LiveTuning, onClose: () => void): Response {
+function eventStream(
+  subscribe: Subscribe,
+  tuning: LiveTuning,
+  onClose: () => void,
+  headers: Record<string, string> = {},
+): Response {
   const encoder = new TextEncoder()
   let cleanup: () => void = onClose
 
@@ -142,5 +200,5 @@ function eventStream(subscribe: Subscribe, tuning: LiveTuning, onClose: () => vo
     throw error
   }
 
-  return new Response(body, { headers: HEADERS })
+  return new Response(body, { headers: { ...HEADERS, ...headers } })
 }

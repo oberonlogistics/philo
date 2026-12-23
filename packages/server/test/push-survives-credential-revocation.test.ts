@@ -11,13 +11,12 @@ import {
   jsonPost,
   operatorAuth,
   setupAdmin,
-  TEST_APP_URL,
   TEST_PUBLIC_BASE_URL,
   type TestApp,
 } from './support/app.ts'
 
-afterEach(() => {
-  cleanupTestApps()
+afterEach(async () => {
+  await cleanupTestApps()
 })
 
 /**
@@ -55,17 +54,16 @@ function recordingPush(): { sent: RecordedPush[]; send: SendPush } {
 }
 
 /** Production lead-push hook, with the outbound push service replaced by `send`. */
-function appWithPush(send: SendPush): TestApp {
+async function appWithPush(send: SendPush): Promise<TestApp> {
   let testApp: TestApp
   const hook = createLeadPushHook({
-    get db() {
-      return testApp.db
+    get tenant() {
+      return testApp.tenant
     },
-    appUrl: TEST_APP_URL,
     vapidKeys: { publicKey: 'test-public-key', privateKey: 'test-private-key' },
     send,
   })
-  testApp = createTestApp({ onLeadCreated: hook })
+  testApp = await createTestApp({ onLeadCreated: hook })
   return testApp
 }
 
@@ -91,12 +89,11 @@ function pathOf(url: string): string {
   return parsed.pathname
 }
 
-function endpointsFor(testApp: TestApp, userId: number): string[] {
-  return testApp.db
+async function endpointsFor(testApp: TestApp, userId: number): Promise<string[]> {
+  return (await testApp.db
     .select({ endpoint: pushSubscriptions.endpoint })
     .from(pushSubscriptions)
-    .where(eq(pushSubscriptions.userId, userId))
-    .all()
+    .where(eq(pushSubscriptions.userId, userId)))
     .map((row) => row.endpoint)
     .toSorted()
 }
@@ -142,22 +139,22 @@ async function accountWithStolenBearer(testApp: TestApp, admin: string, email: s
   const { user, inviteUrl } = (await invited.json()) as { user: { id: number }; inviteUrl: string }
   expect((await testApp.app.request(pathOf(inviteUrl), form({ name: 'Sam', password: CURRENT_PASSWORD }))).status).toBe(302)
 
-  const stolen = issueTokens(
-    testApp.db,
+  const stolen = await issueTokens(
+    testApp.tenant,
     { clientId: FIRST_PARTY_CLIENT_ID, userId: user.id, resource: null, scope: 'openid operator' },
     new Date(Date.now() - 5000),
   )
   const stolenBearer = `Bearer ${stolen.accessToken}`
-  const currentBearer = operatorAuth(testApp, user.id)
+  const currentBearer = await operatorAuth(testApp, user.id)
   return { userId: user.id, stolenBearer, currentBearer }
 }
 
 describe('push subscriptions and credential revocation', () => {
   it('drops the account devices when that account changes its password, then stops delivering leads to them', async () => {
     const push = recordingPush()
-    const testApp = appWithPush(push.send)
+    const testApp = await appWithPush(push.send)
     const admin = await setupAdmin(testApp)
-    const adminId = testApp.db.select({ id: users.id }).from(users).all()[0]!.id
+    const adminId = (await testApp.db.select({ id: users.id }).from(users))[0]!.id
     const { userId, stolenBearer, currentBearer } = await accountWithStolenBearer(testApp, admin, 'sam@example.com')
 
     // The stolen bearer is enough to point later leads at an endpoint it chose.
@@ -182,16 +179,15 @@ describe('push subscriptions and credential revocation', () => {
     // in that same write — not on the next send.
     const stolenAfter = (await testApp.app.request('/api/v1/leads', as(stolenBearer))).status
     const currentAfter = (await testApp.app.request('/api/v1/leads', as(currentBearer))).status
-    const devicesAfterChange = endpointsFor(testApp, userId)
-    expect(endpointsFor(testApp, adminId)).toEqual([COLLEAGUE])
+    const devicesAfterChange = await endpointsFor(testApp, userId)
+    expect(await endpointsFor(testApp, adminId)).toEqual([COLLEAGUE])
 
     const mark = push.sent.length
     const second = { name: 'Riley Chen', email: 'riley@example.com', phone: '555-0199' }
     await submitLead(testApp, second)
-    const stillStored = testApp.db
+    const stillStored = (await testApp.db
       .select({ endpoint: pushSubscriptions.endpoint })
-      .from(pushSubscriptions)
-      .all()
+      .from(pushSubscriptions))
       .map((row) => row.endpoint)
     const after = await waitForDelivery(push.sent, mark, stillStored)
     const toAttacker = after.find((entry) => entry.endpoint === ATTACKER)
@@ -216,14 +212,14 @@ describe('push subscriptions and credential revocation', () => {
     await submitLead(testApp, third)
     const renewed = await waitForDelivery(push.sent, renewedAt, [COLLEAGUE, RENEWED])
     expect(renewed.map((entry) => entry.endpoint)).not.toContain(ATTACKER)
-    expect(testApp.db.select({ id: leads.id }).from(leads).orderBy(desc(leads.id)).all()).toHaveLength(3)
+    expect(await testApp.db.select({ id: leads.id }).from(leads).orderBy(desc(leads.id))).toHaveLength(3)
   })
 
   it('drops the account devices when a reset link is completed, then stops delivering leads to them', async () => {
     const push = recordingPush()
-    const testApp = appWithPush(push.send)
+    const testApp = await appWithPush(push.send)
     const admin = await setupAdmin(testApp)
-    const adminId = testApp.db.select({ id: users.id }).from(users).all()[0]!.id
+    const adminId = (await testApp.db.select({ id: users.id }).from(users))[0]!.id
     const { userId, stolenBearer } = await accountWithStolenBearer(testApp, admin, 'sam@example.com')
 
     await subscribe(testApp, stolenBearer, ATTACKER)
@@ -241,20 +237,19 @@ describe('push subscriptions and credential revocation', () => {
     const { resetUrl } = (await issued.json()) as { resetUrl: string }
     // Issuing the link changes nothing: the stolen bearer and its device still work.
     expect((await testApp.app.request('/api/v1/leads', as(stolenBearer))).status).toBe(200)
-    expect(endpointsFor(testApp, userId)).toEqual([ATTACKER])
+    expect(await endpointsFor(testApp, userId)).toEqual([ATTACKER])
 
     expect((await testApp.app.request(pathOf(resetUrl), form({ password: RESET_PASSWORD }))).status).toBe(302)
     const stolenAfter = (await testApp.app.request('/api/v1/leads', as(stolenBearer))).status
-    const devicesAfterReset = endpointsFor(testApp, userId)
-    expect(endpointsFor(testApp, adminId)).toEqual([COLLEAGUE])
+    const devicesAfterReset = await endpointsFor(testApp, userId)
+    expect(await endpointsFor(testApp, adminId)).toEqual([COLLEAGUE])
 
     const mark = push.sent.length
     const second = { name: 'Riley Chen', email: 'riley@example.com', phone: '555-0199' }
     await submitLead(testApp, second)
-    const stillStored = testApp.db
+    const stillStored = (await testApp.db
       .select({ endpoint: pushSubscriptions.endpoint })
-      .from(pushSubscriptions)
-      .all()
+      .from(pushSubscriptions))
       .map((row) => row.endpoint)
     const after = await waitForDelivery(push.sent, mark, stillStored)
     const toAttacker = after.find((entry) => entry.endpoint === ATTACKER)

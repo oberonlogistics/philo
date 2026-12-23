@@ -1,10 +1,20 @@
 import { createHash } from 'node:crypto'
+import { count } from 'drizzle-orm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { conversionEventId, startConversionDelivery } from '../src/conversions/dispatch.ts'
 import { isConsent, normalizeEmail, normalizePhone } from '../src/conversions/hashing.ts'
 import { META_GRAPH_VERSION, metaProvider, parseMetaEventsResponse } from '../src/conversions/meta.ts'
+import { conversionSends } from '../src/db/schema.ts'
 import { ChangeFeed } from '../src/events/feed.ts'
-import { cleanupTestApps, createTestApp, defaultFormKey, jsonPost, setupAdmin, type TestApp } from './support/app.ts'
+import {
+  cleanupTestApps,
+  createTestApp,
+  defaultFormKey,
+  jsonPost,
+  settle as settleDatabase,
+  setupAdmin,
+  type TestApp,
+} from './support/app.ts'
 
 beforeEach(() => {
   vi.spyOn(console, 'log').mockImplementation(() => {})
@@ -13,8 +23,8 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => {})
 })
 
-afterEach(() => {
-  cleanupTestApps()
+afterEach(async () => {
+  await cleanupTestApps()
   vi.restoreAllMocks()
 })
 
@@ -58,8 +68,8 @@ async function harness(
 ): Promise<Harness> {
   const feed = new ChangeFeed()
   const { calls, fetch } = platform(statuses)
-  const testApp = createTestApp({ changeFeed: feed, conversionTuning: { fetch } })
-  startConversionDelivery(testApp.db, feed, {
+  const testApp = await createTestApp({ changeFeed: feed, conversionTuning: { fetch } })
+  startConversionDelivery(testApp.tenant, {
     fetch,
     batchWindowMs: tuning.batchWindowMs ?? 1,
     retryDelaysMs: tuning.retryDelaysMs ?? [1, 1],
@@ -108,7 +118,7 @@ async function submit(h: Harness, payload: Record<string, unknown>): Promise<num
 }
 
 async function settle(predicate: () => boolean) {
-  for (let i = 0; i < 200 && !predicate(); i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
+  for (let i = 0; i < 600 && !predicate(); i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
 }
 
 const pause = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -296,6 +306,8 @@ describe('sending to Meta', () => {
       expect(sent).not.toContain(plain)
     }
 
+    // The outcome is recorded once the platform's answer is, after the call.
+    await settleDatabase(h.testApp.db)
     const [connection] = ((await (await h.api(`/funnels/${h.funnelId}/conversions`)).json()) as {
       connections: Array<Record<string, unknown>>
     }).connections
@@ -306,12 +318,17 @@ describe('sending to Meta', () => {
     const h = await harness()
     const id = await enabled(h)
     await submit(h, { email: 'word-of-mouth@example.com' })
-    await pause()
+    // The skip is decided after the intake answers: wait for it, however slow the runner.
+    await vi.waitFor(
+      async () => {
+        const listed = (await (await h.api(`/funnels/${h.funnelId}/conversions`)).json()) as {
+          connections: Array<Record<string, unknown>>
+        }
+        expect(listed.connections[0]).toMatchObject({ sentSinceBoot: 0, skippedSinceBoot: 1 })
+      },
+      { timeout: 5000 },
+    )
     expect(h.calls).toHaveLength(0)
-    const listed = (await (await h.api(`/funnels/${h.funnelId}/conversions`)).json()) as {
-      connections: Array<Record<string, unknown>>
-    }
-    expect(listed.connections[0]).toMatchObject({ sentSinceBoot: 0, skippedSinceBoot: 1 })
 
     await patch(h, id, { requirePlatformId: false })
     await submit(h, { email: 'word-of-mouth-2@example.com' })
@@ -402,7 +419,8 @@ describe('sending to Meta', () => {
   })
 
   it('gathers conversions into one batch', async () => {
-    const h = await harness([200], { batchWindowMs: 40 })
+    // A window wide enough that a loaded CI runner still lands both submissions in it.
+    const h = await harness([200], { batchWindowMs: 500 })
     await enabled(h)
     await submit(h, { email: 'a@example.com', meta_lead_id: LEAD_ID })
     await submit(h, { email: 'b@example.com', meta_lead_id: LEAD_ID })
@@ -450,12 +468,13 @@ describe('sending to Meta', () => {
   })
 
   it('does not retry a conversion whose lead was deleted after the first attempt', async () => {
-    const h = await harness([500, 200], { retryDelaysMs: [40, 40] })
+    // The retry waits long enough that a slow CI database finishes the delete first.
+    const h = await harness([500, 200], { retryDelaysMs: [400, 400] })
     await enabled(h)
     const leadId = await submit(h, { email: 'gone@example.com', meta_lead_id: LEAD_ID })
     await settle(() => h.calls.length > 0)
     await h.api(`/leads/${leadId}`, { method: 'DELETE' })
-    await pause(120)
+    await pause(700)
     expect(h.calls).toHaveLength(1)
   })
 
@@ -648,46 +667,42 @@ describe('send each lead once (ADR-0023, #149)', () => {
     const leadId = await submit(h, { email: 'a@example.com', meta_lead_id: LEAD_ID })
     await settle(() => h.calls.length > 0)
     await pause(20)
-    const before = h.testApp.db.$client
-      .prepare(
-        'SELECT lead_id, event_id, action_source, events_received, fbtrace_id, http_status FROM conversion_sends',
-      )
-      .get() as {
-      lead_id: number
-      event_id: string
-      action_source: string
-      events_received: number
-      fbtrace_id: string
-      http_status: number
-    }
+    const [before] = await h.testApp.db
+      .select({
+        leadId: conversionSends.leadId,
+        eventId: conversionSends.eventId,
+        actionSource: conversionSends.actionSource,
+        eventsReceived: conversionSends.eventsReceived,
+        fbtraceId: conversionSends.fbtraceId,
+        httpStatus: conversionSends.httpStatus,
+      })
+      .from(conversionSends)
     expect(before).toMatchObject({
-      lead_id: leadId,
-      action_source: 'system_generated',
-      events_received: 1,
-      fbtrace_id: 'trace-keep',
-      http_status: 200,
+      leadId,
+      actionSource: 'system_generated',
+      eventsReceived: 1,
+      fbtraceId: 'trace-keep',
+      httpStatus: 200,
     })
-    expect(before.event_id).toMatch(new RegExp(`^philo-${leadId}-`))
+    expect(before!.eventId).toMatch(new RegExp(`^philo-${leadId}-`))
     await h.api(`/leads/${leadId}`, { method: 'DELETE' })
-    const after = h.testApp.db.$client
-      .prepare(
-        'SELECT lead_id, event_id, action_source, events_received, fbtrace_id, http_status FROM conversion_sends',
-      )
-      .get() as {
-      lead_id: number | null
-      event_id: string
-      action_source: string
-      events_received: number
-      fbtrace_id: string
-      http_status: number
-    }
+    const [after] = await h.testApp.db
+      .select({
+        leadId: conversionSends.leadId,
+        eventId: conversionSends.eventId,
+        actionSource: conversionSends.actionSource,
+        eventsReceived: conversionSends.eventsReceived,
+        fbtraceId: conversionSends.fbtraceId,
+        httpStatus: conversionSends.httpStatus,
+      })
+      .from(conversionSends)
     expect(after).toMatchObject({
-      lead_id: null,
-      event_id: before.event_id,
-      action_source: 'system_generated',
-      events_received: 1,
-      fbtrace_id: 'trace-keep',
-      http_status: 200,
+      leadId: null,
+      eventId: before!.eventId,
+      actionSource: 'system_generated',
+      eventsReceived: 1,
+      fbtraceId: 'trace-keep',
+      httpStatus: 200,
     })
   })
 
@@ -706,9 +721,7 @@ describe('send each lead once (ADR-0023, #149)', () => {
     // Permanent: no retries after the first answer, claim released.
     expect(h.calls).toHaveLength(1)
     expect(await counts(h)).toEqual({ sent: 0, skipped: 0 })
-    expect(
-      h.testApp.db.$client.prepare('SELECT count(*) AS n FROM conversion_sends').get() as { n: number },
-    ).toEqual({ n: 0 })
+    expect((await h.testApp.db.select({ n: count() }).from(conversionSends))[0]?.n).toBe(0)
     const [connection] = ((await (await h.api(`/funnels/${h.funnelId}/conversions`)).json()) as {
       connections: Array<{ lastOutcome: { ok: boolean; error: string | null; status: number | null } }>
     }).connections

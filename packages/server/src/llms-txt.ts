@@ -1,4 +1,5 @@
 import { VERSION } from './version.ts'
+import { trimTrailingSlashes } from './trim-slashes.ts'
 
 /**
  * The agent tour — DESIGN.md (MCP surface): a public, hand-written `GET
@@ -15,8 +16,8 @@ import { VERSION } from './version.ts'
  * the base URL is the one the caller already used to ask.
  */
 export function llmsTxt(publicBaseUrl: string, mcpUrl: string): string {
-  const base = publicBaseUrl.replace(/\/+$/, '')
-  const mcp = mcpUrl.replace(/\/+$/, '')
+  const base = trimTrailingSlashes(publicBaseUrl)
+  const mcp = trimTrailingSlashes(mcpUrl)
   return `# Philo
 
 > Philo is a self-hosted CRM that serves exactly one business. Leads arrive from
@@ -91,7 +92,9 @@ else needs an admin — funnel and stage changes, all of /settings (email
 settings and templates, reads included) and all of /webhooks. A call that needs
 an admin answers 403 \`{"error":"admin_required"}\`; GET /auth/principal says
 which role your credential has. GET /users lists the people on the
-instance and GET/PATCH /account is your own; inviting, changing and
+instance and GET/PATCH /account is your own (\`language\`: \`en\`, \`es\` or null
+to follow the browser, ADR-0040; the business's \`leadLanguage\` is in
+/settings/email); inviting, changing and
 deactivating people is admin-only, and the API only (there are no people tools
 over MCP). Over MCP, a user's token lists only the tools a
 user can call.
@@ -124,7 +127,8 @@ Call \`tools/list\` for the schemas. In outline (the funnel and stage changes,
 email and webhook tools are for admins):
 
 - Funnels: \`list_funnels\`, \`create_funnel\`, \`update_funnel\`,
-  \`delete_funnel\`. Stage and template tools take an optional \`funnelId\`.
+  \`delete_funnel\`, \`funnel_report\`. Stage and template tools take an
+  optional \`funnelId\`.
 - Leads: \`list_leads\` (funnel, stage, form, spam, date and typed field
   filters and a full-text \`search\`), \`get_lead\` (record, attachments and
   whole timeline), \`create_lead\`, \`update_lead\` (contact, \`details\`,
@@ -172,6 +176,36 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   and \`approval\` (\`off\`, \`agents\` or \`everyone\`): email held for a
   person to approve. Only a person signed in to Philo changes \`approval\`.
   A funnel holding leads will not delete, and neither will the last one left.
+- GET /forms/{id} — an intake form: \`intakeUrl\`, and the page Philo serves
+  for it (\`pageUrl\`, \`definition\`), both null when it has none.
+- PATCH /forms/{id} (admin) — \`{ definition }\` replaces the page's
+  questions; \`{ definition: null }\` stops serving it. A definition has a
+  \`title\` and \`questions\`, each with an \`id\` slug, a \`kind\` (contact,
+  field, text, file, consent), a \`label\`, and optional \`required\` and
+  \`showIf: { question, answers }\`. It must ask for an email or a phone.
+  Refused with 422 \`invalid_definition\` and \`key\` naming the part.
+- POST /funnels/{id}/import (admin, body \`text/csv\`, at most 2 MB and 2,000
+  rows; \`?dryRun=true\` only checks) — files each row as a lead, sending no
+  email. Columns: \`name\`, \`email\`, \`phone\` (one of those two
+  required), \`source\`, \`stage\` (a stage name), \`created_at\`,
+  \`field:<key>\` for a typed field; any other column is an intake key. Any
+  row in error files nothing: 422 \`invalid_rows\` lists them.
+- GET /funnels/{id}/report?from=&to=&target=&by= — how the funnel performs
+  for the leads created from \`from\` to \`to\` (days in the business time
+  zone, both inclusive, at most 366; default the last 90 days). A lead counts
+  in the funnel it entered; spam is left out, and erased leads are gone. Gives
+  new leads by ISO week, each stage's leads reached and in it now, time in
+  stage (median and p90 of finished stays, in seconds, and open stays), moves
+  by \`person\`, \`rule\`, \`agent\` or \`system\`, a breakdown \`by\` \`form\`
+  (default), \`utm_source\`, \`utm_medium\`, \`utm_campaign\` or \`platform\`
+  (the largest 25 groups, the rest as \`(other)\`) with conversion to an
+  optional \`target\` stage, and close reasons on terminal stages that ask for
+  a field. \`model\` (ADR-0037) sets how a UTM or platform breakdown credits
+  each lead: \`lead\` (default, the attribution it arrived with), or
+  \`first_touch\`, \`last_touch\` or \`linear\` across its website visits
+  before it became a lead; \`linear\` gives counts to two decimals, and a lead
+  with no visits counts as it arrived. Errors: \`invalid_range\`, \`invalid_by\`,
+  \`invalid_model\`, \`invalid_target\`.
 - GET /funnels/{id}/fields, POST /funnels/{id}/fields, PATCH and DELETE
   /funnels/{id}/fields/{fieldId}, POST /funnels/{id}/fields/reorder — a funnel's
   typed fields: \`{"key", "label", "type", "options", "intakeKeys"}\`. \`type\` is
@@ -191,7 +225,7 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
 - GET /funnels/{id}/rules, POST /funnels/{id}/rules, PATCH and DELETE
   /funnels/{id}/rules/{ruleId}, POST /funnels/{id}/rules/{ruleId}/preview,
   POST /funnels/{id}/rules/{ruleId}/enable — stage rules:
-  \`{"fromStageId", "condition", "hours", "answers", "toStageId"}\`. A lead in
+  \`{"fromStageId", "condition", "hours", "answers", "visitPath", "toStageId"}\`. A lead in
   \`fromStageId\` moves once every condition holds. \`condition\` is
   \`time_in_stage\` or \`no_contact\` (hours without contact, counted from the
   later of the last contact and the stage entry), or null with \`hours\` for no
@@ -202,7 +236,11 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   \`in\` and multi_select \`includes\`, with a list of option values; or on
   the checklist: \`{"checklist": "pass"|"flag"|"pending"}\` for the overall
   result, \`{"check": "<item key>", "result": "pass"|"flag"|"unknown"}\` for
-  one item. A rule must test something. A rule is created off.
+  one item. \`visitPath\` (ADR-0037, needs website tracking) is a path
+  prefix such as \`/pricing\`, or \`/\` for any page: the lead must have
+  viewed a matching page on your site since entering the stage; anything not
+  starting with \`/\`, or with \`?\`, \`#\` or a space, is 400
+  \`invalid_visit_path\`. A rule must test something. A rule is created off.
   \`preview\` answers \`{"total", "leads"}\`, who it would move now (a body
   with any of the five previews an unsaved edit); \`enable\` takes
   \`{"expectedCount"}\`, the total you showed the person, and is a 409
@@ -242,7 +280,13 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
 - POST /leads — files a lead by hand: \`name\`, \`email\`, \`phone\`, \`source\`,
   \`funnelId\`, \`stageId\`, \`fields\`, \`fieldValues\`. At least one of email
   or phone. \`fields\` fill typed fields as intake does. Sends no email.
-- GET /leads/{id} — the lead, its attachments and its whole timeline, oldest first.
+- GET /leads/export — the leads the same filters match (no paging, at most
+  10,000), as one \`text/csv\` file: the lead's own columns, \`field:<key>\`
+  per typed field, then \`details\` and \`intake\` as JSON. A downloaded file
+  is out of erasure's reach.
+- GET /leads/{id} — the lead, its attachments and its whole timeline, oldest first,
+  and \`related\`: up to 10 other leads with the same email or phone (last ten
+  digits), newest first, each with \`matchedOn\`. A hint, never merged.
 - GET /leads/{id}/events — the timeline alone, newest first and paged:
   \`?types=note_added,stage_changed&limit=&offset=\`, with a total.
 - PATCH /leads/{id} — \`name\`, \`email\`, \`phone\`, \`details\`,
@@ -283,6 +327,28 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
 - POST /leads/{id}/messages — \`{"subject", "body"}\`, plain text. 201
   \`{"message"}\`, queued and sent at once, retried if the server is down.
   422 \`no_email\` or \`spam\`, 409 \`not_configured\`.
+- POST /leads/{id}/messages with \`{"channel", "body"}\` (no subject) writes
+  on a chat channel instead, ADR-0034: 409 \`not_on_channel\` until the lead
+  started a chat there, 409 \`opted_out\` after they stopped it.
+- GET /leads/{id}/channels — the business's chat channels (email is not
+  listed), each \`{ channel, capabilities, address, optedOut }\`; address is
+  null until the lead is on it.
+- POST /leads/{id}/channels/telegram/start-link — \`{ link }\`, a t.me link
+  that starts a chat with the business's bot as this lead. Send it to them.
+- POST /leads/{id}/channels/{channel}/address — \`{ address }\`: a person
+  names the lead's address on a channel the business may open (the gateway);
+  409 \`lead_first\` on one the lead must start.
+- GET and PATCH /settings/gateway — admin only: \`{ url }\` connects the
+  message gateway, \`{ url: null }\` disconnects, \`rotateSecret: true\`
+  makes a new secret. Answers \`{ gateway: { connected, url, inboundUrl } }\`
+  and, only when it was made, \`secret\`. Outgoing messages are POSTed to
+  url as \`{type: "message", id, to, text}\`, signed like webhooks; the
+  gateway posts \`{type: "message", from, text, id, token?}\` or
+  \`{type: "opt_out", from}\` to inboundUrl, signed the same way.
+- GET and PATCH /settings/telegram — admin only: \`{ botToken }\` connects
+  a bot (checked with Telegram; 400 \`invalid_token\`, 422
+  \`token_refused\`), \`{ botToken: null }\` disconnects. Answers
+  \`{ connected, botUsername }\`; the token is never read back.
 - POST /leads/{id}/messages/import — the raw body is a .eml file
   (\`Content-Type: message/rfc822\`, at most 10 MB). Filed on the lead as
   \`imported\` mail with its own date; outbound (counts as contact) when its
@@ -300,8 +366,10 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
 - DELETE /messages/{id} — discards a queued message or a draft. 204.
 - GET /messages/drafts — drafts waiting for approval, across funnels.
 - PATCH /messages/{id} — \`{"subject", "body"}\`: edits a draft.
-- POST /messages/{id}/approve — sends a draft. Only a person signed in to
-  Philo: an API key or connector gets 403 \`approval_needs_person\`.
+- POST /messages/{id}/approve — \`{"emailHash": "..."}\`, the draft's
+  \`draftHash\` as it was read: sends that draft. 409 \`draft_changed\` when
+  its subject or body changed since. Only a person signed in to Philo: an
+  API key or connector gets 403 \`approval_needs_person\`.
 - POST /leads/{id}/messages takes \`"draft": true\` to save without sending;
   where the funnel holds the caller's email the answer's status is \`draft\`.
 - POST /leads/{id}/notes — \`{"note": "..."}\`. Append-only. Add
@@ -322,11 +390,143 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   when they move a lead in, such as a close reason on a terminal stage. It can
   be skipped, and moves by rules, the API or agents are never asked. Deleting
   the field clears it.
+- GET /stages/{id}/sequence — the stage's follow-up sequence, ADR-0035:
+  \`{ sequence: { enabled, businessHours, steps } }\`, each step
+  \`{ delayMinutes, channel, subject, body, sendMode, waitForVisit }\`. PATCH (admin)
+  takes any of those three; \`steps\` replaces them all (at most 10; delay 0
+  to 129600 minutes, from entering the stage for the first step and from the
+  previous step after; an email step needs a subject; \`sendMode\` \`draft\`
+  by default or \`send\`; \`waitForVisit\` true holds a due step until the
+  lead starts a new visit on your website, ADR-0037). A bad step is 400 \`invalid_step\` or
+  \`invalid_template\` with its index in \`step\`. A run starts when a lead
+  enters the stage while the sequence is on, and stops on a reply on any
+  channel, leaving the stage, spam, an unreachable channel, or turning it off.
+  With \`businessHours\`, steps wait for Monday to Friday, 9:00 to 17:00 in
+  the business's time zone. POST /stages/{id}/sequence/preview (admin) takes
+  optional \`steps\` and \`leadId\` and answers \`{ steps: [{ subject, body,
+  error }] }\` for that lead or a sample one.
+- GET /booking-types — meeting types leads can book, ADR-0036: \`{ types }\`,
+  each \`{ id, funnelId, slug, name, durationMinutes, bufferMinutes,
+  minNoticeMinutes, horizonDays, availability, location, hostUserId, stageId,
+  caldavSet, enabled, url }\`. \`availability\` maps weekday \`"0"\` (Sunday)
+  to \`"6"\` to windows like \`"09:00-17:00"\` on the business's clock. POST,
+  PATCH /booking-types/{id} and DELETE are admin only; \`caldavUrl\` is
+  write-only: a CalDAV calendar or an iCal feed whose busy times are left out
+  of the page; put credentials in the URL. Errors: \`invalid_slug\`, \`slug_taken\`,
+  \`invalid_availability\`, \`invalid_stage\` (another funnel's),
+  \`invalid_host\`.
+- GET /leads/{id}/bookings — \`{ bookings }\`, newest first, each
+  \`{ id, typeId, typeName, startsAt, endsAt, status: booked|cancelled }\`.
+  GET /leads/{id}/booking-links — \`{ links: [{ typeId, name, url }] }\`, the
+  lead's own link to each type: it books as them. POST /bookings/{id}/cancel
+  cancels and emails the lead a calendar cancellation; 409
+  \`already_cancelled\`. A booking sets the lead's next step to the meeting
+  and may move it to the type's stage. Templates may use
+  \`{{booking_link.<slug>}}\`.
+- GET /leads/{id}/visits — the lead's website visits, ADR-0037: \`{ visits }\`,
+  newest first, each \`{ id, startedAt, lastAt, landingPath, referrerHost,
+  attribution, pageCount, pages: [{ path, at }] }\`. Admins configure tracking
+  at GET/PATCH /settings/tracking: \`{ enabled, origins, retentionDays }\`,
+  and the answer adds \`scriptTag\` to paste on the site. Templates may use
+  \`{{track_link "https://…"}}\` for a link that joins the visit to the lead.
+- GET /leads/{id}/portal-link — the lead portal, ADR-0041: \`{ portal:
+  { enabled, link: { url, expiresAt, lastUsedAt } | null } }\`. POST issues a
+  new link and voids the old (201; 409 \`portal_off\`); DELETE voids it.
+  Templates may use \`{{portal_link}}\`, which reuses the live link and keeps
+  it alive. Stages take \`portalLabel\` and \`portalMessage\` (PATCH
+  /stages/{id}): what a lead sees as their status; empty shows a neutral line.
+  \`portalRequests\` \`{ fields: [fieldKey], files: [{ id, label, help,
+  accept: documents|images|any }], meetings: [bookingTypeId] }\` asks the lead
+  for what is still missing and offers those meeting types to book;
+  answers land in the lead's fields and attachments, with a
+  \`portal_answered\` timeline event (keys only; actor \`lead\`).
+  Admins configure it at GET/PATCH /settings/portal: \`{ enabled, linkDays }\`.
+- GET /chats?status=open|closed|all — website chats, ADR-0038: \`{ chats }\`,
+  each \`{ id, status, leadId, leadName, origin, createdAt, lastAt }\`; a
+  null \`leadId\` is an anonymous visitor. GET /chats/{id} — \`{ chat,
+  messages }\` as the visitor sees them, \`chat.watched\` true while the
+  visitor has it open, \`chat.aiPaused\` true once the AI stopped answering it.
+  POST /chats/{id}/suggest answers \`{ text }\`, a reply the AI proposes (sends
+  nothing). POST /chats/{id}/messages \`{ text }\` answers: on a
+  chat joined to a lead it is the lead's message on channel \`webchat\`
+  (approval rules apply), else it goes straight to the visitor. POST
+  /chats/{id}/typing and /chats/{id}/close. Admins configure the widget at
+  GET/PATCH /settings/chat: \`{ enabled, origins, greeting, askContact:
+  before|after_first|never, retentionDays, answerPolicy:
+  people|ai_draft|ai_live, aiNotes }\`, plus \`scriptTag\`. With \`ai_live\` the AI
+  answers visitors from \`aiNotes\`, saved replies and booking links, and
+  hands the chat to a person when unsure, asked, or after six answers.
+- GET /settings/status (admin, ADR-0039) — \`{ status: { version, database,
+  files, migrations: { applied, known }, backups, jobs, update } }\`.
+  GET/PATCH /settings/backups (admin, ADR-0039): \`{ enabled, hour, keep }\`;
+  the answer adds \`target\` (set by the operator, null when none), \`running\`,
+  \`last\` and \`held\` backups. POST /settings/backups/run starts one (202).
+- GET /audit (admin, ADR-0039) — who changed the setup, newest first, 100
+  at a time (\`?before=<id>\`, \`?userId=\`): \`{ entries: [{ id, at, userId,
+  userName, actor, action, target, fields }] }\`. \`fields\` are the names a
+  change sent, never values. Kept a year.
+- Two-step sign-in (ADR-0039), built-in sign-in only: GET
+  /account/second-factor → \`{ secondFactor: { totp, passkeys,
+  recoveryCodesLeft, required } }\`. POST /account/second-factor/totp \`{ currentPassword }\` →
+  \`{ totp: { secret, uri, qrSvg } }\`; POST .../totp/confirm \`{ code }\` →
+  \`{ recoveryCodes }\` (shown once). POST .../recovery-codes and .../remove
+  take \`{ code }\`. Admins: GET/PATCH /settings/security
+  \`{ requireSecondFactor }\` (409 \`enroll_first\` until their own is on),
+  DELETE /users/{id}/second-factor. Passkeys: GET /account/passkeys →
+  \`{ passkeys: [{ id, name, createdAt, lastUsedAt }] }\`; POST
+  /account/passkeys/options \`{ currentPassword }\` → \`{ options }\` for
+  navigator.credentials.create (binary as base64url); POST /account/passkeys
+  \`{ response: { id, response: { clientDataJSON, authenticatorData,
+  publicKey, publicKeyAlgorithm, transports } }, name }\` → \`{ passkey,
+  recoveryCodes }\`; DELETE /account/passkeys/{id}.
+- GET /desk — open conversations, ADR-0038: \`{ items, people }\`. Each
+  item \`{ key, kind: lead|chat, leadId, chatId, name, channel, lastAt,
+  waiting, preview, claim }\`: leads whose last message came in unanswered,
+  and open website chats. \`claim\` is \`{ userId, name, at }\` or null; it
+  lapses after 30 minutes without a message from its holder. POST
+  /desk/{lead|chat}/{id}/claim, /release and /typing. GET /desk/events
+  streams presence, typing, claims and changes.
+- GET /saved-replies — \`{ replies }\`, each \`{ id, title, body, updatedAt }\`.
+  POST /saved-replies/{id}/render \`{ leadId? }\` answers \`{ text }\` filled in
+  like a stage email (with no lead, the name reads "there"). Admins write
+  them with POST, PATCH and DELETE.
+- GET /leads/{id}/sequence — \`{ run }\`, the lead's latest run or null:
+  \`{ status: active|done|stopped, stepsTaken, steps, nextAt, stopReason }\`.
+  POST /leads/{id}/sequence/stop stops it.
+- GET /ai — \`{ enabled }\`: whether an admin has turned AI on.
+- GET and POST /ai/leads/{id}/brief — a model's short brief of one lead,
+  kept until rewritten; \`stale\` once the lead has changed. POST asks for a
+  fresh one: 409 \`ai_off\` or \`busy\`, 429 \`limit_reached\`, 502
+  \`model_failed\`. It never changes the lead.
+- POST /ai/leads/{id}/reply — \`{ instruction? }\` (at most 500 characters):
+  the model drafts an email to the lead into the approval queue, actor
+  \`ai:<user id>\`. Always a draft; a person approves it to send. 409
+  \`no_email\` or \`not_configured\` before the model is asked.
+- POST /ai/leads/{id}/fields — suggested values for the lead's empty fields,
+  each \`{ field, label, value, quote }\`, where \`quote\` is the words it
+  was read from. Values fit the field as a person's would. Nothing is written:
+  PATCH the lead to accept one.
+- POST /ai/leads/{id}/next-step — a proposed \`{ at, note, reason }\`
+  (today to 90 days out) or null. Nothing is written: set it with the
+  lead's next-step update.
+- POST /ai/search — \`{ text, funnelId? }\` (text at most 300 characters):
+  answers \`{ query }\`, a lead-list search in the PWA's search syntax,
+  written from the funnel's names alone (no lead data is sent). Read it
+  before running it; nothing runs on its own.
+- GET and PATCH /settings/ai, POST /settings/ai/test — admin only: the
+  model endpoint (any OpenAI-compatible base URL, a model name, a write-only
+  \`apiKey\`, \`enabled\`, \`dailyLimit\`). AI in Philo only proposes; an agent
+  connected here is already a model and needs none of it. A field's
+  \`aiExcluded\` keeps its values out of every model request.
 - GET /settings/email/templates, GET and PATCH /settings/email/templates/{trigger},
   DELETE /settings/email/templates/{trigger},
   POST /settings/email/templates/{trigger}/preview — a funnel's templates:
   the two arrival emails and any \`stage_changed:<stage id>\` emails, which a PATCH
   creates (subject and body both) and a DELETE removes. \`?funnel=\` as above.
+  Each email goes with a plain-text part: made from the rendered HTML, links
+  as \`label (url)\`, unless \`textBody\` holds its own Handlebars source
+  (not escaped; null goes back to the made text). A preview answers \`text\`,
+  \`textGenerated\` and \`generatedTextSource\` (the body's source as text).
 - GET /events — every change as Server-Sent Events while you hold it open,
   \`?funnel=\` to narrow it. Each event is named by its type and its data is the
   JSON a webhook would receive. The server ends the stream after 15 minutes;
@@ -390,7 +590,11 @@ promoted out of spam), \`lead.updated\` (contact, details, a note or a file),
 name) and \`lead.message\` (an email received or sent on a lead:
 \`data.leadId\` and \`data.message\` with \`id\`, \`direction\`, \`kind\`,
 \`status\`, \`auto\` and \`at\`, never the subject, body or addresses; read
-GET /leads/{id}/messages for those, and a \`lead.updated\` follows it).
+GET /leads/{id}/messages for those, and a \`lead.updated\` follows it)
+and \`lead.visited\` (a known lead started a new visit on your website,
+when website tracking is on: \`data.leadId\` and \`data.visit\` with \`id\`,
+\`landingPath\`, \`referrerHost\`, \`startedAt\` and \`alert\`, true for
+the first visit in 24 hours, the one people get a "back on site" alert for).
 Quarantined leads produce none. \`actor\` says who made the change, as
 the lead timeline does: \`user:<id>\`, \`api_key:<id>\`, \`oauth:<client_id>\`,
 \`form:<form_key>\`, \`rule:<id>\` (a stage rule) or \`system\` (a reply the
@@ -434,6 +638,6 @@ recorded on each lead's timeline as your credential, not as them.
 
 - Product and architecture: docs/DESIGN.md in the repository
 - Deployment, backup and environment variables: docs/DEPLOYMENT.md
-- Source: https://github.com/philo-crm/philo
+- Source: https://github.com/philocrm/philo
 `
 }

@@ -1,19 +1,5 @@
 import {
   ApiError,
-  MAX_API_KEY_NAME_LENGTH,
-  MAX_ATTACHMENT_BYTES,
-  MAX_FUNNEL_NAME_LENGTH,
-  MAX_NOTIFY_RECIPIENTS,
-  MAX_PERSON_NAME_LENGTH,
-  MAX_RULE_HOURS,
-  MAX_SETTINGS_NAME_LENGTH,
-  MAX_STAGE_NAME_LENGTH,
-  MAX_TEMPLATE_BODY_LENGTH,
-  MAX_TEMPLATE_SUBJECT_LENGTH,
-  MAX_VIEW_NAME_LENGTH,
-  MAX_VIEW_QUERY_LENGTH,
-  MAX_VIEWS,
-  MIN_PASSWORD_LENGTH,
   type Account,
   type AccountPatch,
   type ApiKeyRecord,
@@ -24,6 +10,49 @@ import {
   type ConversionConnectionInput,
   type ConversionOutcome,
   type ConversionProvider,
+  type AiSettings,
+  type AiSettingsPatch,
+  type LeadBrief,
+  type FieldSuggestion,
+  type NextStepSuggestion,
+  type LeadChannel,
+  type LeadSequenceRun,
+  type Booking,
+  type BookingLink,
+  type BookingType,
+  type BookingTypeInput,
+  type SequenceStepInput,
+  type SequenceStepPreview,
+  type StageSequence,
+  type StageSequencePatch,
+  type TelegramSettings,
+  type TrackingSettings,
+  type TrackingSettingsPatch,
+  type PortalLinkState,
+  type PortalRequests,
+  type PortalSettings,
+  type PortalSettingsPatch,
+  type BackupSettings,
+  type BackupSettingsPatch,
+  type ServerStatus,
+  type AuditEntry,
+  type SecondFactorStatus,
+  type Passkey,
+  type PasskeyCreationOptions,
+  type PasskeyRegistration,
+  type TotpEnrollment,
+  type SecuritySettings,
+  type ChatSettings,
+  type ChatSettingsPatch,
+  type Chat,
+  type ChatEvent,
+  type ChatMessage,
+  type Desk,
+  type DeskEvent,
+  type SavedReply,
+  type SavedReplyInput,
+  type SiteVisit,
+  type GatewaySettings,
   type EmailSettings,
   type EmailSettingsPatch,
   type EmailTemplate,
@@ -70,11 +99,62 @@ import {
   type ConversionSuppressionInput,
   type SavedView,
   type SavedViewInput,
+  type FunnelReport,
+  type FunnelReportQuery,
+  type CsvImportResult,
+  type FormDefinition,
+  type FormRecord,
 } from '@philo/sdk'
 import { philo } from './client.ts'
 
 export type {
   Account,
+  PortalRequests,
+  Language,
+  TrackingSettings,
+  PortalLinkState,
+  PortalSettings,
+  BackupSettings,
+  ServerStatus,
+  AuditEntry,
+  SecondFactorStatus,
+  Passkey,
+  TotpEnrollment,
+  SecuritySettings,
+  ChatSettings,
+  Chat,
+  ChatMessage,
+  Desk,
+  DeskItem,
+  DeskPerson,
+  SavedReply,
+  SiteVisit,
+  Booking,
+  BookingLink,
+  BookingType,
+  BookingTypeInput,
+  WeeklyAvailability,
+  LeadSequenceRun,
+  SequenceStep,
+  SequenceStepInput,
+  SequenceStepPreview,
+  StageSequence,
+  StageSequencePatch,
+  AiSettings,
+  LeadBrief,
+  FieldSuggestion,
+  NextStepSuggestion,
+  LeadChannel,
+  TelegramSettings,
+  GatewaySettings,
+  AiSettingsPatch,
+  CsvImportResult,
+  FormDefinition,
+  FormQuestion,
+  FormRecord,
+  RelatedLead,
+  FunnelReport,
+  FunnelReportQuery,
   AccountPatch,
   ApiKeyRecord,
   InviteResult,
@@ -150,6 +230,8 @@ export interface LeadQuery extends SdkLeadQuery {
   offset: number
 }
 
+export * from './errors.ts'
+
 /** Rows per page. Well under the server's MAX_PAGE_SIZE, and a screenful. */
 export const PAGE_SIZE = 50
 
@@ -197,74 +279,6 @@ export {
 } from '@philo/sdk'
 
 
-const MESSAGES: Record<string, string> = {
-  message_not_found: 'That email is no longer in the queue. Reload to see what is left.',
-  lead_not_found: 'There is no lead with that number.',
-  not_found: 'That lead no longer exists.',
-  invalid_stage: 'That stage no longer exists. Reload and try again.',
-  no_email: 'This lead has no email address to write to.',
-  not_configured: 'Email is not set up yet. An admin can set it up in Server settings.',
-  invalid_subject: 'Give the email a subject.',
-  invalid_body: 'The email has nothing in it.',
-  stage_email_changed: 'That stage’s email changed while you were reading it, so nothing moved. Try the move again.',
-  invalid_note: 'A note has to have text, and fit within 5,000 characters.',
-  invalid_contact_kind: 'Pick how you reached the lead: call, email, text or meeting.',
-  invalid_contacted_at: 'A contact cannot be dated in the future, or before the lead came in.',
-  invalid_field_value: 'That value does not fit the field. Check the highlighted field and try again.',
-  invalid_field_values: 'Those field values could not be saved.',
-  invalid_checklist_item: 'That checklist item is no longer on this funnel\'s checklist. Reload and try again.',
-  invalid_checklist: 'Those checklist results could not be saved.',
-  invalid_contact: 'Those contact details are not valid.',
-  invalid_next_step: 'A next step needs a real date, within ten years, and a note of 200 characters or fewer.',
-  email_or_phone_required: 'A lead needs either an email address or a phone number.',
-  invalid_details: 'Those details could not be saved — a name may be too long, or the lead holds too much already.',
-  invalid_attachment: 'That file is empty or its name cannot be used.',
-  attachment_too_large: `A file can be at most ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB.`,
-  attachment_quota_exceeded: 'There is no room left for that file. Remove files from this lead, or ask an admin to raise the limit.',
-  attachment_upload_busy: 'Other uploads are in progress. Try again in a moment.',
-  attachment_not_found: 'That file has already been removed. Reload to see the current list.',
-  invalid_request: 'The server could not read that request.',
-  unauthorized: 'Your session has expired. Sign in again.',
-}
-
-/**
- * The same codes read differently when the subject is a stage rather than a
- * lead — `not_found` above is about a lead, and telling someone renaming a
- * column that "that lead no longer exists" is worse than saying nothing.
- */
-const STAGE_MESSAGES: Record<string, string> = {
-  not_found: 'That stage no longer exists. Reload and try again.',
-  invalid_name: `A stage needs a name of ${MAX_STAGE_NAME_LENGTH} characters or fewer.`,
-  invalid_terminal: 'The server could not read that request.',
-  invalid_order: 'The funnel changed while that reorder was in flight. Reload and try again.',
-  stage_not_empty: 'Move its leads to another stage before deleting this one.',
-  last_stage: 'A funnel has to keep at least one stage.',
-  stage_in_use: 'An automatic rule uses this stage. Delete that rule under Funnel settings, Rules, first.',
-  too_many_stages: 'That is as many stages as one funnel can hold.',
-  no_pipeline: 'The funnel is unavailable. Reload and try again.',
-  funnel_not_found: 'That funnel no longer exists. Reload and try again.',
-}
-
-/**
- * What a lead screen shows a person. A non-`ApiError` never came from the API,
- * so it is reported as a connection problem rather than as a rejection.
- */
-export function apiErrorMessage(error: unknown): string {
-  if (!(error instanceof ApiError)) {
-    return 'Could not reach the server. Check your connection and try again.'
-  }
-  return MESSAGES[error.code] ?? `Something went wrong (HTTP ${error.status}).`
-}
-
-/** The same, for a failure that came from editing the funnel rather than a lead. */
-export function stageErrorMessage(error: unknown): string {
-  if (error instanceof ApiError) {
-    const message = STAGE_MESSAGES[error.code]
-    if (message !== undefined) return message
-  }
-  return apiErrorMessage(error)
-}
-
 /** `funnelId` left out means the default funnel. */
 export function fetchStages(signal?: AbortSignal, funnelId?: number): Promise<StageRecord[]> {
   return philo.stages.list(signal, funnelId)
@@ -277,7 +291,14 @@ export function createStage(name: string, isTerminal: boolean, funnelId?: number
 
 export function updateStage(
   id: number,
-  patch: { name?: string; isTerminal?: boolean; askFieldId?: number | null },
+  patch: {
+    name?: string
+    isTerminal?: boolean
+    askFieldId?: number | null
+    portalLabel?: string | null
+    portalMessage?: string | null
+    portalRequests?: PortalRequests | null
+  },
 ): Promise<StageRecord> {
   return philo.stages.update(id, patch)
 }
@@ -385,9 +406,22 @@ export function updateDraft(id: number, patch: { subject: string; body?: string 
   return philo.messages.updateDraft(id, patch)
 }
 
-/** Approving sends it. */
-export function approveDraft(id: number): Promise<LeadMessage> {
-  return philo.messages.approve(id)
+/** Approving sends it — only while it still holds the text `draftHash` names. */
+export function approveDraft(id: number, draftHash: string): Promise<LeadMessage> {
+  return philo.messages.approve(id, draftHash)
+}
+
+/**
+ * Saves a person's edit to a draft, then approves what was saved. An edit
+ * that leaves the body out keeps the stored one, so that must still be the
+ * body the person read.
+ */
+export async function saveAndApproveDraft(read: LeadMessage, patch: { subject: string; body?: string }): Promise<LeadMessage> {
+  const saved = await philo.messages.updateDraft(read.id, patch)
+  if (saved.draftHash === null || (patch.body === undefined && saved.bodyText !== read.bodyText)) {
+    throw new ApiError(409, 'draft_changed')
+  }
+  return philo.messages.approve(read.id, saved.draftHash)
 }
 
 /** A move that sends the stage's email too — ADR-0019. Only after the mover said yes. */
@@ -402,16 +436,6 @@ export function fetchStageEmail(
   signal?: AbortSignal,
 ): Promise<{ email: StageEmailPreview; reason: null } | { email: null; reason: StageEmailSkip }> {
   return philo.leads.stageEmail(id, stageId, signal)
-}
-
-/** Why a stage email the mover asked for did not go, in their words. */
-export const STAGE_EMAIL_SKIPPED: Record<StageEmailSkip, string> = {
-  not_requested: 'No email was requested.',
-  unchanged: 'The lead was already in that stage, so no email was sent.',
-  no_template: 'That stage has no email to send.',
-  no_email: 'This lead has no email address, so no email was sent.',
-  not_configured: 'Email is not set up yet, so no email was sent.',
-  spam: 'This lead is quarantined as spam, so no email was sent.',
 }
 
 export function addLeadNote(id: number, note: string | NewNote): Promise<LeadDetail> {
@@ -459,54 +483,6 @@ export function deleteLead(id: number): Promise<void> {
   return philo.leads.delete(id)
 }
 
-const SETTINGS_MESSAGES: Record<string, string> = {
-  invalid_timezone: 'Pick a time zone from the list.',
-  invalid_digest_hour: 'Pick an hour from the list.',
-  invalid_smtp_host: 'Enter the SMTP host your provider gave you.',
-  invalid_smtp_port: 'A port is a whole number between 1 and 65535.',
-  invalid_smtp_secure: 'The server could not read that request.',
-  invalid_smtp_username: 'That username is too long.',
-  invalid_smtp_password: 'That password is too long.',
-  invalid_from_name: `A sender name has to fit within ${MAX_SETTINGS_NAME_LENGTH} characters.`,
-  invalid_from_address: 'The sender address has to be a valid email address.',
-  invalid_reply_to: 'The reply-to address has to be a valid email address.',
-  invalid_reply_domain: 'Enter a domain name such as reply.example.com, without an @.',
-  invalid_business_name: `A business name has to fit within ${MAX_SETTINGS_NAME_LENGTH} characters.`,
-  invalid_email: 'Enter the address the test should be sent to.',
-  not_configured: 'Fill in an SMTP host and a sender address first, then save.',
-  send_failed: 'The mail server refused the message.',
-  invalid_subject: `A subject needs text, and has to fit within ${MAX_TEMPLATE_SUBJECT_LENGTH} characters.`,
-  invalid_body: `A body needs text, and has to fit within ${MAX_TEMPLATE_BODY_LENGTH} characters.`,
-  invalid_enabled: 'The server could not read that request.',
-  // Both carry what Handlebars said, which `settingsErrorMessage` appends —
-  // "Parse error on line 2" is the half that says where to look.
-  invalid_subject_template: 'The subject is not valid Handlebars, so nothing was saved.',
-  invalid_body_template: 'The body is not valid Handlebars, so nothing was saved.',
-  invalid_lead: 'That lead no longer exists, so there was nothing to preview against.',
-  not_found: 'That template no longer exists. Reload and try again.',
-  // Reachable before the body's own cap bites: the server bounds the request in
-  // bytes and the box counts characters, which differ for anything non-ASCII.
-  payload_too_large: 'That is larger than the server will accept. Shorten the body.',
-  invalid_subscription: 'This browser gave out a push subscription the server could not use.',
-  too_many_subscriptions:
-    'That is as many devices as Philo will send notifications to. Turn notifications off on one you no longer use first.',
-}
-
-/**
- * A settings failure in words. `send_failed` appends whatever the SMTP server
- * said, because that sentence — not the code — is the thing an operator needs
- * in order to fix their configuration.
- */
-export function settingsErrorMessage(error: unknown): string {
-  if (error instanceof ApiError) {
-    const message = SETTINGS_MESSAGES[error.code]
-    if (message !== undefined) {
-      return error.detail === undefined ? message : `${message} ${error.detail}`
-    }
-  }
-  return apiErrorMessage(error)
-}
-
 /** The business's time zone — ADR-0017. Admin only. */
 export function fetchScheduleSettings(signal?: AbortSignal): Promise<ScheduleSettings> {
   return philo.scheduleSettings.get(signal)
@@ -514,6 +490,88 @@ export function fetchScheduleSettings(signal?: AbortSignal): Promise<ScheduleSet
 
 export function updateScheduleSettings(patch: Partial<ScheduleSettings>): Promise<ScheduleSettings> {
   return philo.scheduleSettings.update(patch)
+}
+
+/** Whether an admin has turned AI on — ADR-0033. */
+export function fetchAiEnabled(signal?: AbortSignal): Promise<boolean> {
+  return philo.ai.enabled(signal)
+}
+
+export function fetchLeadBrief(leadId: number, signal?: AbortSignal): Promise<LeadBrief | null> {
+  return philo.ai.brief(leadId, signal)
+}
+
+export function writeLeadBrief(leadId: number): Promise<LeadBrief> {
+  return philo.ai.writeBrief(leadId)
+}
+
+/** A plain-language request turned into the lead list's search — ADR-0033, roadmap 12.4. */
+export function compileAiSearch(text: string, funnelId: number | undefined): Promise<string> {
+  return philo.ai.compileSearch(text, funnelId)
+}
+
+/** The business's chat channels and where the lead stands on each — ADR-0034. */
+export function fetchLeadChannels(leadId: number, signal?: AbortSignal): Promise<LeadChannel[]> {
+  return philo.leads.channels(leadId, signal)
+}
+
+export function sendLeadChat(leadId: number, channel: string, body: string): Promise<LeadMessage> {
+  return philo.leads.sendMessage(leadId, { channel, body })
+}
+
+export function telegramStartLink(leadId: number): Promise<string> {
+  return philo.leads.telegramStartLink(leadId)
+}
+
+export function setLeadChannelAddress(leadId: number, channel: string, address: string): Promise<LeadChannel> {
+  return philo.leads.setChannelAddress(leadId, channel, address)
+}
+
+export function fetchGatewaySettings(signal?: AbortSignal): Promise<GatewaySettings> {
+  return philo.gatewaySettings.get(signal)
+}
+
+export function updateGatewaySettings(
+  url: string | null,
+  options: { rotateSecret?: boolean } = {},
+): Promise<{ gateway: GatewaySettings; secret?: string }> {
+  return philo.gatewaySettings.update(url, options)
+}
+
+export function fetchTelegramSettings(signal?: AbortSignal): Promise<TelegramSettings> {
+  return philo.telegramSettings.get(signal)
+}
+
+export function updateTelegramSettings(botToken: string | null): Promise<TelegramSettings> {
+  return philo.telegramSettings.update(botToken)
+}
+
+/** A proposed next step — ADR-0033, roadmap 12.5. */
+export function suggestLeadNextStep(leadId: number): Promise<NextStepSuggestion | null> {
+  return philo.ai.suggestNextStep(leadId)
+}
+
+/** Values the model read for empty fields — ADR-0033, roadmap 12.3. Nothing is written. */
+export function suggestLeadFields(leadId: number): Promise<FieldSuggestion[]> {
+  return philo.ai.suggestFields(leadId)
+}
+
+/** A reply the model drafts into the approval queue — ADR-0033, roadmap 12.2. */
+export function draftAiReply(leadId: number, instruction?: string): Promise<LeadMessage> {
+  return philo.ai.draftReply(leadId, instruction)
+}
+
+/** The model endpoint — ADR-0033. Admin only. */
+export function fetchAiSettings(signal?: AbortSignal): Promise<AiSettings> {
+  return philo.aiSettings.get(signal)
+}
+
+export function updateAiSettings(patch: AiSettingsPatch): Promise<AiSettings> {
+  return philo.aiSettings.update(patch)
+}
+
+export function testAiSettings(): Promise<string> {
+  return philo.aiSettings.test()
 }
 
 export function fetchEmailSettings(signal?: AbortSignal): Promise<EmailSettings> {
@@ -562,24 +620,6 @@ export function streamChanges(
   return philo.events.stream(onEvent, signal, funnelId)
 }
 
-/**
- * The same codes again, read as a key rather than a lead or a stage —
- * `not_found` here is about a key somebody else already revoked.
- */
-const API_KEY_MESSAGES: Record<string, string> = {
-  invalid_name: `A key needs a name of ${MAX_API_KEY_NAME_LENGTH} characters or fewer, so you can tell later what it was for.`,
-  not_found: 'That key has already been revoked. Reload to see the current list.',
-  invalid_request: 'The server could not read that request.',
-}
-
-export function apiKeyErrorMessage(error: unknown): string {
-  if (error instanceof ApiError) {
-    const message = API_KEY_MESSAGES[error.code]
-    if (message !== undefined) return message
-  }
-  return apiErrorMessage(error)
-}
-
 export function fetchApiKeys(signal?: AbortSignal): Promise<ApiKeyRecord[]> {
   return philo.apiKeys.list(signal)
 }
@@ -604,7 +644,7 @@ export function fetchEmailTemplates(signal?: AbortSignal, funnelId?: number): Pr
 /** Refused outright if the source does not render, so nothing saves silently. */
 export function updateEmailTemplate(
   trigger: string,
-  patch: { subject?: string; body?: string; enabled?: boolean },
+  patch: { subject?: string; body?: string; textBody?: string | null; enabled?: boolean },
   funnelId?: number,
 ): Promise<EmailTemplate> {
   return philo.emailTemplates.update(trigger, patch, funnelId)
@@ -633,29 +673,33 @@ export function sendTemplateTestEmail(trigger: string, draft: EmailTemplateDraft
   return philo.emailTemplates.sendTest(trigger, draft, funnelId)
 }
 
-/** The same codes once more, read as a funnel — ADR-0009. */
-const FUNNEL_MESSAGES: Record<string, string> = {
-  not_found: 'That funnel no longer exists. Reload to see the current list.',
-  invalid_name: `A funnel needs a name of ${MAX_FUNNEL_NAME_LENGTH} characters or fewer.`,
-  invalid_from_name: `A sender name has to fit within ${MAX_SETTINGS_NAME_LENGTH} characters.`,
-  invalid_from_address: 'The From address has to be a valid email address.',
-  invalid_reply_to: 'The reply-to address has to be a valid email address.',
-  invalid_notify_recipients: `List up to ${MAX_NOTIFY_RECIPIENTS} valid email addresses, one per line.`,
-  too_many_funnels: 'That is as many funnels as one instance can hold.',
-  funnel_not_empty: 'Move or delete its leads before deleting this funnel.',
-  last_funnel: 'There has to be at least one funnel.',
-}
-
-export function funnelErrorMessage(error: unknown): string {
-  if (error instanceof ApiError) {
-    const message = FUNNEL_MESSAGES[error.code]
-    if (message !== undefined) return message
-  }
-  return apiErrorMessage(error)
-}
-
 export function fetchFunnels(signal?: AbortSignal): Promise<FunnelRecord[]> {
   return philo.funnels.list(signal)
+}
+
+/** An intake form and the page Philo serves for it — ADR-0032. */
+export function fetchForm(id: number, signal?: AbortSignal): Promise<FormRecord> {
+  return philo.forms.get(id, signal)
+}
+
+/** Replaces the page's questions, or with `null` stops serving it. Admin-only. */
+export function saveFormDefinition(id: number, definition: FormDefinition | null): Promise<FormRecord> {
+  return philo.forms.setDefinition(id, definition)
+}
+
+/** The leads a list query matches, as CSV text — DESIGN.md (CSV import and export). */
+export function exportLeadsCsv(query: Omit<LeadQuery, 'limit' | 'offset'>): Promise<string> {
+  return philo.leads.exportCsv(query)
+}
+
+/** Files a CSV's rows into a funnel, or with `dryRun` only checks them. Admin-only. */
+export function importLeadsCsv(funnelId: number, file: Blob, dryRun: boolean): Promise<CsvImportResult> {
+  return philo.funnels.importCsv(funnelId, file, { dryRun })
+}
+
+/** A funnel's report over a range of days — ADR-0031. */
+export function fetchFunnelReport(funnelId: number, query: FunnelReportQuery, signal?: AbortSignal): Promise<FunnelReport> {
+  return philo.funnels.report(funnelId, query, signal)
 }
 
 /** Born with the default stages, both templates, and an intake form. */
@@ -669,23 +713,6 @@ export function updateFunnel(id: number, patch: FunnelPatch): Promise<FunnelReco
 
 export function deleteFunnel(id: number): Promise<FunnelRecord[]> {
   return philo.funnels.delete(id)
-}
-
-const WEBHOOK_MESSAGES: Record<string, string> = {
-  invalid_url: 'That is not a web address Philo can post to. It needs to start with http:// or https://.',
-  invalid_events: 'Pick changes from the list.',
-  invalid_auth_header:
-    'Philo cannot send that header. The name needs to be a plain header name that Philo does not set itself, ' +
-    'and the value plain text on one line.',
-  invalid_funnel: 'That funnel no longer exists. Reload and try again.',
-  too_many_webhooks: 'That is as many webhooks as Philo keeps. Delete one first.',
-  not_found: 'That webhook has already been deleted. Reload to see the current list.',
-  invalid_request: 'The server could not read that request.',
-}
-
-export function webhookErrorMessage(error: unknown): string {
-  if (!(error instanceof ApiError)) return apiErrorMessage(error)
-  return WEBHOOK_MESSAGES[error.code] ?? apiErrorMessage(error)
 }
 
 export function fetchWebhooks(signal?: AbortSignal): Promise<WebhookRecord[]> {
@@ -703,33 +730,6 @@ export function deleteWebhook(id: number): Promise<void> {
 
 export function testWebhook(id: number): Promise<WebhookDelivery> {
   return philo.webhooks.test(id)
-}
-
-/** The same codes, read as a person or your own account — ADR-0012. */
-const PEOPLE_MESSAGES: Record<string, string> = {
-  not_found: 'That person is no longer on this instance. Reload to see the current list.',
-  invalid_email: 'That is not a valid email address.',
-  invalid_role: 'Pick a role from the list.',
-  invalid_name: `A name has to fit within ${MAX_PERSON_NAME_LENGTH} characters.`,
-  email_taken: 'Someone with that email address already has an account.',
-  last_admin: 'This is the last admin. Make someone else an admin first, so the instance always has one.',
-  cannot_change_self: 'You cannot change your own role or deactivate yourself. Ask another admin.',
-  role_managed_by_idp: 'Roles are managed by your identity provider. Change it there.',
-  managed_by_idp: 'Your identity provider manages this. Change it there.',
-  not_invited: 'They have already accepted their invite. Issue a reset link instead.',
-  account_disabled: 'That account is deactivated. Reactivate it first.',
-  wrong_password: 'Your current password is not right.',
-  invalid_password: `A new password needs at least ${MIN_PASSWORD_LENGTH} characters.`,
-  busy: 'The server is busy. Wait a moment and try again.',
-  admin_required: 'Only an admin can change this.',
-}
-
-export function peopleErrorMessage(error: unknown): string {
-  if (error instanceof ApiError) {
-    const message = PEOPLE_MESSAGES[error.code]
-    if (message !== undefined) return message
-  }
-  return apiErrorMessage(error)
 }
 
 /** Every user may list people, so the timeline can name a colleague. */
@@ -762,33 +762,62 @@ export function updateAccount(patch: AccountPatch): Promise<Account> {
   return philo.account.update(patch)
 }
 
+/** Two-step sign-in — ADR-0039. */
+export function fetchSecondFactor(signal?: AbortSignal): Promise<SecondFactorStatus> {
+  return philo.account.secondFactor.get(signal)
+}
+
+export function startTotp(currentPassword: string): Promise<TotpEnrollment> {
+  return philo.account.secondFactor.startTotp(currentPassword)
+}
+
+export function confirmTotp(code: string): Promise<string[]> {
+  return philo.account.secondFactor.confirmTotp(code)
+}
+
+export function regenerateRecoveryCodes(code: string): Promise<string[]> {
+  return philo.account.secondFactor.regenerateRecoveryCodes(code)
+}
+
+export function removeSecondFactor(code: string): Promise<void> {
+  return philo.account.secondFactor.remove(code)
+}
+
+export function fetchSecuritySettings(signal?: AbortSignal): Promise<SecuritySettings> {
+  return philo.securitySettings.get(signal)
+}
+
+export function updateSecuritySettings(patch: SecuritySettings): Promise<SecuritySettings> {
+  return philo.securitySettings.update(patch)
+}
+
+export function fetchPasskeys(signal?: AbortSignal): Promise<Passkey[]> {
+  return philo.account.passkeys.list(signal)
+}
+
+export function passkeyOptions(currentPassword: string): Promise<PasskeyCreationOptions> {
+  return philo.account.passkeys.options(currentPassword)
+}
+
+export function addPasskey(
+  response: PasskeyRegistration,
+  name: string,
+): Promise<{ passkey: Passkey; recoveryCodes: string[] | null }> {
+  return philo.account.passkeys.add(response, name)
+}
+
+export function removePasskey(id: number): Promise<void> {
+  return philo.account.passkeys.remove(id)
+}
+
+export function resetSecondFactor(id: number): Promise<void> {
+  return philo.users.resetSecondFactor(id)
+}
+
 export function changePassword(currentPassword: string, newPassword: string): Promise<void> {
   return philo.account.changePassword(currentPassword, newPassword)
 }
 
-
-const FIELD_MESSAGES: Record<string, string> = {
-  funnel_not_found: 'That funnel no longer exists. Reload to see the current list.',
-  field_not_found: 'That field no longer exists. Reload to see the current list.',
-  invalid_key: 'A key starts with a lowercase letter and uses only lowercase letters, digits and underscores, up to 64 characters.',
-  key_taken: 'This funnel already has a field with that key.',
-  invalid_label: 'A field needs a label.',
-  invalid_type: 'Pick a type for the field.',
-  invalid_options: 'Each choice needs a name of up to 100 characters, and no two can be the same.',
-  invalid_intake_keys: 'List up to 20 form keys, separated by commas.',
-  field_fixed: 'A field\'s key and type cannot change. Add a new field instead.',
-  too_many_fields: 'That is as many fields as one funnel can hold.',
-  invalid_order: 'The fields changed while that was in flight. Reload and try again.',
-  field_in_use: 'A rule tests this field or choice. Change or delete the rule first.',
-}
-
-export function fieldErrorMessage(error: unknown): string {
-  if (error instanceof ApiError) {
-    const message = FIELD_MESSAGES[error.code]
-    if (message !== undefined) return message
-  }
-  return apiErrorMessage(error)
-}
 
 export function fetchFields(funnelId: number, signal?: AbortSignal): Promise<FieldDefinition[]> {
   return philo.funnels.fields.list(funnelId, signal)
@@ -814,24 +843,6 @@ export function fillFieldFromIntake(funnelId: number, fieldId: number): Promise<
   return philo.funnels.fields.fillFromIntake(funnelId, fieldId)
 }
 
-const CHECKLIST_MESSAGES: Record<string, string> = {
-  invalid_key: 'A key starts with a lowercase letter and uses only lowercase letters, digits and underscores.',
-  key_taken: 'This checklist already has an item with that key.',
-  invalid_question: 'An item needs a question of up to 2,000 characters.',
-  item_fixed: 'An item\'s key cannot change. Add a new item instead.',
-  too_many_items: 'That is as many items as one checklist can hold.',
-  invalid_order: 'The checklist changed while that was in flight. Reload and try again.',
-  checklist_item_in_use: 'A rule tests this item. Change or delete the rule first.',
-}
-
-export function checklistErrorMessage(error: unknown): string {
-  if (error instanceof ApiError) {
-    const message = CHECKLIST_MESSAGES[error.code]
-    if (message !== undefined) return message
-  }
-  return apiErrorMessage(error)
-}
-
 export function fetchChecklist(funnelId: number, signal?: AbortSignal): Promise<ChecklistItem[]> {
   return philo.funnels.checklist.list(funnelId, signal)
 }
@@ -850,26 +861,6 @@ export function deleteChecklistItem(funnelId: number, itemId: number): Promise<C
 
 export function reorderChecklistItems(funnelId: number, itemIds: number[]): Promise<ChecklistItem[]> {
   return philo.funnels.checklist.reorder(funnelId, itemIds)
-}
-
-const RULE_MESSAGES: Record<string, string> = {
-  invalid_stage: 'Pick two different stages of this funnel.',
-  invalid_condition: 'Pick when the rule applies.',
-  invalid_hours: `Hours must be a whole number from 1 to ${MAX_RULE_HOURS.toLocaleString('en-US')}.`,
-  too_many_rules: 'That is as many rules as one funnel can hold.',
-  rule_not_found: 'That rule no longer exists. Reload and try again.',
-  preview_changed: 'More leads would move now than the preview showed. Check the new preview before turning it on.',
-  invalid_answers: 'One of the rule\'s conditions does not fit this funnel\'s fields or checklist.',
-  no_conditions: 'A rule needs a wait, a condition on the lead\'s answers, or both.',
-  rule_cycle: 'This rule and another with no wait would move leads back and forth. Give one of them a wait.',
-}
-
-export function ruleErrorMessage(error: unknown): string {
-  if (error instanceof ApiError) {
-    const message = RULE_MESSAGES[error.code]
-    if (message !== undefined) return message
-  }
-  return apiErrorMessage(error)
 }
 
 export function fetchRules(funnelId: number, signal?: AbortSignal): Promise<StageRule[]> {
@@ -895,39 +886,6 @@ export function updateRule(funnelId: number, ruleId: number, patch: StageRulePat
 
 export function deleteRule(funnelId: number, ruleId: number): Promise<StageRule[]> {
   return philo.funnels.rules.delete(funnelId, ruleId)
-}
-
-const CONVERSION_MESSAGES: Record<string, string> = {
-  invalid_click_id_keys: 'Form field names can be up to 100 characters.',
-  invalid_consent_key: 'The consent field name can be up to 100 characters.',
-  invalid_phone_country_code: 'The country code is digits only, such as 1 or 44.',
-  connection_not_found: 'That connection no longer exists. Reload and try again.',
-}
-
-/** What each platform's refusals mean, in its own words. */
-const PROVIDER_CONVERSION_MESSAGES: Record<ConversionProvider, Record<string, string>> = {
-  meta: {
-    invalid_config: 'Check the dataset ID: digits only. A test event code is letters and digits.',
-    invalid_secret: 'Paste the access token exactly as Events Manager shows it.',
-    invalid_stage_events: 'Each stage needs an event name of up to 100 characters.',
-    provider_exists: 'This funnel is already connected to Meta. Reload to see it.',
-    incomplete: 'It needs an access token and at least one stage before it can be on.',
-  },
-  google: {
-    invalid_config: 'Check the customer ID: the 10 digits Google Ads shows, dashes allowed. A manager account ID is the same shape.',
-    invalid_secret: 'Choose or paste the whole service account key file (JSON), as Google Cloud downloaded it.',
-    invalid_stage_events: 'Each checked stage needs its conversion action ID, digits only.',
-    provider_exists: 'This funnel is already connected to Google Ads. Reload to see it.',
-    incomplete: 'It needs a service account key and at least one stage before it can be on.',
-  },
-}
-
-export function conversionErrorMessage(error: unknown, provider: ConversionProvider = 'meta'): string {
-  if (error instanceof ApiError) {
-    const message = PROVIDER_CONVERSION_MESSAGES[provider][error.code] ?? CONVERSION_MESSAGES[error.code]
-    if (message !== undefined) return message
-  }
-  return apiErrorMessage(error)
 }
 
 export function fetchConversionConnections(funnelId: number, signal?: AbortSignal): Promise<ConversionConnection[]> {
@@ -969,24 +927,6 @@ export function deleteConversionConnection(funnelId: number, connectionId: numbe
   return philo.funnels.conversions.delete(funnelId, connectionId)
 }
 
-const SUPPRESSION_MESSAGES: Record<string, string> = {
-  invalid_email: 'That does not look like an email address.',
-  invalid_phone: 'That does not look like a phone number. Include the country code, such as +1 650 555 1212.',
-  phone_needs_country_code: 'Write the number with its country code, such as +1 650 555 1212.',
-  invalid_phone_country_code: 'The country code is digits only, such as 1 or 44.',
-  nothing_to_suppress: 'Nothing to add: this lead has no email, and no phone with a country code.',
-  lead_not_found: 'That lead no longer exists.',
-  suppression_not_found: 'That entry has already been removed. Reload to see the current list.',
-}
-
-export function suppressionErrorMessage(error: unknown): string {
-  if (error instanceof ApiError) {
-    const message = SUPPRESSION_MESSAGES[error.code]
-    if (message !== undefined) return message
-  }
-  return apiErrorMessage(error)
-}
-
 /** The ad-platform opt-out list — ADR-0023. Hashes only. */
 export function fetchSuppressions(signal?: AbortSignal): Promise<ConversionSuppression[]> {
   return philo.conversionSuppressions.list(signal)
@@ -998,22 +938,6 @@ export function addSuppression(input: ConversionSuppressionInput): Promise<Conve
 
 export function deleteSuppression(id: number): Promise<ConversionSuppression[]> {
   return philo.conversionSuppressions.delete(id)
-}
-
-const VIEW_MESSAGES: Record<string, string> = {
-  invalid_name: `Give the view a name of up to ${MAX_VIEW_NAME_LENGTH} characters.`,
-  invalid_query: `A saved search can be up to ${MAX_VIEW_QUERY_LENGTH} characters.`,
-  too_many_views: `That is the limit of ${MAX_VIEWS} views. Delete one first.`,
-  view_not_found: 'That view has been deleted. Reload to see the current list.',
-  view_forbidden: 'Only the person who saved this view, or an admin, can change it.',
-}
-
-export function viewErrorMessage(error: unknown): string {
-  if (error instanceof ApiError) {
-    const message = VIEW_MESSAGES[error.code]
-    if (message !== undefined) return message
-  }
-  return apiErrorMessage(error)
 }
 
 /** Saved views on the lead list — ADR-0024: shared first, then the user's own. */
@@ -1032,3 +956,200 @@ export function updateView(id: number, input: Partial<SavedViewInput>): Promise<
 export function deleteView(id: number): Promise<void> {
   return philo.views.delete(id)
 }
+
+/** A stage's follow-up sequence — ADR-0035. */
+export function fetchStageSequence(stageId: number, signal?: AbortSignal): Promise<StageSequence> {
+  return philo.stages.sequence(stageId, signal)
+}
+
+/** Admin only. `steps` replaces them all. */
+export function saveStageSequence(stageId: number, patch: StageSequencePatch): Promise<StageSequence> {
+  return philo.stages.setSequence(stageId, patch)
+}
+
+export function previewStageSequence(stageId: number, steps: SequenceStepInput[], leadId?: number): Promise<SequenceStepPreview[]> {
+  return philo.stages.previewSequence(stageId, { steps, leadId })
+}
+
+export function fetchLeadSequence(leadId: number, signal?: AbortSignal): Promise<LeadSequenceRun | null> {
+  return philo.leads.sequence(leadId, signal)
+}
+
+export function stopLeadSequence(leadId: number): Promise<LeadSequenceRun | null> {
+  return philo.leads.stopSequence(leadId)
+}
+
+// Booking links — ADR-0036.
+
+export function fetchBookingTypes(signal?: AbortSignal): Promise<BookingType[]> {
+  return philo.bookingTypes.list(signal)
+}
+
+/** Admin only. */
+export function createBookingType(
+  input: BookingTypeInput & { funnelId: number; slug: string; name: string; durationMinutes: number },
+): Promise<BookingType> {
+  return philo.bookingTypes.create(input)
+}
+
+/** Admin only. */
+export function updateBookingType(id: number, patch: BookingTypeInput): Promise<BookingType> {
+  return philo.bookingTypes.update(id, patch)
+}
+
+/** Admin only. Its past bookings go with it. */
+export function deleteBookingType(id: number): Promise<void> {
+  return philo.bookingTypes.delete(id)
+}
+
+export function fetchLeadBookings(leadId: number, signal?: AbortSignal): Promise<Booking[]> {
+  return philo.leads.bookings(leadId, signal)
+}
+
+export function fetchLeadBookingLinks(leadId: number, signal?: AbortSignal): Promise<BookingLink[]> {
+  return philo.leads.bookingLinks(leadId, signal)
+}
+
+export function cancelBooking(id: number): Promise<Booking> {
+  return philo.bookings.cancel(id)
+}
+
+// Website activity — ADR-0037.
+
+export function fetchTrackingSettings(signal?: AbortSignal): Promise<TrackingSettings> {
+  return philo.trackingSettings.get(signal)
+}
+
+/** Admin only. */
+export function updateTrackingSettings(patch: TrackingSettingsPatch): Promise<TrackingSettings> {
+  return philo.trackingSettings.update(patch)
+}
+
+/** Admin only — ADR-0041. */
+export function fetchPortalSettings(signal?: AbortSignal): Promise<PortalSettings> {
+  return philo.portalSettings.get(signal)
+}
+
+/** Admin only. */
+export function updatePortalSettings(patch: PortalSettingsPatch): Promise<PortalSettings> {
+  return philo.portalSettings.update(patch)
+}
+
+/** The lead's portal link and whether the portal is on — ADR-0041. */
+export function fetchPortalLink(leadId: number, signal?: AbortSignal): Promise<PortalLinkState> {
+  return philo.leads.portalLink(leadId, signal)
+}
+
+export function issuePortalLink(leadId: number): Promise<PortalLinkState> {
+  return philo.leads.issuePortalLink(leadId)
+}
+
+export function revokePortalLink(leadId: number): Promise<void> {
+  return philo.leads.revokePortalLink(leadId)
+}
+
+/** Admin only — ADR-0038. */
+/** How the server is doing — ADR-0039. */
+export function fetchServerStatus(signal?: AbortSignal): Promise<ServerStatus> {
+  return philo.server.status(signal)
+}
+
+/** The audit log, a page at a time — ADR-0039. */
+export function fetchAuditLog(options: { before?: number } = {}, signal?: AbortSignal): Promise<AuditEntry[]> {
+  return philo.audit.list(options, signal)
+}
+
+/** Scheduled backups — ADR-0039. */
+export function fetchBackupSettings(signal?: AbortSignal): Promise<BackupSettings> {
+  return philo.backupSettings.get(signal)
+}
+
+export function updateBackupSettings(patch: BackupSettingsPatch): Promise<BackupSettings> {
+  return philo.backupSettings.update(patch)
+}
+
+export function runBackupNow(): Promise<BackupSettings> {
+  return philo.backupSettings.run()
+}
+
+export function fetchChatSettings(signal?: AbortSignal): Promise<ChatSettings> {
+  return philo.chatSettings.get(signal)
+}
+
+/** Admin only. */
+export function updateChatSettings(patch: ChatSettingsPatch): Promise<ChatSettings> {
+  return philo.chatSettings.update(patch)
+}
+
+// The desk — ADR-0038.
+
+export function fetchDesk(signal?: AbortSignal): Promise<Desk> {
+  return philo.desk.get(signal)
+}
+
+export function streamDesk(onEvent: (event: DeskEvent) => void, signal: AbortSignal): Promise<void> {
+  return philo.desk.stream(onEvent, signal)
+}
+
+export function claimConversation(kind: 'lead' | 'chat', id: number): Promise<unknown> {
+  return philo.desk.claim(kind, id)
+}
+
+export function releaseConversation(kind: 'lead' | 'chat', id: number): Promise<void> {
+  return philo.desk.release(kind, id)
+}
+
+export function fetchChat(id: number, signal?: AbortSignal): Promise<{ chat: Chat; messages: ChatMessage[] }> {
+  return philo.chats.get(id, signal)
+}
+
+export function streamChat(id: number, onEvent: (event: ChatEvent) => void, signal: AbortSignal): Promise<void> {
+  return philo.chats.stream(id, onEvent, signal)
+}
+
+export function replyToChat(id: number, text: string): Promise<{ id: string; status: string }> {
+  return philo.chats.reply(id, text)
+}
+
+/** Tells the visitor and the others at the desk; best-effort. */
+export function sayTyping(id: number): void {
+  void philo.chats.typing(id).catch(() => {})
+  void philo.desk.typing('chat', id).catch(() => {})
+}
+
+/** A reply the AI proposes for this chat — ADR-0038, 17.3. Sends nothing. */
+export function suggestChatReply(id: number): Promise<string> {
+  return philo.chats.suggest(id)
+}
+
+export function closeChat(id: number): Promise<void> {
+  return philo.chats.close(id)
+}
+
+export function fetchSavedReplies(signal?: AbortSignal): Promise<SavedReply[]> {
+  return philo.savedReplies.list(signal)
+}
+
+export function renderSavedReply(id: number, leadId: number | null): Promise<string> {
+  return philo.savedReplies.render(id, leadId)
+}
+
+/** Admin only. */
+export function createSavedReply(input: SavedReplyInput): Promise<SavedReply> {
+  return philo.savedReplies.create(input)
+}
+
+/** Admin only. */
+export function updateSavedReply(id: number, patch: Partial<SavedReplyInput>): Promise<SavedReply> {
+  return philo.savedReplies.update(id, patch)
+}
+
+/** Admin only. */
+export function deleteSavedReply(id: number): Promise<void> {
+  return philo.savedReplies.delete(id)
+}
+
+export function fetchLeadVisits(leadId: number, signal?: AbortSignal): Promise<SiteVisit[]> {
+  return philo.leads.visits(leadId, signal)
+}
+

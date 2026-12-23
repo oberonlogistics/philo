@@ -15,7 +15,7 @@ beforeEach(() => {
 const servers: Server[] = []
 
 afterEach(async () => {
-  cleanupTestApps()
+  await cleanupTestApps()
   vi.restoreAllMocks()
   await Promise.all(servers.splice(0).map((server) => new Promise((resolve) => server.close(resolve))))
 })
@@ -60,8 +60,8 @@ const resolveHost = async (host: string) => (host === 'metadata.example.com' ? [
 
 async function harness(retryDelaysMs: number[] = [1, 1]): Promise<Harness> {
   const feed = new ChangeFeed()
-  const testApp = createTestApp({ changeFeed: feed, webhookTuning: { resolve: resolveHost } })
-  startWebhookDelivery(testApp.db, feed, { resolve: resolveHost, retryDelaysMs })
+  const testApp = await createTestApp({ changeFeed: feed, webhookTuning: { resolve: resolveHost } })
+  startWebhookDelivery(testApp.tenant, { resolve: resolveHost, retryDelaysMs })
   const authorization = await setupAdmin(testApp)
   const api = (path: string, init: RequestInit = {}) =>
     testApp.app.request(`/api/v1${path}`, {
@@ -337,8 +337,14 @@ describe('delivery', () => {
     await new Promise((resolve) => setTimeout(resolve, 30))
 
     expect(received).toHaveLength(2)
-    const listed = (await (await h.api('/webhooks')).json()) as { webhooks: { lastDelivery: unknown }[] }
-    expect(listed.webhooks[0]!.lastDelivery).toMatchObject({ ok: true, status: 204, error: null })
+    // The receiver has answered, but the delivery's outcome is written after: wait for it.
+    await vi.waitFor(
+      async () => {
+        const listed = (await (await h.api('/webhooks')).json()) as { webhooks: { lastDelivery: unknown }[] }
+        expect(listed.webhooks[0]!.lastDelivery).toMatchObject({ ok: true, status: 204, error: null })
+      },
+      { timeout: 5000 },
+    )
   })
 
   it('does not resend a lead deleted while its retry waits', async () => {
@@ -356,12 +362,13 @@ describe('delivery', () => {
   })
 
   it('does not resend a lead.message about a lead deleted while its retry waits', async () => {
+    // The retry waits long enough for the delete to land first, even on a slow CI database.
     const { received, at } = await receiver([500, 204])
-    const h = await harness([100])
+    const h = await harness([1000])
     await register(h, { url: at(), events: ['lead.message'] })
     await submit(h.testApp, 'dana@example.com')
-    const [lead] = h.testApp.db.select().from(leads).all()
-    const [row] = h.testApp.db
+    const [lead] = await h.testApp.db.select().from(leads)
+    const [row] = await h.testApp.db
       .insert(leadMessages)
       .values({
         leadId: lead!.id,
@@ -377,14 +384,13 @@ describe('delivery', () => {
         sentAt: new Date(),
       })
       .returning({ id: leadMessages.id })
-      .all()
-    h.feed.publishMessage(h.testApp.db, row!.id)
+    await h.feed.publishMessage(h.testApp.db, row!.id)
     await settle(() => received.length > 0)
     const body = JSON.parse(received[0]!.body) as { type: string; data: Record<string, unknown> }
     expect(body).toMatchObject({ type: 'lead.message', data: { leadId: lead!.id } })
     expect(received[0]!.body).not.toContain('dana@example.com')
     expect((await h.api(`/leads/${lead!.id}`, { method: 'DELETE' })).status).toBe(204)
-    await new Promise((resolve) => setTimeout(resolve, 200))
+    await new Promise((resolve) => setTimeout(resolve, 1300))
 
     expect(received).toHaveLength(1)
   })

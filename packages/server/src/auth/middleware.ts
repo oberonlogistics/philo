@@ -1,16 +1,18 @@
 import { and, eq } from 'drizzle-orm'
 import type { Context, MiddlewareHandler } from 'hono'
-import type { Db } from '../db/index.ts'
+import type { Executor } from '../db/transaction.ts'
 import { accessTokens, apiKeys, users } from '../db/schema.ts'
 import { FIRST_PARTY_CLIENT_ID } from '../oauth/first-party.ts'
 import { hashAccessToken, resolveAccessToken } from '../oauth/tokens.ts'
+import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
 import { resolveApiKey } from './api-keys.ts'
 import { verifyExternalToken, type ExternalIdp, type ExternalRefusal } from './external-idp.ts'
 import { ROLES_ON_ACCOUNTS, userWithAccess, type AccessPolicy } from './access.ts'
 import type { Role, SessionUser } from './session.ts'
 
 export interface AuthDeps {
-  db: Db
+  /** The tenant the credential is resolved in — ADR-0027, ADR-0028. */
+  tenant: PhiloTenantContext
   /**
    * Reverse proxies in front of this process, from the config of the same name.
    * Only the throttles read it — a caller behind a proxy would otherwise share
@@ -54,27 +56,29 @@ export type Credential =
  * change, reset or deactivation landing in between revoked the credential, and
  * nothing it writes may outlive that. Call it inside the write's transaction.
  */
-export function credentialHeld(db: Pick<Db, 'select'>, principal: Principal): boolean {
+export async function credentialHeld(db: Executor, principal: Principal): Promise<boolean> {
   const userId = principal.user.id
-  const [account] = db.select({ disabledAt: users.disabledAt }).from(users).where(eq(users.id, userId)).all()
+  const [account] = await db.select({ disabledAt: users.disabledAt }).from(users).where(eq(users.id, userId))
   if (account === undefined || account.disabledAt !== null) return false
   const { credential } = principal
   switch (credential.kind) {
     case 'api_key':
       return (
-        db
-          .select({ id: apiKeys.id })
-          .from(apiKeys)
-          .where(and(eq(apiKeys.id, credential.id), eq(apiKeys.userId, userId)))
-          .all().length > 0
+        (
+          await db
+            .select({ id: apiKeys.id })
+            .from(apiKeys)
+            .where(and(eq(apiKeys.id, credential.id), eq(apiKeys.userId, userId)))
+        ).length > 0
       )
     case 'access_token':
       return (
-        db
-          .select({ userId: accessTokens.userId })
-          .from(accessTokens)
-          .where(and(eq(accessTokens.tokenHash, credential.tokenHash), eq(accessTokens.userId, userId)))
-          .all().length > 0
+        (
+          await db
+            .select({ userId: accessTokens.userId })
+            .from(accessTokens)
+            .where(and(eq(accessTokens.tokenHash, credential.tokenHash), eq(accessTokens.userId, userId)))
+        ).length > 0
       )
     case 'external':
       return true
@@ -112,10 +116,10 @@ export async function resolvePrincipal(deps: AuthDeps, token: string): Promise<P
 
 /** As `resolvePrincipal`, keeping the reason an external token was refused with 403. */
 async function resolveCredential(deps: AuthDeps, token: string): Promise<Principal | ExternalRefusal | undefined> {
-  const key = resolveApiKey(deps.db, token)
+  const key = await resolveApiKey(deps.tenant, token)
   if (key !== undefined) return withUser(deps, key.userId, `api_key:${key.id}`, { kind: 'api_key', id: key.id })
 
-  const grant = resolveAccessToken(deps.db, token)
+  const grant = await resolveAccessToken(deps.tenant, token)
   if (grant !== undefined) {
     // The PWA's grant is the person themself; any other client acts for them.
     const actor = grant.clientId === FIRST_PARTY_CLIENT_ID ? (`user:${grant.userId}` as const) : (`oauth:${grant.clientId}` as const)
@@ -123,7 +127,7 @@ async function resolveCredential(deps: AuthDeps, token: string): Promise<Princip
   }
 
   if (deps.externalIdp === undefined) return undefined
-  const external = await verifyExternalToken(deps.db, deps.externalIdp, token)
+  const external = await verifyExternalToken(deps.tenant, deps.externalIdp, token)
   if (external === undefined || 'refused' in external) return external
   return {
     user: external.user,
@@ -133,13 +137,13 @@ async function resolveCredential(deps: AuthDeps, token: string): Promise<Princip
   }
 }
 
-function withUser(
+async function withUser(
   deps: AuthDeps,
   userId: number,
   actor: Principal['actor'],
   credential: Credential,
-): Principal | undefined {
-  const user = userWithAccess(deps.db, userId, deps.access ?? ROLES_ON_ACCOUNTS)
+): Promise<Principal | undefined> {
+  const user = await userWithAccess(deps.tenant.db, userId, deps.access ?? ROLES_ON_ACCOUNTS)
   return user === undefined ? undefined : { user, role: user.role, actor, credential }
 }
 
@@ -246,14 +250,10 @@ export function currentPrincipal(c: Context<AuthEnv>): Principal {
  * person afterwards.
  */
 export function actorOf(c: Context<AuthEnv>): Principal['actor'] {
-  const principal = c.get('principal')
-  if (principal === undefined) throw new Error('actorOf() requires requireAuth() on the route')
-  return principal.actor
+  return currentPrincipal(c).actor
 }
 
 /** What the credential may do — the principal's role, which an external token's scopes may cap below its user's. */
 export function principalRole(c: Context<AuthEnv>): Role {
-  const principal = c.get('principal')
-  if (principal === undefined) throw new Error('principalRole() requires requireAuth() on the route')
-  return principal.role
+  return currentPrincipal(c).role
 }

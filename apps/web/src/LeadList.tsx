@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { translate, useT, type TranslationKey } from './i18n/index.ts'
 import {
   apiErrorMessage,
+  exportLeadsCsv,
   fetchChecklist,
   fetchFields,
   fetchViews,
@@ -17,9 +19,11 @@ import { useLiveChanges } from './live.ts'
 import { firstFailure } from './http.ts'
 import { Link } from './router.tsx'
 import { useResource, useSessionGuard } from './useResource.ts'
+import { saveBlob } from './saveBlob.ts'
 import { funnelInView, removeToken, resolveSearch, tokenize, type SearchContext } from './leadSearch.ts'
 import { LeadSearchBox } from './LeadSearchBox.tsx'
 import { TopbarSearchPortal } from './TopbarSearchSlot.tsx'
+import { AiSearch } from './AiSearch.tsx'
 import { LeadViews, type CurrentSearch } from './LeadViews.tsx'
 import type { SavedView } from './api.ts'
 
@@ -41,12 +45,12 @@ const SEARCH_DEBOUNCE_MS = 250
 const FOLLOW_UPS_QUERY = 'next:due'
 
 /** The orders the list offers — ADR-0014, ADR-0017. The first is the server's default. */
-const SORTS: Record<string, { label: string; query: Pick<LeadQuery, 'sort' | 'order'> }> = {
-  newest: { label: 'Newest', query: {} },
-  nextStep: { label: 'Next step, soonest', query: { sort: 'nextStep', order: 'asc' } },
-  longestInStage: { label: 'Longest in stage', query: { sort: 'stageEntered', order: 'asc' } },
-  recentContact: { label: 'Recently contacted', query: { sort: 'lastContact', order: 'desc' } },
-  recentReply: { label: 'Recently replied', query: { sort: 'lastReply', order: 'desc' } },
+const SORTS: Record<string, { label: TranslationKey<'leads'>; query: Pick<LeadQuery, 'sort' | 'order'> }> = {
+  newest: { label: 'sortNewest', query: {} },
+  nextStep: { label: 'sortNextStep', query: { sort: 'nextStep', order: 'asc' } },
+  longestInStage: { label: 'sortLongestInStage', query: { sort: 'stageEntered', order: 'asc' } },
+  recentContact: { label: 'sortRecentContact', query: { sort: 'lastContact', order: 'desc' } },
+  recentReply: { label: 'sortRecentReply', query: { sort: 'lastReply', order: 'desc' } },
 }
 
 /** The Sort entry a saved view's order means — ADR-0024. An order the dropdown lacks reads as the default. */
@@ -81,7 +85,10 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
   const [search, setSearch] = useState(() => searchInput.trim())
   const [paging, setPaging] = useState<{ key: string; offset: number }>({ key: '', offset: 0 })
   const [sortKey, setSortKey] = useState(followUps ? 'nextStep' : 'newest')
+  const t = useT('leads')
+  const shell = useT('shell')
   const [actionError, setActionError] = useState<unknown>(undefined)
+  const [exporting, setExporting] = useState(false)
   const [promotingId, setPromotingId] = useState<number | undefined>(undefined)
   const [openedViewId, setOpenedViewId] = useState<number | undefined>(undefined)
   // Saved views belong to the lead list itself — ADR-0024: the spam view takes
@@ -219,6 +226,10 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
       funnels.refresh()
       stages.refresh()
     }
+  }, () => {
+    page.refresh()
+    funnels.refresh()
+    stages.refresh()
   }, inView.funnelId)
   const funnelNames = new Map((funnels.data ?? []).map((funnel) => [funnel.id, funnel.name]))
 
@@ -277,19 +288,48 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
   const first = leads.length === 0 ? 0 : shown + 1
   const last = shown + leads.length
 
+  /** The list's own query, every page of it — DESIGN.md (CSV import and export). */
+  async function handleExport() {
+    if (goodQuery === undefined) return
+    setExporting(true)
+    setActionError(undefined)
+    try {
+      const csv = await exportLeadsCsv({
+        isSpam,
+        ...(JSON.parse(goodQuery) as Partial<LeadQuery>),
+        ...(isSpam ? {} : SORTS[sortKey]?.query),
+      })
+      const day = new Date().toLocaleDateString('en-CA')
+      saveBlob(new Blob([csv], { type: 'text/csv' }), `leads-${day}.csv`)
+    } catch (caught) {
+      setActionError(caught)
+    } finally {
+      setExporting(false)
+    }
+  }
+
   return (
     <section className="screen">
       <header className="screen-head">
         <div className="screen-title">
-          <h1>{isSpam ? 'Spam' : followUps ? 'Follow-ups' : 'Leads'}</h1>
+          <h1>{isSpam ? shell('spam') : followUps ? shell('followUps') : shell('leads')}</h1>
           <p className="count" aria-live="polite">
             {blocked
-              ? 'Search not run'
-              : page.loading && page.data === undefined
-              ? 'Loading…'
-              : `${total} ${total === 1 ? 'lead' : 'leads'}`}
+              ? t('searchNotRun')
+              : page.data === undefined
+              ? page.error === undefined
+                ? translate('common', 'loading')
+                : ''
+              : t('count', { count: total })}
           </p>
         </div>
+        <button
+          type="button"
+          disabled={exporting || blocked || goodQuery === undefined || total === 0}
+          onClick={() => void handleExport()}
+        >
+          {exporting ? t('exporting') : t('exportCsv')}
+        </button>
       </header>
 
       {showViews && (
@@ -321,14 +361,16 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
         />
       </TopbarSearchPortal>
 
+      <AiSearch context={context} funnelId={inView.funnelId} onUse={setSearchInput} />
+
       {!isSpam && (
         <div className="toolbar lead-toolbar">
           <label className="field">
-            <span className="field-label">Sort</span>
+            <span className="field-label">{t('sort')}</span>
             <select value={sortKey} onChange={(event) => setSortKey(event.target.value)}>
               {Object.entries(SORTS).map(([key, sort]) => (
                 <option key={key} value={key}>
-                  {sort.label}
+                  {t(sort.label)}
                 </option>
               ))}
             </select>
@@ -342,17 +384,18 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
         </p>
       )}
 
-      {/* Under a mistake the list is the last search's, so an empty one does not speak for this search. */}
-      {blocked || (leads.length === 0 && !page.loading && settled.errors.length > 0) ? null : leads.length === 0 &&
+      {/* Under a mistake the list is the last search's, so an empty one does not speak for this
+          search; and a list that failed to load is not an empty one. */}
+      {blocked || (leads.length === 0 && !page.loading && (settled.errors.length > 0 || page.error !== undefined)) ? null : leads.length === 0 &&
         !page.loading ? (
         <p className="empty">
           {isSpam && search === ''
-            ? 'Nothing is quarantined.'
+            ? t('noneQuarantined')
             : followUps && search === FOLLOW_UPS_QUERY
-              ? 'Nothing is due. Every promise is kept or still ahead.'
+              ? t('nothingDue')
               : search !== ''
-                ? 'No leads match that search.'
-                : 'No leads yet. They appear here as the intake form is submitted.'}
+                ? t('noMatch')
+                : t('noLeads')}
         </p>
       ) : (
         // Wrapped so a narrow screen scrolls the grid rather than the page.
@@ -360,16 +403,16 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
           <table className="grid">
             <thead>
               <tr>
-                <th scope="col">Lead</th>
-                <th scope="col">Contact</th>
-                {!isSpam && <th scope="col">Stage</th>}
-                {!isSpam && <th scope="col">In stage</th>}
-                {!isSpam && <th scope="col">Last contact</th>}
-                {!isSpam && <th scope="col">Last reply</th>}
-                {!isSpam && <th scope="col">Next step</th>}
-                <th scope="col">Source</th>
-                <th scope="col">Received</th>
-                {isSpam && <th scope="col">Action</th>}
+                <th scope="col">{t('colLead')}</th>
+                <th scope="col">{t('colContact')}</th>
+                {!isSpam && <th scope="col">{t('colStage')}</th>}
+                {!isSpam && <th scope="col">{t('colInStage')}</th>}
+                {!isSpam && <th scope="col">{t('colLastContact')}</th>}
+                {!isSpam && <th scope="col">{t('colLastReply')}</th>}
+                {!isSpam && <th scope="col">{t('colNextStep')}</th>}
+                <th scope="col">{t('colSource')}</th>
+                <th scope="col">{t('colReceived')}</th>
+                {isSpam && <th scope="col">{t('colAction')}</th>}
               </tr>
             </thead>
             <tbody>
@@ -383,7 +426,7 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
                     <td>
                       <span className="tag">
                         {multiFunnel && inView.funnelId === undefined
-                          ? `${funnelNames.get(lead.funnelId) ?? 'Funnel'} · ${lead.stageName}`
+                          ? `${funnelNames.get(lead.funnelId) ?? t('funnel')} · ${lead.stageName}`
                           : lead.stageName}
                       </span>
                     </td>
@@ -398,7 +441,9 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
                       className="muted numeric"
                       title={lead.lastContactAt === null ? undefined : formatDateTime(lead.lastContactAt)}
                     >
-                      {lead.lastContactAt === null ? 'None' : `${formatElapsed(lead.lastContactAt)} ago`}
+                      {lead.lastContactAt === null
+                        ? t('none')
+                        : t('ago', { time: formatElapsed(lead.lastContactAt) })}
                     </td>
                   )}
                   {!isSpam && (
@@ -406,7 +451,7 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
                       className="muted numeric"
                       title={lead.lastReplyAt === null ? undefined : formatDateTime(lead.lastReplyAt)}
                     >
-                      {lead.lastReplyAt === null ? 'None' : `${formatElapsed(lead.lastReplyAt)} ago`}
+                      {lead.lastReplyAt === null ? t('none') : t('ago', { time: formatElapsed(lead.lastReplyAt) })}
                     </td>
                   )}
                   {!isSpam && (
@@ -432,7 +477,7 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
                         disabled={promotingId === lead.id}
                         onClick={() => void handlePromote(lead.id)}
                       >
-                        {promotingId === lead.id ? 'Promoting…' : 'Not spam'}
+                        {promotingId === lead.id ? t('promoting') : t('notSpam')}
                       </button>
                     </td>
                   )}
@@ -444,15 +489,13 @@ export function LeadList({ isSpam, followUps = false, onSessionExpired }: LeadLi
       )}
 
       {total > PAGE_SIZE && (
-        <nav className="pager" aria-label="Pagination">
+        <nav className="pager" aria-label={t('pagination')}>
           <button type="button" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}>
-            Previous
+            {t('previous')}
           </button>
-          <span className="muted numeric">
-            {first}–{last} of {total}
-          </span>
+          <span className="muted numeric">{t('range', { first, last, total })}</span>
           <button type="button" disabled={last >= total} onClick={() => setOffset(offset + PAGE_SIZE)}>
-            Next
+            {t('next')}
           </button>
         </nav>
       )}

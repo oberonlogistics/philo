@@ -111,6 +111,23 @@ export interface LeadAttachmentRecord {
 export interface LeadDetail extends LeadRecord {
   events: LeadEventRecord[]
   attachments: LeadAttachmentRecord[]
+  /**
+   * Other leads with the same email or phone, newest first, at most 10 — the
+   * repeat-applicant hint. Sent by `leads.get` only; never a merge.
+   */
+  related?: RelatedLead[]
+}
+
+/** Another lead with the same email or phone number — DESIGN.md (Repeat applicants). */
+export interface RelatedLead {
+  id: number
+  name: string | null
+  funnelId: number
+  funnelName: string
+  stageId: number
+  stageName: string
+  createdAt: string
+  matchedOn: Array<'email' | 'phone'>
 }
 
 export interface LeadPage {
@@ -305,19 +322,27 @@ export interface StageRule {
   condition: RuleCondition | null
   hours: number | null
   answers: AnswerCondition[]
+  /**
+   * A visit condition: the lead viewed a page on your website whose path
+   * starts with this since entering the stage. `/` is any page; null tests no
+   * visit. Needs website tracking.
+   */
+  visitPath: string | null
   toStageId: number
   enabled: boolean
   createdAt: string
   actor: string
 }
 
-/** A rule must test something: a time condition, at least one answer, or both. */
+/** A rule must test something: a time condition, answers, a visit, or any mix. */
 export interface NewStageRule {
   fromStageId: number
-  /** Leave out, with `hours`, for a rule that tests only answers. */
+  /** Leave out, with `hours`, for a rule with no wait. */
   condition?: RuleCondition | null | undefined
   hours?: number | null | undefined
   answers?: AnswerCondition[] | undefined
+  /** A path prefix such as `/pricing`, or `/` for any page. */
+  visitPath?: string | null | undefined
   toStageId: number
 }
 
@@ -336,6 +361,8 @@ export interface StageRulePatch {
   hours?: number | null | undefined
   /** Replaces the whole list. */
   answers?: AnswerCondition[] | undefined
+  /** `null` drops the visit condition. */
+  visitPath?: string | null | undefined
   toStageId?: number | undefined
   enabled?: false | undefined
   expectedCount?: number | undefined
@@ -368,6 +395,8 @@ export interface FieldDefinition {
   options: FieldOption[]
   /** Intake form keys that fill it, first answered wins. */
   intakeKeys: string[]
+  /** Never sent to a model — ADR-0033. */
+  aiExcluded: boolean
   position: number
   createdAt: string
 }
@@ -379,6 +408,7 @@ export interface NewField {
   /** A bare string is an option whose value is its label. */
   options?: (FieldOption | string)[] | undefined
   intakeKeys?: string[] | undefined
+  aiExcluded?: boolean | undefined
 }
 
 /** `key` and `type` cannot change. */
@@ -386,6 +416,7 @@ export interface FieldPatch {
   label?: string | undefined
   options?: (FieldOption | string)[] | undefined
   intakeKeys?: string[] | undefined
+  aiExcluded?: boolean | undefined
 }
 
 /** What "fill from intake answers" did. */
@@ -416,7 +447,42 @@ export interface StageRecord {
    * and agents are never asked.
    */
   askFieldId: number | null
+  /** What a lead sees on the portal while in this stage, or null for a neutral line — ADR-0041. */
+  portalLabel: string | null
+  portalMessage: string | null
+  /** What the portal asks a lead here for while still missing — ADR-0041. */
+  portalRequests: PortalRequests
   leadCount: number
+}
+
+/** A named file a stage asks a lead to send on the portal. */
+export interface PortalFileRequest {
+  /** Lowercase letters, digits and underscores; names the request in timeline events. */
+  id: string
+  label: string
+  help: string | null
+  accept: 'documents' | 'images' | 'any'
+}
+
+/** Field keys of the stage's own funnel, named files, and meeting types to offer. */
+export interface PortalRequests {
+  fields: string[]
+  files: PortalFileRequest[]
+  /** Meeting type ids offered as "Book a time" on the portal. */
+  meetings: number[]
+}
+
+/** A lead's portal link — ADR-0041. */
+export interface PortalLink {
+  url: string
+  expiresAt: string
+  lastUsedAt: string | null
+}
+
+export interface PortalLinkState {
+  /** Whether the portal is on; with it off, no link opens. */
+  enabled: boolean
+  link: PortalLink | null
 }
 
 /** An intake form of a funnel, with the URL a website posts to. */
@@ -425,6 +491,50 @@ export interface FunnelForm {
   name: string
   formKey: string
   intakeUrl: string
+  /** Philo serves a page for this form — ADR-0032. */
+  hasPage: boolean
+  /** The page's address, or null when the form has no definition. */
+  pageUrl: string | null
+}
+
+/** One question on a form Philo serves — ADR-0032. */
+export type FormQuestion = {
+  /** A slug, stable; the answer's intake key for `text`, `file` and `consent`. */
+  id: string
+  label: string
+  help?: string | null | undefined
+  required?: boolean | undefined
+  /** Shown only when an earlier yes/no or choice question has one of these answers. */
+  showIf?: { question: string; answers: string[] } | null | undefined
+} & (
+  | { kind: 'contact'; contact: 'name' | 'email' | 'phone' }
+  | { kind: 'field'; field: string }
+  | { kind: 'text'; multiline?: boolean | undefined }
+  | { kind: 'file'; accept?: 'documents' | 'images' | 'any' | undefined; maxFiles?: number | undefined }
+  | { kind: 'consent' }
+)
+
+/** A form Philo serves at /f/{formKey} — ADR-0032. */
+export interface FormDefinition {
+  title: string
+  intro?: string | null | undefined
+  submitLabel?: string | undefined
+  successMessage?: string | undefined
+  redirectUrl?: string | null | undefined
+  /** `#rrggbb`. */
+  accent?: string | null | undefined
+  questions: FormQuestion[]
+}
+
+/** An intake form, with its page's definition. */
+export interface FormRecord {
+  id: number
+  name: string
+  formKey: string
+  funnelId: number
+  intakeUrl: string
+  pageUrl: string | null
+  definition: FormDefinition | null
 }
 
 /**
@@ -487,6 +597,8 @@ export interface EmailSettings {
   /** The reply subdomain whose MX points at Philo — ADR-0020. Empty when unset. */
   replyDomain: string
   businessName: string
+  /** The language of every page and email a lead sees — ADR-0040. */
+  leadLanguage: Language
   /** Whether this instance's SMTP receiver is listening (`PHILO_SMTP_LISTEN`). Read only. */
   receiving: boolean
 }
@@ -495,6 +607,81 @@ export interface EmailSettings {
 export type EmailSettingsPatch = Partial<
   Omit<EmailSettings, 'smtpPasswordSet' | 'receiving'> & { smtpPassword: string }
 >
+
+/**
+ * The model endpoint — ADR-0033. Mirrors packages/server/src/settings/routes.ts.
+ * The API key is write-only: `apiKeySet` says whether one is stored.
+ */
+export interface AiSettings {
+  enabled: boolean
+  /** An OpenAI-compatible base URL, such as `https://api.openai.com/v1` or `http://localhost:11434/v1`. */
+  baseUrl: string
+  model: string
+  apiKeySet: boolean
+  /** Calls a day for the whole instance. */
+  dailyLimit: number
+  /** Calls made so far today, in the business's time zone. Read only. */
+  usedToday: number
+}
+
+/** An AI brief of one lead — ADR-0033. A proposal to read, never written onto the lead. */
+export interface LeadBrief {
+  text: string
+  model: string
+  createdAt: string
+  /** The lead has changed since it was written. */
+  stale: boolean
+}
+
+/** A value the model read for an empty field, and the words it read it from — ADR-0033. */
+/** A chat channel the business has, and where one lead stands on it — ADR-0034. */
+export interface LeadChannel {
+  channel: string
+  capabilities: {
+    subject: boolean
+    html: boolean
+    attachments: boolean
+    /** `lead_first`: the lead must start the chat (Telegram), from a start link. */
+    firstContact: 'any' | 'lead_first'
+    replyWindowHours: number | null
+    templates: boolean
+  }
+  /** The lead's identity on it; null until they start a chat or a person files one. */
+  address: string | null
+  optedOut: boolean
+}
+
+export interface GatewaySettings {
+  connected: boolean
+  /** Where Philo posts outgoing messages. */
+  url: string | null
+  /** Where the gateway posts inbound ones, signed with the secret. */
+  inboundUrl: string | null
+}
+
+export interface TelegramSettings {
+  connected: boolean
+  botUsername: string | null
+}
+
+/** A proposed next step — ADR-0033, roadmap 12.5. Set it with the lead's next-step update. */
+export interface NextStepSuggestion {
+  /** `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM`, business time. */
+  at: string
+  note: string | null
+  /** Why, in one sentence. */
+  reason: string
+}
+
+export interface FieldSuggestion {
+  field: string
+  label: string
+  value: FieldValue
+  quote: string
+}
+
+/** Patch semantics. A new `baseUrl` clears the stored key unless `apiKey` is sent with it. */
+export type AiSettingsPatch = Partial<Omit<AiSettings, 'apiKeySet' | 'usedToday'> & { apiKey: string }>
 
 /**
  * Why a requested stage email is not going out — ADR-0019. Mirrors
@@ -515,6 +702,8 @@ export interface StageEmailPreview {
   subject: string
   /** HTML, as the template renders it. Frame it like a template preview. */
   body: string
+  /** The plain-text part sent beside it — #175. */
+  text: string
   /** Pass back as `emailHash` on the move, so only this exact email is sent. */
   hash: string
 }
@@ -533,6 +722,8 @@ export interface LeadMessage {
   status: 'draft' | 'queued' | 'sent' | 'failed' | 'received' | 'unmatched'
   /** `imported`: forwarded to the lead's address by the business, or uploaded as a .eml (5.5). */
   kind: 'composed' | 'stage_email' | 'reply' | 'imported'
+  /** ADR-0034: `email`, or the chat channel that carried it (`telegram`, `webhook`, hosted ids). */
+  channel: string
   from: string
   to: string
   subject: string
@@ -555,6 +746,11 @@ export interface LeadMessage {
   /** The person whose approval sent a draft (`user:<id>`), and when. */
   approvedBy: string | null
   approvedAt: string | null
+  /**
+   * A draft's subject and body, hashed; null once it is not a draft. Pass it
+   * to `messages.approve`, so only the text that was read is sent.
+   */
+  draftHash: string | null
   createdAt: string
   sentAt: string | null
 }
@@ -606,6 +802,11 @@ export interface EmailTemplate {
   trigger: string
   subject: string
   body: string
+  /**
+   * The plain-text part's own Handlebars source, or null: the text part is
+   * made from the rendered HTML, links kept as `label (url)` — #175.
+   */
+  textBody: string | null
   enabled: boolean
   updatedAt: string
 }
@@ -613,6 +814,8 @@ export interface EmailTemplate {
 export interface EmailTemplatePatch {
   subject?: string | undefined
   body?: string | undefined
+  /** Null, or blank, goes back to text made from the HTML. */
+  textBody?: string | null | undefined
   enabled?: boolean | undefined
 }
 
@@ -623,12 +826,20 @@ export interface EmailTemplatePatch {
 export interface EmailTemplateDraft {
   subject?: string | undefined
   body?: string | undefined
+  /** Left out: what is stored. Null: the text made from the HTML. */
+  textBody?: string | null | undefined
   leadId?: number | undefined
 }
 
 export interface EmailTemplatePreview {
   subject: string
   body: string
+  /** The plain-text part as it would be sent. */
+  text: string
+  /** True when `text` was made from the HTML, because there is no own text source. */
+  textGenerated: boolean
+  /** The body's source as text, variables intact: a starting point for an own text source. */
+  generatedTextSource: string
   /** Null when the built-in sample lead was used. */
   leadId: number | null
 }
@@ -678,6 +889,8 @@ export interface PeopleList {
   invites: boolean
   /** True when an external IdP's scopes decide roles, so Philo cannot change one. */
   rolesManagedByIdp: boolean
+  /** Who has two-step sign-in on — ADR-0039. */
+  secondFactorIds: number[]
 }
 
 /** A one-time link — shown once, single-use. */
@@ -702,6 +915,8 @@ export interface Account {
   managedByIdp: boolean
   /** Whether the daily follow-up digest reaches this person, by email and push — ADR-0017. */
   followUpDigest: boolean
+  /** The language of your screens — ADR-0040. Null follows the browser. */
+  language: Language | null
 }
 
 /** Changing an email needs `currentPassword` with the built-in IdP. */
@@ -711,7 +926,12 @@ export interface AccountPatch {
   currentPassword?: string
   /** Turn the daily follow-up digest on or off for yourself. */
   followUpDigest?: boolean
+  /** Null goes back to following the browser. */
+  language?: Language | null
 }
+
+/** The languages Philo speaks — ADR-0040. */
+export type Language = 'en' | 'es'
 
 /**
  * How a client should sign a person in — `GET /api/v1/auth/config`. The issuer
@@ -1022,4 +1242,497 @@ export interface ScheduleSettings {
   timezone: string
   /** The local hour, 0 to 23, the daily follow-up digest goes out. Default 8. */
   digestHour: number
+}
+
+/** Mirrors packages/server/src/reports/service.ts — ADR-0031. */
+export type ReportBreakdown = 'form' | 'utm_source' | 'utm_medium' | 'utm_campaign' | 'platform'
+/**
+ * How each lead's credit is split — `lead` (the attribution it arrived with),
+ * or `first_touch`, `last_touch` or `linear` across its website visits before
+ * it became a lead (needs website tracking; a lead with none reads as `lead`).
+ */
+export type ReportModel = 'lead' | 'first_touch' | 'last_touch' | 'linear'
+
+export interface FunnelReportQuery {
+  /** `YYYY-MM-DD` in the business time zone, inclusive. Default: 89 days before `to`. */
+  from?: string | undefined
+  /** `YYYY-MM-DD` in the business time zone, inclusive. Default: today. At most 366 days after `from`. */
+  to?: string | undefined
+  /** A stage of this funnel: the breakdown then counts the leads that reached it. */
+  target?: number | undefined
+  /** Default `form`. */
+  by?: ReportBreakdown | undefined
+  /** Default `lead`. Ignored for `by: form`. */
+  model?: ReportModel | undefined
+}
+
+export interface FunnelReportStage {
+  id: number
+  name: string
+  isTerminal: boolean
+  /** Cohort leads that have ever been in the stage. */
+  reached: number
+  /** `reached` over the cohort, 0 to 1. */
+  reachedShare: number
+  /** Cohort leads in the stage now. */
+  current: number
+  timeInStage: {
+    finished: number
+    medianSeconds: number | null
+    p90Seconds: number | null
+    open: number
+    openMedianSeconds: number | null
+  }
+}
+
+export interface FunnelReport {
+  funnelId: number
+  from: string
+  to: string
+  timezone: string
+  generatedAt: string
+  /** Leads created in the range that entered this funnel, spam left out. */
+  leads: number
+  /** ISO weeks (Monday start); `partial` when the range clips the week. */
+  weeks: { start: string; leads: number; partial: boolean }[]
+  stages: FunnelReportStage[]
+  moves: { person: number; rule: number; agent: number; system: number }
+  breakdown: {
+    by: ReportBreakdown
+    model: ReportModel
+    target: { id: number; name: string } | null
+    groups: { value: string; leads: number; reachedTarget: number | null; share: number | null }[]
+  }
+  closeReasons: {
+    stageId: number
+    stageName: string
+    fieldId: number
+    fieldKey: string
+    fieldLabel: string
+    counts: { value: string; leads: number }[]
+  }[]
+}
+
+/** Mirrors packages/server/src/csv/import.ts — DESIGN.md (CSV import and export). */
+export interface CsvImportResult {
+  dryRun: boolean
+  /** Rows that make (or, in a dry run, would make) a lead. */
+  rows: number
+  /** Leads made: 0 in a dry run, and 0 when any row has an error. */
+  created: number
+  /** `row` counts the header as line 1. */
+  errors: { row: number; error: string; key?: string }[]
+  mappedColumns: string[]
+  ignoredColumns: string[]
+}
+
+/** One step of a stage's follow-up sequence — ADR-0035. */
+export interface SequenceStep {
+  /** From entering the stage for the first step, from the previous step after. 0 to 90 days. */
+  delayMinutes: number
+  /** `email` or a chat channel. */
+  channel: string
+  /** Template source; empty for a chat step. */
+  subject: string
+  body: string
+  /** `draft` waits for a person; `send` goes on its own unless the funnel holds mail. */
+  sendMode: 'draft' | 'send'
+  /** Once due, held until the lead starts a new visit on your website (needs website tracking). */
+  waitForVisit: boolean
+}
+
+export interface SequenceStepInput {
+  delayMinutes: number
+  channel?: string | undefined
+  subject?: string | undefined
+  body: string
+  sendMode?: 'draft' | 'send' | undefined
+  waitForVisit?: boolean | undefined
+}
+
+export interface StageSequence {
+  stageId: number
+  enabled: boolean
+  /** Steps wait for Monday to Friday, 9:00 to 17:00 in the business's time zone. */
+  businessHours: boolean
+  steps: SequenceStep[]
+}
+
+export interface StageSequencePatch {
+  enabled?: boolean | undefined
+  businessHours?: boolean | undefined
+  steps?: SequenceStepInput[] | undefined
+}
+
+export interface SequenceStepPreview {
+  subject: string
+  body: string
+  /** Why the step did not render, or null. */
+  error: string | null
+}
+
+export interface LeadSequenceRun {
+  id: number
+  stageId: number
+  status: 'active' | 'done' | 'stopped'
+  stepsTaken: number
+  steps: number
+  nextAt: string | null
+  stopReason: 'stage_changed' | 'replied' | 'unreachable' | 'spam' | 'render_failed' | 'stopped_by_person' | 'sequence_off' | null
+  startedAt: string
+  endedAt: string | null
+}
+
+/** Weekday (`"0"` Sunday to `"6"` Saturday) to windows like `"09:00-12:00"` on the business's clock. */
+export type WeeklyAvailability = Record<string, string[]>
+
+/** A meeting type a lead can book — ADR-0036. */
+export interface BookingType {
+  id: number
+  funnelId: number
+  /** The page is `/b/{slug}`. */
+  slug: string
+  name: string
+  durationMinutes: number
+  bufferMinutes: number
+  minNoticeMinutes: number
+  horizonDays: number
+  availability: WeeklyAvailability
+  location: string
+  /** Gets the invite too, and their other bookings block this type's slots. */
+  hostUserId: number | null
+  /** A stage of the same funnel the lead moves to on booking. */
+  stageId: number | null
+  /** Whether a CalDAV free/busy URL is stored; the URL is never returned. */
+  caldavSet: boolean
+  enabled: boolean
+  url: string
+}
+
+export interface BookingTypeInput {
+  funnelId?: number | undefined
+  slug?: string | undefined
+  name?: string | undefined
+  durationMinutes?: number | undefined
+  bufferMinutes?: number | undefined
+  minNoticeMinutes?: number | undefined
+  horizonDays?: number | undefined
+  availability?: WeeklyAvailability | undefined
+  location?: string | undefined
+  hostUserId?: number | null | undefined
+  stageId?: number | null | undefined
+  /** Write-only; null or "" removes it. */
+  caldavUrl?: string | null | undefined
+  enabled?: boolean | undefined
+}
+
+export interface Booking {
+  id: number
+  typeId: number
+  typeName: string
+  leadId: number
+  startsAt: string
+  endsAt: string
+  status: 'booked' | 'cancelled'
+  location: string
+  createdAt: string
+  cancelledAt: string | null
+}
+
+export interface BookingLink {
+  typeId: number
+  name: string
+  url: string
+}
+
+/** Website activity — ADR-0037. */
+export interface TrackingSettings {
+  enabled: boolean
+  /** Site origins page views are accepted from, like `https://www.example.com`. */
+  origins: string[]
+  /** Days anonymous visits are kept. A lead's visits are kept with the lead. */
+  retentionDays: number
+  /** The tag to paste on the site. */
+  scriptTag: string
+}
+
+/** The lead portal — ADR-0041. Admins. */
+export interface PortalSettings {
+  enabled: boolean
+  /** Days a link lives after the last message that carried it. */
+  linkDays: number
+}
+
+export interface PortalSettingsPatch {
+  enabled?: boolean | undefined
+  linkDays?: number | undefined
+}
+
+export interface TrackingSettingsPatch {
+  enabled?: boolean | undefined
+  origins?: string[] | undefined
+  retentionDays?: number | undefined
+}
+
+/** How the server is doing — ADR-0039, roadmap 18.2. Admins. */
+export interface ServerStatus {
+  version: string
+  database: 'sqlite' | 'postgres'
+  files: 'disk' | 's3'
+  /** Migrations the database has, and how many this version carries. */
+  migrations: { applied: number; known: number }
+  backups: { target: string | null; last: BackupRun | null }
+  /** The recurring jobs' last passes. */
+  jobs: { label: string; at: string; failed: number }[]
+  /** Whether a newer release is out, from a daily check the server can turn off. */
+  update: { checked: boolean; latest: string | null; available: boolean; checkedAt: string | null }
+}
+
+/** How a backup went — ADR-0039. */
+export interface BackupRun {
+  at: string
+  ok: boolean
+  name?: string | undefined
+  size?: number | undefined
+  rows?: number | undefined
+  files?: number | undefined
+  /** What went wrong, when it failed. */
+  error?: string | undefined
+  /** Whether the schedule started it. */
+  scheduled: boolean
+}
+
+/** Scheduled backups — ADR-0039. Where they go is set on the server, not here. */
+export interface BackupSettings {
+  enabled: boolean
+  /** The business's local hour a scheduled backup starts in, 0 to 23. */
+  hour: number
+  /** How many to keep. */
+  keep: number
+  /** Where backups go, or null when the server has none set up. */
+  target: string | null
+  /** Whether a backup is being taken now. */
+  running: boolean
+  last: BackupRun | null
+  /** The backups held, newest first. */
+  held: { name: string; size: number; at: string }[]
+  /** Set when the target couldn't be listed. */
+  listError: string | null
+}
+
+export interface BackupSettingsPatch {
+  enabled?: boolean | undefined
+  hour?: number | undefined
+  keep?: number | undefined
+}
+
+/** The web chat widget — ADR-0038. */
+export type ChatAskContact = 'before' | 'after_first' | 'never'
+
+/** Who answers website chats — ADR-0038, 17.3. */
+export type ChatAnswerPolicy = 'people' | 'ai_draft' | 'ai_live'
+
+export interface ChatSettings {
+  enabled: boolean
+  /** Sites the widget may run on. Empty: the website tracking sites. */
+  origins: string[]
+  /** Shown at the top of every chat. */
+  greeting: string
+  /** When the widget asks the visitor for a name and an email or phone. */
+  askContact: ChatAskContact
+  /** Days a chat with no lead is kept after its last message. */
+  retentionDays: number
+  /** People only, AI drafts for people, or AI answers live and hands off. */
+  answerPolicy: ChatAnswerPolicy
+  /** What the AI may answer from: hours, prices, policies. Never sent anywhere else. */
+  aiNotes: string
+  /** The tag to paste on the site. */
+  scriptTag: string
+}
+
+export interface ChatSettingsPatch {
+  enabled?: boolean | undefined
+  origins?: string[] | undefined
+  greeting?: string | undefined
+  askContact?: ChatAskContact | undefined
+  retentionDays?: number | undefined
+  answerPolicy?: ChatAnswerPolicy | undefined
+  aiNotes?: string | undefined
+}
+
+/** A web chat, newest activity first in lists. */
+export interface ChatSummary {
+  id: number
+  status: 'open' | 'closed'
+  /** Null while the visitor is anonymous. */
+  leadId: number | null
+  leadName: string | null
+  origin: string
+  createdAt: string
+  lastAt: string
+}
+
+export interface Chat {
+  id: number
+  status: 'open' | 'closed'
+  leadId: number | null
+  origin: string
+  createdAt: string
+  lastAt: string
+  /** Whether the visitor has the chat open right now. */
+  watched: boolean
+  /** The AI stopped answering here: it handed off, or a person answered. */
+  aiPaused: boolean
+}
+
+/** What was said in a chat, as the visitor sees it (no drafts). */
+export interface ChatMessage {
+  id: string
+  direction: 'in' | 'out'
+  body: string
+  at: string
+}
+
+/** The desk — ADR-0038. "I've got this one": shown to everyone, stops nobody, lapses after 30 quiet minutes. */
+export interface DeskClaim {
+  userId: number
+  name: string
+  at: string
+}
+
+/** An open conversation: a lead whose last message came in unanswered, or an open website chat. */
+export interface DeskItem {
+  /** `lead:<id>` or `chat:<id>`. */
+  key: string
+  kind: 'lead' | 'chat'
+  leadId: number | null
+  chatId: number | null
+  /** The lead's name, or null for an anonymous visitor. */
+  name: string | null
+  channel: string
+  lastAt: string
+  /** The last word is the other side's. */
+  waiting: boolean
+  preview: string
+  claim: DeskClaim | null
+}
+
+/** Someone with the desk open. */
+export interface DeskPerson {
+  userId: number
+  name: string
+}
+
+export interface Desk {
+  items: DeskItem[]
+  people: DeskPerson[]
+}
+
+/** What the desk stream says — hints, never stored. */
+export type DeskEvent =
+  | { type: 'presence'; people: DeskPerson[] }
+  /** Something changed in this conversation (`*`: some chat): read the desk again. */
+  | { type: 'changed'; key: string }
+  | { type: 'typing'; key: string; userId: number; name: string }
+  | { type: 'claim'; key: string }
+
+/** What one chat's stream says. */
+export type ChatEvent =
+  | { type: 'message'; message: ChatMessage }
+  | { type: 'typing'; who: 'visitor' | 'staff' }
+  | { type: 'attached' }
+  | { type: 'closed' }
+
+/** A reply people reuse; its body is a template like a stage email's. */
+export interface SavedReply {
+  id: number
+  title: string
+  body: string
+  updatedAt: string
+}
+
+export interface SavedReplyInput {
+  title: string
+  body: string
+}
+
+/** One visit to the site: page views less than 30 minutes apart. */
+export interface SiteVisit {
+  id: number
+  startedAt: string
+  lastAt: string
+  landingPath: string
+  referrerHost: string | null
+  attribution: Attribution
+  /** Pages viewed, including any past the 100 kept. */
+  pageCount: number
+  pages: { path: string; at: string }[]
+}
+
+/** One change to the instance's setup — ADR-0039. Field names only, never values. */
+export interface AuditEntry {
+  id: number
+  at: string
+  userId: number | null
+  userName: string
+  /** The credential: `user:<id>`, `api_key:<id>`, `oauth:<client>` or `cli`. */
+  actor: string
+  /** Method and route, like `PATCH /settings/chat`. */
+  action: string
+  /** The record changed, from the path, like `stages 4`. */
+  target: string | null
+  fields: string[]
+}
+
+/** Your two-step sign-in — ADR-0039. */
+export interface SecondFactorStatus {
+  totp: boolean
+  /** How many passkeys you have added. */
+  passkeys: number
+  recoveryCodesLeft: number
+  /** Whether an admin requires it for everyone; then it can't be turned off. */
+  required: boolean
+}
+
+/** An authenticator app being set up: scan `qrSvg` or type `secret`. */
+export interface TotpEnrollment {
+  secret: string
+  uri: string
+  qrSvg: string
+}
+
+export interface SecuritySettings {
+  requireSecondFactor: boolean
+}
+
+/** A passkey you added — ADR-0039. */
+export interface Passkey {
+  id: number
+  name: string
+  createdAt: string
+  lastUsedAt: string | null
+}
+
+/** What `navigator.credentials.create` takes, as JSON: binary values are base64url. */
+export interface PasskeyCreationOptions {
+  challenge: string
+  rp: { id: string; name: string }
+  user: { id: string; name: string; displayName: string }
+  pubKeyCredParams: { type: 'public-key'; alg: number }[]
+  timeout: number
+  attestation: 'none'
+  excludeCredentials: { type: 'public-key'; id: string; transports: string[] }[]
+  authenticatorSelection: { residentKey: 'required'; requireResidentKey: true; userVerification: 'preferred' }
+}
+
+/** The browser's answer, with the key from `getPublicKey()`; binary values are base64url. */
+export interface PasskeyRegistration {
+  id: string
+  response: {
+    clientDataJSON: string
+    authenticatorData: string
+    publicKey: string
+    publicKeyAlgorithm: number
+    transports?: string[]
+  }
 }

@@ -41,8 +41,8 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(record)
 })
 
-afterEach(() => {
-  cleanupTestApps()
+afterEach(async () => {
+  await cleanupTestApps()
   vi.restoreAllMocks()
 })
 
@@ -75,8 +75,8 @@ async function harness(deliver = true, trustProxy = false): Promise<Harness> {
     calls.push({ body: JSON.parse(init.body as string) as Record<string, unknown> })
     return new Response(JSON.stringify({ events_received: 1 }), { status: 200 })
   }
-  const testApp = createTestApp({ changeFeed: feed, conversionTuning: { fetch }, trustProxy })
-  if (deliver) startConversionDelivery(testApp.db, feed, { fetch, batchWindowMs: 1, retryDelaysMs: [1, 1] })
+  const testApp = await createTestApp({ changeFeed: feed, conversionTuning: { fetch }, trustProxy })
+  if (deliver) startConversionDelivery(testApp.tenant, { fetch, batchWindowMs: 1, retryDelaysMs: [1, 1] })
   const authorization = await setupAdmin(testApp)
   const api = (path: string, init: RequestInit = {}) =>
     testApp.app.request(`/api/v1${path}`, {
@@ -138,7 +138,7 @@ async function settle(predicate: () => boolean) {
 
 const pause = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms))
 
-const contexts = (h: Harness) => h.testApp.db.select().from(conversionWebsiteContexts).all()
+const contexts = (h: Harness) => h.testApp.db.select().from(conversionWebsiteContexts)
 
 const WEBSITE_LEAD = { email: ' Jo@Example.com ', phone: '+1 650 555 1212', web_lead: 'true' }
 
@@ -218,11 +218,10 @@ describe('the initial event of a consented website lead', () => {
     await connected(h)
     await submit(h, { ...WEBSITE_LEAD, email: 'a@example.com' }, BROWSER)
     await submit(h, { ...WEBSITE_LEAD, email: 'b@example.com' }, { 'user-agent': UA, origin: 'https://www.example.com' })
-    h.testApp.db
+    await h.testApp.db
       .update(intakeForms)
       .set({ allowedOrigins: JSON.stringify(['*', 'https://careers.example.com']) })
       .where(eq(intakeForms.formKey, defaultFormKey(h.testApp)))
-      .run()
     await submit(h, { ...WEBSITE_LEAD, email: 'c@example.com' }, { 'user-agent': UA })
     await settle(() => events(h).length === 3)
     const pages = Object.fromEntries(
@@ -333,7 +332,7 @@ describe('what is not sent', () => {
     await pause(60)
     expect(h.calls).toHaveLength(0)
     // Nor is anything kept about their browsers once their first event is worked out.
-    expect(contexts(h)).toEqual([])
+    expect(await contexts(h)).toEqual([])
   })
 
   it('sends nothing for a website lead on the opt-out list', async () => {
@@ -363,16 +362,16 @@ describe('what intake keeps', () => {
     await connected(h)
     await submit(h, { ...WEBSITE_LEAD, event_id: PIXEL_EVENT_ID })
     await settle(() => events(h).length > 0)
-    expect(contexts(h)).toEqual([])
+    expect(await contexts(h)).toEqual([])
   })
 
   it('keeps nothing when no connection reports the first stage as a website event, or for spam', async () => {
     const h = await harness(false)
     await submit(h, { ...WEBSITE_LEAD, event_id: PIXEL_EVENT_ID })
-    expect(contexts(h)).toEqual([])
+    expect(await contexts(h)).toEqual([])
     await connected(h, { stageEvents: [{ stageId: h.stages[1]!.id, eventName: 'Offer' }] })
     await submit(h, { ...WEBSITE_LEAD, email: 'b@example.com' })
-    expect(contexts(h)).toEqual([])
+    expect(await contexts(h)).toEqual([])
   })
 
   it('does not keep it for spam, and erases it with the lead', async () => {
@@ -383,9 +382,9 @@ describe('what intake keeps', () => {
       jsonPost({ ...WEBSITE_LEAD, email: 'bot@example.com', _hp: 'filled' }, BROWSER),
     )
     expect(spam.status).toBe(201)
-    expect(contexts(h)).toEqual([])
+    expect(await contexts(h)).toEqual([])
     const leadId = await submit(h, { ...WEBSITE_LEAD, event_id: PIXEL_EVENT_ID, page_url: 'https://www.example.com/apply?x=1' })
-    expect(contexts(h)).toEqual([
+    expect(await contexts(h)).toEqual([
       {
         leadId,
         eventId: PIXEL_EVENT_ID,
@@ -399,12 +398,12 @@ describe('what intake keeps', () => {
     // Never in the lead's API answer.
     expect(JSON.stringify(await (await h.api(`/leads/${leadId}`)).json())).not.toContain(UA)
     expect((await h.api(`/leads/${leadId}`, { method: 'DELETE' })).status).toBe(204)
-    expect(contexts(h)).toEqual([])
+    expect(await contexts(h)).toEqual([])
   })
 
   /** The lead as stored and as the API answers it, with neither tracking key nor its value anywhere. */
   async function expectNoTrackingKeys(h: Harness, leadId: number, fields: Record<string, unknown>) {
-    const [row] = h.testApp.db.select().from(leadRows).where(eq(leadRows.id, leadId)).all()
+    const [row] = await h.testApp.db.select().from(leadRows).where(eq(leadRows.id, leadId))
     expect(JSON.parse(row!.fields)).toEqual(fields)
     const stored = JSON.stringify([row!.fields, row!.fieldValues, row!.fieldIssues, row!.attribution])
     const answer = JSON.stringify(await (await h.api(`/leads/${leadId}`)).json())
@@ -437,7 +436,7 @@ describe('what intake keeps', () => {
     await expectNoTrackingKeys(h, offerOnly, { web_lead: 'true' })
     // An invalid event id is still not an answer.
     const invalid = await submit(h, { ...TRACKED, email: 'c@example.com', event_id: 'evt\nforged' })
-    const [row] = h.testApp.db.select().from(leadRows).where(eq(leadRows.id, invalid)).all()
+    const [row] = await h.testApp.db.select().from(leadRows).where(eq(leadRows.id, invalid))
     expect(JSON.parse(row!.fields)).toEqual({ web_lead: 'true' })
     // Spam.
     const spam = await h.testApp.app.request(
@@ -445,9 +444,9 @@ describe('what intake keeps', () => {
       jsonPost({ ...TRACKED, email: 'bot@example.com', _hp: 'filled' }, BROWSER),
     )
     expect(spam.status).toBe(201)
-    const [spamRow] = h.testApp.db.select().from(leadRows).where(eq(leadRows.email, 'bot@example.com')).all()
+    const [spamRow] = await h.testApp.db.select().from(leadRows).where(eq(leadRows.email, 'bot@example.com'))
     expect(JSON.parse(spamRow!.fields)).toEqual({ web_lead: 'true' })
-    expect(contexts(h)).toEqual([])
+    expect(await contexts(h)).toEqual([])
   })
 
   it('never stores them from a form-encoded submit either', async () => {
@@ -458,7 +457,7 @@ describe('what intake keeps', () => {
       body: new URLSearchParams({ email: 'form@example.com', web_lead: 'true', event_id: PIXEL_EVENT_ID, page_url: TRACKED.page_url }).toString(),
     })
     expect(res.status).toBe(201)
-    const [row] = h.testApp.db.select().from(leadRows).where(eq(leadRows.email, 'form@example.com')).all()
+    const [row] = await h.testApp.db.select().from(leadRows).where(eq(leadRows.email, 'form@example.com'))
     await expectNoTrackingKeys(h, row!.id, { web_lead: 'true' })
   })
 
@@ -544,13 +543,13 @@ describe('the Meta payload, unit', () => {
   }
   // Only the opt-out lookup touches the database; an empty table answers "not suppressed".
   let db: TestApp['db']
-  beforeEach(() => {
-    db = createTestApp().db
+  beforeEach(async () => {
+    db = (await createTestApp()).db
   })
   const change = { occurredAt: new Date().toISOString() }
 
-  it('includes the address when known, and never a phone hash though the connection lists phone', () => {
-    const conversion = buildConversion(db, target, lead, 'Lead', change, 'salt', context)!
+  it('includes the address when known, and never a phone hash though the connection lists phone', async () => {
+    const conversion = (await buildConversion(db, target, lead, 'Lead', change, 'salt', context))!
     expect(conversion.phoneHash).toBeUndefined()
     const event = toEvent(conversion)
     expect(event).toMatchObject({
@@ -563,24 +562,24 @@ describe('the Meta payload, unit', () => {
     expect(event['user_data']).not.toHaveProperty('ph')
   })
 
-  it('drops a phone hash handed to the adapter anyway', () => {
-    const conversion = buildConversion(db, target, lead, 'Lead', change, 'salt', context)!
+  it('drops a phone hash handed to the adapter anyway', async () => {
+    const conversion = (await buildConversion(db, target, lead, 'Lead', change, 'salt', context))!
     const event = toEvent({ ...conversion, phoneHash: sha256('16505551212') })
     expect(JSON.stringify(event)).not.toContain(sha256('16505551212'))
     expect(event['user_data']).not.toHaveProperty('ph')
   })
 
-  it('leaves out the address when it is not known, and the website facts off any other event', () => {
-    const noAddress = toEvent(buildConversion(db, target, lead, 'Lead', change, 'salt', { ...context, clientIpAddress: null })!)
+  it('leaves out the address when it is not known, and the website facts off any other event', async () => {
+    const noAddress = toEvent((await buildConversion(db, target, lead, 'Lead', change, 'salt', { ...context, clientIpAddress: null }))!)
     expect(noAddress['user_data']).not.toHaveProperty('client_ip_address')
     expect(noAddress['action_source']).toBe('website')
-    const offer = buildConversion(db, target, lead, 'Offer', change, 'salt', context)!
+    const offer = (await buildConversion(db, target, lead, 'Offer', change, 'salt', context))!
     expect(offer.website).toBeUndefined()
     expect(offer.eventId).toBe(conversionEventId(3, 7, 'Offer'))
   })
 
-  it('still honours consent', () => {
+  it('still honours consent', async () => {
     const noConsent = { ...lead, fields: { meta_lead_id: LEAD_ID } } as unknown as LeadRecord
-    expect(buildConversion(db, target, noConsent, 'Lead', change, 'salt', context)).toBeUndefined()
+    expect(await buildConversion(db, target, noConsent, 'Lead', change, 'salt', context)).toBeUndefined()
   })
 })

@@ -35,12 +35,19 @@ This applies to every agent and session unless explicitly told otherwise.
 ## Project Overview
 
 Philo is a self-hosted, open-source **CRM**, deployed as **one instance per
-business** — single-tenant by design, permanently. Every simplification that
-falls out of single-tenancy should be taken.
+business**. The open-source build is single-tenant, and stays so: it serves the
+operator's one business. Tenancy is a provider, not an assumption
+([ADR-0027](docs/adr/0027-tenancy-provider-and-backends.md)): the core asks a
+`TenancyProvider` for each request's tenant context, and the built-in
+`SingleTenantProvider` always answers the same one. Multi-tenant hosting is
+built outside this repository against that interface, never in it. So new code
+reads tenant state (settings, keys, the database and file store) from the
+tenant context, never from a module-level singleton; every other
+simplification that one business per instance allows should still be taken.
 
 **Status: the MVP is built.** Intake, leads and funnel, the PWA, push, email,
-API keys, MCP, and the OAuth server are all on `main`; nothing has been tagged
-for release yet. Work is tracked as GitHub issues. The design document lives in
+API keys, MCP, and the OAuth server shipped first; the roadmap's later phases
+follow in tagged releases. Work is tracked as GitHub issues. The design document lives in
 `docs/`, and contested architectural calls are recorded in `docs/adr/`. Read
 both before proposing implementation work — a change that contradicts an
 accepted ADR needs a superseding ADR, not a patch. The order of feature work
@@ -70,9 +77,9 @@ conversation, not the repo.
 | Thing | Value |
 |---|---|
 | Product name (UI, docs, emails) | Philo |
-| Org / repo | `philo-crm/philo` |
+| Org / repo | `philocrm/philo` |
 | Binary / package | `philo` |
-| Docker image | `ghcr.io/philo-crm/philo` |
+| Docker image | `ghcr.io/philocrm/philo` |
 | Env var prefix | `PHILO_` |
 | Database name | `philo` |
 | PWA `short_name` | Philo |
@@ -81,9 +88,11 @@ conversation, not the repo.
 ## Scope Guardrail — a CRM, not a regulated workflow
 
 Philo stores what an operator chooses to keep about a lead — details added
-as the lead moves through the funnel, sensitive ones included, and file
-attachments ([ADR-0008](docs/adr/0008-lead-details-and-attachments.md)).
-What it does not do, permanently:
+as the lead moves through the funnel, and file attachments
+([ADR-0008](docs/adr/0008-lead-details-and-attachments.md)). What to keep is
+the deployer's decision; Philo takes no position on it
+([ADR-0027](docs/adr/0027-tenancy-provider-and-backends.md)). What this
+repository does not build, permanently:
 
 - Implement compliance-mandated forms or record-keeping workflows
 - Run or integrate background checks, consumer reports, or similar
@@ -116,6 +125,7 @@ SDK that tracks it, and two clients of the SDK.
 | Workspace | Package | What it is |
 |---|---|---|
 | `packages/server` | `@philo/server` | Headless: `/api/v1`, form intake, the OIDC IdP and its dialogs |
+| `packages/contracts` | `@philo/contracts` | Types only: the tenancy and storage interfaces the core depends on (ADR-0027). No runtime code, no server dependency |
 | `packages/sdk` | `@philo/sdk` | Typed API client and OIDC helpers. Every client reaches the API through it |
 | `apps/web` | `@philo/web` | The PWA — the human UI |
 | `apps/mcp` | `@philo/mcp` | The MCP server — the agent UI |
@@ -160,7 +170,7 @@ without.
 
 Schema changes go through drizzle-kit and have rules of their own, including one
 about the FTS triggers that will silently break search if ignored — see
-[CONTRIBUTING.md](CONTRIBUTING.md) before touching `packages/server/src/db/schema.ts`.
+[CONTRIBUTING.md](CONTRIBUTING.md) before touching `packages/server/src/db/sqlite/schema.ts` or `pg/schema.ts`.
 
 ## Shippability Bar
 

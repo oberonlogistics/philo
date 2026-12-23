@@ -4,10 +4,9 @@ import { simpleParser, type AddressObject, type ParsedMail } from 'mailparser'
 import { SMTPServer, type SMTPServerAddress, type SMTPServerDataStream, type SMTPServerSession } from 'smtp-server'
 import { count, eq } from 'drizzle-orm'
 import { addressBlock, resolveClientAddress } from '../client-key.ts'
-import type { Db } from '../db/index.ts'
+import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
+import { startTenantJob, type Tenants } from '../tenancy/jobs.ts'
 import { leadMessages } from '../db/schema.ts'
-import { readEmailSettings } from '../email/settings.ts'
-import type { ChangeFeed } from '../events/feed.ts'
 import type { AttachmentQuota } from '../leads/attachments.ts'
 import { textOfHtml } from '../messages/service.ts'
 import { fileInbound, purgeUnmatched, type FileOutcome, type InboundMail } from './file.ts'
@@ -50,8 +49,22 @@ export type DmarcCheck = (
   session: { ip: string; helo: string; sender: string | undefined },
 ) => Promise<DmarcResult>
 
+/**
+ * Whom mail is filed for — ADR-0029: each recipient's domain names its
+ * tenant, and the daily purge walks them all. A tenancy provider is one.
+ */
+export interface InboundTenants extends Tenants {
+  resolveByReplyDomain(domain: string): Promise<PhiloTenantContext | undefined>
+}
+
+/** The tenant a message in progress was routed to, by its first recipient. */
+interface Routed {
+  tenant: PhiloTenantContext
+  replyDomain: string
+}
+
 export interface ReceiverOptions {
-  db: Db
+  tenants: InboundTenants
   host: string
   port: number
   quota: AttachmentQuota
@@ -66,18 +79,16 @@ export interface ReceiverOptions {
   senderHourly?: number | undefined
   /** Replaced in tests, which have no DNS. */
   checkDmarc?: DmarcCheck | undefined
-  /** Where a message stored on a lead is announced — ADR-0019, #144. */
-  changes?: ChangeFeed | undefined
 }
 
 /**
  * `lead.message` per message newly stored on a lead, then one `lead.updated`.
  * A duplicate or mail left in the review queue announces nothing. Never throws.
  */
-export function publishFiled(changes: ChangeFeed | undefined, db: Db, outcome: FileOutcome): void {
-  if (changes === undefined) return
-  if (outcome.status === 'filed' && outcome.leadId !== null) changes.publishMessages(db, outcome.leadId, [outcome.id])
-  else if (outcome.status === 'imported') changes.publishMessages(db, outcome.leadId, outcome.ids)
+export async function publishFiled(ctx: PhiloTenantContext, outcome: FileOutcome): Promise<void> {
+  const { db, feed } = ctx
+  if (outcome.status === 'filed' && outcome.leadId !== null) await feed.publishMessages(db, outcome.leadId, [outcome.id])
+  else if (outcome.status === 'imported') await feed.publishMessages(db, outcome.leadId, outcome.ids)
 }
 
 export interface RunningReceiver {
@@ -209,7 +220,6 @@ function senderKey(remoteAddress: string): string {
 }
 
 export async function startReceiver(options: ReceiverOptions): Promise<RunningReceiver> {
-  const { db } = options
   const checkDmarc = options.checkDmarc ?? mailauthDmarc
   const senderHourly = options.senderHourly ?? DEFAULT_SENDER_HOURLY
   const maxClients = options.maxClients ?? DEFAULT_MAX_CLIENTS
@@ -218,6 +228,8 @@ export async function startReceiver(options: ReceiverOptions): Promise<RunningRe
   const sent = new Map<string, number[]>()
   /** Open sessions per connecting address: session id -> address key. */
   const open = new Map<string, string>()
+  /** Session id -> the tenant its current message goes to. Cleared at each MAIL FROM. */
+  const routed = new Map<string, Routed>()
 
   /**
    * Sliding hour per connecting address; the map forgets quiet senders. Spent
@@ -238,23 +250,38 @@ export async function startReceiver(options: ReceiverOptions): Promise<RunningRe
     return true
   }
 
-  function queueFull(): boolean {
-    const [row] = db
+  async function queueFull(db: PhiloTenantContext['db']): Promise<boolean> {
+    const [row] = await db
       .select({ n: count() })
       .from(leadMessages)
       .where(eq(leadMessages.status, 'unmatched'))
-      .all()
     return (row?.n ?? 0) >= MAX_UNMATCHED_MESSAGES
   }
 
-  function acceptsRecipient(address: string): 'inbox' | 'lead' | false {
-    const domain = readEmailSettings(db).replyDomain
-    if (domain === '') return false
+  /**
+   * Routes a recipient to the tenant whose reply domain it is on. One message
+   * goes to one tenant: a recipient of another tenant's is told to try again,
+   * so the sender delivers it in a message of its own.
+   */
+  async function acceptsRecipient(
+    address: string,
+    sessionId: string,
+  ): Promise<{ kind: 'inbox' | 'lead'; tenant: PhiloTenantContext } | 'other_tenant' | false> {
     const at = address.lastIndexOf('@')
-    if (at < 1 || address.slice(at + 1) !== domain) return false
+    if (at < 1) return false
+    const domain = address.slice(at + 1)
+    const tenant = await options.tenants.resolveByReplyDomain(domain)
+    if (tenant === undefined) return false
+    const current = routed.get(sessionId)
+    if (current !== undefined && current.tenant.tenantId !== tenant.tenantId) return 'other_tenant'
     const local = address.slice(0, at)
-    if (local === INBOX_LOCAL_PART) return 'inbox'
-    return isReplyToken(local) && leadIdForToken(db, local) !== undefined ? 'lead' : false
+    const kind =
+      local === INBOX_LOCAL_PART ? 'inbox'
+      : isReplyToken(local) && (await leadIdForToken(tenant.db, local)) !== undefined ? 'lead'
+      : undefined
+    if (kind === undefined) return false
+    routed.set(sessionId, { tenant, replyDomain: domain })
+    return { kind, tenant }
   }
 
   const tls =
@@ -289,26 +316,33 @@ export async function startReceiver(options: ReceiverOptions): Promise<RunningRe
     },
     onClose(session: SMTPServerSession) {
       open.delete(session.id)
+      routed.delete(session.id)
     },
     onMailFrom(_address: SMTPServerAddress, session: SMTPServerSession, callback) {
+      // A new message: its recipients route it afresh.
+      routed.delete(session.id)
       if (!allowSender(senderKey(session.remoteAddress))) {
         callback(smtpError(451, '4.7.1 Too much mail from this sender, try again later'))
         return
       }
       callback()
     },
-    onRcptTo(address: SMTPServerAddress, session: SMTPServerSession, callback) {
+    async onRcptTo(address: SMTPServerAddress, session: SMTPServerSession, callback) {
       try {
         if (session.envelope.rcptTo.length >= MAX_RECIPIENTS) {
           callback(smtpError(452, '4.5.3 Too many recipients'))
           return
         }
-        const accepted = acceptsRecipient(address.address.toLowerCase())
+        const accepted = await acceptsRecipient(address.address.toLowerCase(), session.id)
         if (accepted === false) {
           callback(smtpError(550, '5.1.1 No such user here'))
           return
         }
-        if (accepted === 'inbox' && queueFull()) {
+        if (accepted === 'other_tenant') {
+          callback(smtpError(452, '4.5.3 One business per message, send this recipient separately'))
+          return
+        }
+        if (accepted.kind === 'inbox' && (await queueFull(accepted.tenant.db))) {
           callback(smtpError(452, '4.2.2 Review queue is full, try again later'))
           return
         }
@@ -322,7 +356,10 @@ export async function startReceiver(options: ReceiverOptions): Promise<RunningRe
       void (async () => {
         const message = await readAll(stream)
         if (stream.sizeExceeded) throw smtpError(552, '5.3.4 Message too big')
-        const replyDomain = readEmailSettings(db).replyDomain
+        const route = routed.get(session.id)
+        // smtp-server takes DATA only after an accepted recipient, which routed it.
+        if (route === undefined) throw smtpError(503, '5.5.1 No valid recipients')
+        const { tenant, replyDomain } = route
         const recipients = session.envelope.rcptTo.map((rcpt) => rcpt.address.toLowerCase())
         const envelopeFrom = session.envelope.mailFrom === false ? undefined : session.envelope.mailFrom.address
         let mail: InboundMail
@@ -340,13 +377,13 @@ export async function startReceiver(options: ReceiverOptions): Promise<RunningRe
         mail.authenticated = dmarc === 'pass'
         let outcome: FileOutcome
         try {
-          outcome = fileInbound(db, mail, options.quota)
+          outcome = await fileInbound(tenant, mail, options.quota)
         } catch (error: unknown) {
           console.error('smtp receiver: could not store a message', error)
           throw smtpError(451, '4.3.0 Could not store the message, try again later')
         }
         // After the commit, and outside the 451 path: the message is stored.
-        publishFiled(options.changes, db, outcome)
+        await publishFiled(tenant, outcome)
       })().then(
         () => callback(),
         (error: unknown) => {
@@ -371,17 +408,8 @@ export async function startReceiver(options: ReceiverOptions): Promise<RunningRe
   })
   setReceiving(true)
 
-  // The review queue's 30 days — ADR-0019. Daily is plenty.
-  const purge = () => {
-    try {
-      purgeUnmatched(db)
-    } catch (error: unknown) {
-      console.error('smtp receiver: queue purge failed', error)
-    }
-  }
-  purge()
-  const timer = setInterval(purge, 24 * HOUR_MS)
-  timer.unref()
+  // The review queue's 30 days — ADR-0019, for every tenant. Daily is plenty.
+  const stopPurge = startTenantJob(options.tenants, 'smtp receiver: queue purge', purgeUnmatched, 24 * HOUR_MS)
 
   const address = server.server.address()
   const port = typeof address === 'object' && address !== null ? address.port : options.port
@@ -390,7 +418,7 @@ export async function startReceiver(options: ReceiverOptions): Promise<RunningRe
     port,
     close: () =>
       new Promise<void>((resolve) => {
-        clearInterval(timer)
+        stopPurge()
         setReceiving(false)
         server.close(() => resolve())
       }),

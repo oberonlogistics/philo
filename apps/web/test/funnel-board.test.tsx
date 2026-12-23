@@ -102,7 +102,7 @@ describe('dragging with a finger', () => {
 })
 
 function stageRecord(id: number, name: string) {
-  return { id, name, position: id, isTerminal: false, askFieldId: null, leadCount: 0 }
+  return { id, name, position: id, isTerminal: false, askFieldId: null, portalLabel: null, portalMessage: null, portalRequests: { fields: [], files: [], meetings: [] }, leadCount: 0 }
 }
 
 describe('withCardMoved', () => {
@@ -382,7 +382,7 @@ describe('FunnelBoard', () => {
         { value: 'no_cdl', label: 'No CDL' },
         { value: 'other_job', label: 'Took another job' },
       ],
-      intakeKeys: [],
+      intakeKeys: [], aiExcluded: false,
       position: 0,
       createdAt: '2026-01-01T00:00:00Z',
     }
@@ -402,6 +402,48 @@ describe('FunnelBoard', () => {
       fireEvent.click(within(closed).getByRole('button', { name: 'Save' }))
 
       await waitFor(() => expect(api.stages[2]?.askFieldId).toBe(7))
+    })
+
+    it('sets what the lead portal asks for in the stage form', async () => {
+      const api = installFakeApi({ leads: leads(), fields: [reason] })
+      api.bookingTypes = [
+        {
+          id: 40,
+          funnelId: 1,
+          slug: 'lease-signing',
+          name: 'Lease signing',
+          durationMinutes: 30,
+          bufferMinutes: 0,
+          minNoticeMinutes: 240,
+          horizonDays: 30,
+          availability: {},
+          location: '',
+          hostUserId: null,
+          stageId: null,
+          caldavSet: false,
+          enabled: true,
+          url: 'http://localhost:3000/b/lease-signing',
+        },
+      ]
+      render(<FunnelBoard canConfigure onSessionExpired={vi.fn()} />)
+      await screen.findByText('Dana Okafor')
+
+      const closed = column('Closed')
+      openOptions('Closed')
+      fireEvent.click(within(closed).getByRole('button', { name: 'Rename or change type' }))
+      fireEvent.click(await within(closed).findByRole('checkbox', { name: reason.label }))
+      fireEvent.click(within(closed).getByRole('button', { name: 'Add a file request' }))
+      fireEvent.change(within(closed).getByLabelText('What to send'), { target: { value: 'Signed lease' } })
+      fireEvent.click(await within(closed).findByRole('checkbox', { name: 'Lease signing' }))
+      fireEvent.click(within(closed).getByRole('button', { name: 'Save' }))
+
+      await waitFor(() =>
+        expect(api.stages[2]?.portalRequests).toEqual({
+          fields: [reason.key],
+          files: [{ id: 'document', label: 'Signed lease', help: null, accept: 'documents' }],
+          meetings: [40],
+        }),
+      )
     })
 
     it('is asked when a card moves in, and the answer is saved on the lead', async () => {
@@ -496,7 +538,7 @@ describe('FunnelBoard', () => {
 
   it('says why the last stage of a funnel cannot be deleted', async () => {
     installFakeApi({
-      stages: [{ id: 1, name: 'New', position: 0, isTerminal: false, askFieldId: null, leadCount: 0 }],
+      stages: [{ id: 1, name: 'New', position: 0, isTerminal: false, askFieldId: null, portalLabel: null, portalMessage: null, portalRequests: { fields: [], files: [], meetings: [] }, leadCount: 0 }],
       leads: [],
     })
     render(<FunnelBoard canConfigure onSessionExpired={vi.fn()} />)

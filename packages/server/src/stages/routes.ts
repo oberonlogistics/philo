@@ -1,12 +1,13 @@
 import { Hono, type Context } from 'hono'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import { actorOf, type AuthEnv } from '../auth/middleware.ts'
-import type { Db } from '../db/index.ts'
-import type { ChangeFeed } from '../events/feed.ts'
+import { parseId } from '../path-id.ts'
+import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
 import { parseFunnelParam, resolveFunnelId } from '../funnels/service.ts'
 import { readJsonBody } from '../json-body.ts'
 import { rulesNamingStage } from '../rules/service.ts'
 import type { Result } from '../result.ts'
+import { getSequence, previewSequence, setSequence, type SequenceError } from '../sequences/service.ts'
 import {
   createStage,
   deleteStage,
@@ -19,9 +20,8 @@ import {
 } from './service.ts'
 
 export interface StageRoutesDeps {
-  db: Db
-  /** Told when a funnel's stages change, so an open board redraws — ADR-0010. */
-  changes: ChangeFeed
+  /** The tenant this instance serves — ADR-0027, ADR-0028. */
+  tenant: PhiloTenantContext
 }
 
 /**
@@ -34,6 +34,9 @@ const STAGE_STATUS: Record<StageError, ContentfulStatusCode> = {
   invalid_name: 400,
   invalid_terminal: 400,
   invalid_ask_field: 400,
+  invalid_portal_label: 400,
+  invalid_portal_message: 400,
+  invalid_portal_requests: 400,
   invalid_order: 400,
   // The request was well-formed and the funnel's state is what refused it.
   stage_not_empty: 409,
@@ -48,17 +51,16 @@ function fail(c: Context, error: StageError) {
   return c.json({ error }, STAGE_STATUS[error])
 }
 
-function parseId(raw: string | undefined): number | undefined {
-  if (raw === undefined || !/^\d+$/.test(raw)) return undefined
-  const id = Number(raw)
-  return Number.isSafeInteger(id) && id > 0 ? id : undefined
+function sequenceFail(c: Context, result: { error: SequenceError; key?: string }) {
+  const status = result.error === 'not_found' ? 404 : 400
+  return c.json(result.key === undefined ? { error: result.error } : { error: result.error, step: Number(result.key) }, status)
 }
 
 export function createStageRoutes(deps: StageRoutesDeps): Hono<AuthEnv> {
   const routes = new Hono<AuthEnv>()
 
   function changed(c: Context<AuthEnv>, funnelId: number | undefined): void {
-    if (funnelId !== undefined) deps.changes.publish('funnel.changed', funnelId, actorOf(c))
+    if (funnelId !== undefined) deps.tenant.feed.publish('funnel.changed', funnelId, actorOf(c))
   }
 
   function respondStage(c: Context<AuthEnv>, result: Result<StageRecord, StageError>, funnelId: number | undefined) {
@@ -75,10 +77,10 @@ export function createStageRoutes(deps: StageRoutesDeps): Hono<AuthEnv> {
 
   // `?funnel=<id>` scopes the collection routes — ADR-0009. Absent means the
   // default funnel, which is every route's behavior from before funnels.
-  routes.get('/', (c) => {
+  routes.get('/', async (c) => {
     const funnel = parseFunnelParam(c.req.query('funnel'))
     if (funnel === null) return c.json({ error: 'invalid_request' }, 400)
-    const result = listStages(deps.db, funnel)
+    const result = await listStages(deps.tenant, funnel)
     return result.ok ? c.json({ stages: result.value }) : fail(c, result.error)
   })
 
@@ -87,9 +89,9 @@ export function createStageRoutes(deps: StageRoutesDeps): Hono<AuthEnv> {
     if (funnel === null) return c.json({ error: 'invalid_request' }, 400)
     const body = await readJsonBody(c)
     if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
-    const result = createStage(deps.db, body, funnel)
+    const result = await createStage(deps.tenant, body, funnel)
     if (!result.ok) return fail(c, result.error)
-    changed(c, resolveFunnelId(deps.db, funnel))
+    changed(c, await resolveFunnelId(deps.tenant.db, funnel))
     return c.json({ stage: result.value }, 201)
   })
 
@@ -106,7 +108,8 @@ export function createStageRoutes(deps: StageRoutesDeps): Hono<AuthEnv> {
     if (funnel === null) return c.json({ error: 'invalid_request' }, 400)
     const body = await readJsonBody(c)
     if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
-    return respondList(c, reorderStages(deps.db, body['stageIds'], funnel), resolveFunnelId(deps.db, funnel))
+    const result = await reorderStages(deps.tenant, body['stageIds'], funnel)
+    return respondList(c, result, await resolveFunnelId(deps.tenant.db, funnel))
   })
 
   routes.patch('/:id', async (c) => {
@@ -114,7 +117,8 @@ export function createStageRoutes(deps: StageRoutesDeps): Hono<AuthEnv> {
     if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
     const body = await readJsonBody(c)
     if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
-    return respondStage(c, updateStage(deps.db, id, body), funnelOfStage(deps.db, id))
+    const result = await updateStage(deps.tenant, id, body)
+    return respondStage(c, result, await funnelOfStage(deps.tenant, id))
   })
 
   /**
@@ -122,17 +126,43 @@ export function createStageRoutes(deps: StageRoutesDeps): Hono<AuthEnv> {
    * but does change what the board may show next, and one round trip is cheaper
    * than the refetch every caller would otherwise make.
    */
-  routes.delete('/:id', (c) => {
+  routes.delete('/:id', async (c) => {
     const id = parseId(c.req.param('id'))
     if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
     // Read first: once it is gone, nothing says which funnel it was in.
-    const funnelId = funnelOfStage(deps.db, id)
-    const result = deleteStage(deps.db, id)
+    const funnelId = await funnelOfStage(deps.tenant, id)
+    const result = await deleteStage(deps.tenant, id)
     // ADR-0014: the refusal names the rules, so the operator knows what to fix.
     if (!result.ok && result.error === 'stage_in_use') {
-      return c.json({ error: 'stage_in_use', rules: rulesNamingStage(deps.db, id) }, 409)
+      return c.json({ error: 'stage_in_use', rules: await rulesNamingStage(deps.tenant.db, id) }, 409)
     }
     return respondList(c, result, funnelId)
+  })
+
+  // A stage's follow-up sequence — ADR-0035. Any user reads; an admin edits.
+  routes.get('/:id/sequence', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const result = await getSequence(deps.tenant, id)
+    return result.ok ? c.json({ sequence: result.value }) : sequenceFail(c, result)
+  })
+
+  routes.patch('/:id/sequence', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const body = await readJsonBody(c)
+    if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const result = await setSequence(deps.tenant, id, body)
+    return result.ok ? c.json({ sequence: result.value }) : sequenceFail(c, result)
+  })
+
+  routes.post('/:id/sequence/preview', async (c) => {
+    const id = parseId(c.req.param('id'))
+    if (id === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const body = await readJsonBody(c)
+    if (body === undefined) return c.json({ error: 'invalid_request' }, 400)
+    const result = await previewSequence(deps.tenant, id, body)
+    return result.ok ? c.json({ steps: result.value }) : sequenceFail(c, result)
   })
 
   return routes

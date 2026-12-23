@@ -1,3 +1,4 @@
+import { SingleTenantProvider } from '../src/tenancy/single-tenant.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { promises as dns } from 'node:dns'
 import { eq } from 'drizzle-orm'
@@ -30,7 +31,7 @@ afterEach(async () => {
   dns.resolve = originalResolve
   await receiver?.close()
   receiver = undefined
-  cleanupTestApps()
+  await cleanupTestApps()
   vi.restoreAllMocks()
 })
 
@@ -76,13 +77,13 @@ function dnsError(hostname: string): Promise<never> {
 
 async function setup(): Promise<{ testApp: TestApp; userId: number; leadId: number; port: number; token: string }> {
   vi.spyOn(console, 'error').mockImplementation(() => {})
-  const testApp = createTestApp()
+  const testApp = await createTestApp()
   await setupAdmin(testApp)
-  const userId = createPerson(testApp, { email: STAFF })
-  const user = operatorAuth(testApp, userId)
-  configureEmail(testApp, { replyDomain: REPLY_DOMAIN })
+  const userId = await createPerson(testApp, { email: STAFF })
+  const user = await operatorAuth(testApp, userId)
+  await configureEmail(testApp, { replyDomain: REPLY_DOMAIN })
   receiver = await startReceiver({
-    db: testApp.db,
+    tenants: new SingleTenantProvider(testApp.tenant),
     host: '127.0.0.1',
     port: 0,
     quota: { leadBytes: 1024 * 1024, totalBytes: 2 * 1024 * 1024 },
@@ -93,11 +94,10 @@ async function setup(): Promise<{ testApp: TestApp; userId: number; leadId: numb
     body: JSON.stringify({ name: 'Dana', email: 'dana@example.com' }),
   })
   const leadId = ((await res.json()) as { lead: { id: number } }).lead.id
-  testApp.db
+  await testApp.db
     .update(leads)
     .set({ createdAt: new Date(Date.now() - 365 * 24 * 60 * 60 * 1000), replyToken: TOKEN })
     .where(eq(leads.id, leadId))
-    .run()
   return { testApp, userId, leadId, port: receiver.port, token: `${TOKEN}@${REPLY_DOMAIN}` }
 }
 
@@ -146,17 +146,16 @@ async function deliver(
  * messages attributed to the staff account, outbound mail that looks sent by the
  * business, and contact clocks moved by the planted dates.
  */
-function expectNotAuthenticated(testApp: TestApp, leadId: number, userId: number): void {
-  const rows = testApp.db.select().from(leadMessages).where(eq(leadMessages.leadId, leadId)).all()
+async function expectNotAuthenticated(testApp: TestApp, leadId: number, userId: number): Promise<void> {
+  const rows = await testApp.db.select().from(leadMessages).where(eq(leadMessages.leadId, leadId))
   expect(rows.map((row) => [row.kind, row.direction, row.actor, row.status])).toEqual([['reply', 'in', 'system', 'received']])
   expect(JSON.parse(rows[0]!.flags)).toContain('unverified')
-  const lead = testApp.db.select().from(leads).where(eq(leads.id, leadId)).all()[0]!
+  const lead = (await testApp.db.select().from(leads).where(eq(leads.id, leadId)))[0]!
   expect(lead.lastContactAt).toBeNull()
-  const filed = testApp.db
+  const filed = (await testApp.db
     .select()
     .from(leadEvents)
-    .where(eq(leadEvents.leadId, leadId))
-    .all()
+    .where(eq(leadEvents.leadId, leadId)))
     .filter((event) => event.type === 'message_received' || event.type === 'message_sent' || event.type === 'note_added')
   expect(filed.map((event) => [event.type, event.actor])).toEqual([['message_received', 'system']])
   expect(filed.some((event) => event.actor === `user:${userId}`)).toBe(false)
@@ -170,12 +169,12 @@ describe('inbound staff forwards require a positive DMARC pass', () => {
     const inboundAt = new Date(Date.now() - 24 * 60 * 60 * 1000)
     await deliver(port, token, { envelopeFrom: STAFF, text: thread(outboundAt, inboundAt) })
 
-    const rows = testApp.db.select().from(leadMessages).where(eq(leadMessages.leadId, leadId)).all()
+    const rows = await testApp.db.select().from(leadMessages).where(eq(leadMessages.leadId, leadId))
     expect(rows.map((row) => [row.kind, row.direction, row.actor, row.fromAddr])).toEqual([
       ['imported', 'in', `user:${userId}`, 'dana@example.com'],
       ['imported', 'out', `user:${userId}`, STAFF],
     ])
-    const lead = testApp.db.select().from(leads).where(eq(leads.id, leadId)).all()[0]!
+    const lead = (await testApp.db.select().from(leads).where(eq(leads.id, leadId)))[0]!
     expect(lead.lastContactAt?.getTime()).toBe(rows[1]!.sentAt!.getTime())
     expect(lead.lastReplyAt?.getTime()).toBe(rows[0]!.sentAt!.getTime())
   })
@@ -187,7 +186,7 @@ describe('inbound staff forwards require a positive DMARC pass', () => {
       envelopeFrom: 'spoof@blackhole.example',
       text: thread(new Date(Date.now() - 2 * 24 * 60 * 60 * 1000), new Date(Date.now() - 24 * 60 * 60 * 1000)),
     })
-    expectNotAuthenticated(testApp, leadId, userId)
+    await expectNotAuthenticated(testApp, leadId, userId)
   })
 
   it('does not treat a domain with no DMARC policy as the staff member in the From header', async () => {
@@ -197,7 +196,7 @@ describe('inbound staff forwards require a positive DMARC pass', () => {
       envelopeFrom: 'spoof@blackhole.example',
       text: thread(new Date(Date.now() - 2 * 24 * 60 * 60 * 1000), new Date(Date.now() - 24 * 60 * 60 * 1000)),
     })
-    expectNotAuthenticated(testApp, leadId, userId)
+    await expectNotAuthenticated(testApp, leadId, userId)
   })
 
   it('does not attribute an unsplit message from a staff address when the domain has no DMARC policy', async () => {
@@ -207,7 +206,7 @@ describe('inbound staff forwards require a positive DMARC pass', () => {
       envelopeFrom: 'spoof@blackhole.example',
       text: 'Her earlier email said she can start Monday.',
     })
-    expectNotAuthenticated(testApp, leadId, userId)
+    await expectNotAuthenticated(testApp, leadId, userId)
   })
 
   it('does not treat a DMARC lookup error as the staff member in the From header', async () => {
@@ -217,7 +216,7 @@ describe('inbound staff forwards require a positive DMARC pass', () => {
       envelopeFrom: 'spoof@blackhole.example',
       text: thread(new Date(Date.now() - 2 * 24 * 60 * 60 * 1000), new Date(Date.now() - 24 * 60 * 60 * 1000)),
     })
-    expectNotAuthenticated(testApp, leadId, userId)
+    await expectNotAuthenticated(testApp, leadId, userId)
   })
 
   it('does not authenticate the sender when the DMARC check does not answer in time', async () => {
@@ -243,11 +242,11 @@ describe('inbound staff forwards require a positive DMARC pass', () => {
         new Promise<'waiting'>((resolve) => setTimeout(() => resolve('waiting'), 20_000)),
       ])
       expect(winner).toBe('accepted')
-      expectNotAuthenticated(testApp, leadId, userId)
+      await expectNotAuthenticated(testApp, leadId, userId)
       release()
       await sending
       await new Promise((resolve) => setTimeout(resolve, 50))
-      expectNotAuthenticated(testApp, leadId, userId)
+      await expectNotAuthenticated(testApp, leadId, userId)
     } finally {
       release()
     }

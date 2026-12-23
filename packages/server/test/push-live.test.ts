@@ -14,8 +14,8 @@ import {
   type TestApp,
 } from './support/app.ts'
 
-afterEach(() => {
-  cleanupTestApps()
+afterEach(async () => {
+  await cleanupTestApps()
 })
 
 const LIVE = '/api/v1/push/live'
@@ -25,10 +25,11 @@ async function liveApp(tuning?: LiveTuning): Promise<{ testApp: TestApp; feed: L
   const feed = new LiveFeed()
   let testApp: TestApp | undefined
   // The hook needs the app's own db, which only exists once the app is built.
-  const onLeadCreated = (lead: CreatedLead) => {
-    if (testApp !== undefined) createLiveLeadHook({ db: testApp.db, appUrl: TEST_APP_URL, feed })(lead)
+  // Returns the hook's promise, so a failure reaches notifyLeadCreated's catch.
+  const onLeadCreated = async (lead: CreatedLead) => {
+    if (testApp !== undefined) await createLiveLeadHook({ tenant: testApp.tenant })(lead)
   }
-  testApp = createTestApp({ onLeadCreated, liveFeed: feed, liveTuning: tuning })
+  testApp = await createTestApp({ onLeadCreated, liveFeed: feed, liveTuning: tuning })
   const authorization = await setupAdmin(testApp)
   return { testApp, feed, authorization }
 }
@@ -38,8 +39,8 @@ async function submit(testApp: TestApp, body: Record<string, unknown>): Promise<
   if (res.status !== 201) throw new Error(`intake failed: ${res.status}`)
 }
 
-function latestLeadId(testApp: TestApp): number {
-  const [row] = testApp.db.select({ id: leads.id }).from(leads).orderBy(desc(leads.id)).limit(1).all()
+async function latestLeadId(testApp: TestApp): Promise<number> {
+  const [row] = await testApp.db.select({ id: leads.id }).from(leads).orderBy(desc(leads.id)).limit(1)
   if (row === undefined) throw new Error('no lead')
   return row.id
 }
@@ -83,7 +84,7 @@ describe('GET /api/v1/push/live', () => {
     await readUntil(reader, (text) => text.includes(': connected'))
 
     await submit(testApp, { name: 'Dana Rivers', email: 'dana@example.com' })
-    const leadId = latestLeadId(testApp)
+    const leadId = await latestLeadId(testApp)
     const text = await readUntil(reader, (received) => received.includes('event: lead'))
 
     const data = /event: lead\ndata: (.+)\n\n/.exec(text)?.[1]
@@ -104,8 +105,8 @@ describe('GET /api/v1/push/live', () => {
 
     await submit(testApp, { name: 'Bot', email: 'bot@example.com', [HONEYPOT_FIELD]: 'gotcha' })
     // Fired by hand as well: the guard has to hold even if a caller gets it wrong.
-    createLiveLeadHook({ db: testApp.db, appUrl: TEST_APP_URL, feed })({
-      id: latestLeadId(testApp),
+    await createLiveLeadHook({ tenant: testApp.tenant })({
+      id: await latestLeadId(testApp),
       formId: null,
       isSpam: false,
     })

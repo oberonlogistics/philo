@@ -11,6 +11,7 @@ function queued(id: number, from: string, subject: string): LeadMessage {
     direction: 'in',
     status: 'unmatched',
     kind: 'reply',
+    channel: 'email',
     from,
     to: 'inbox@reply.example.com',
     subject,
@@ -23,6 +24,7 @@ function queued(id: number, from: string, subject: string): LeadMessage {
     actor: 'system',
     approvedBy: null,
     approvedAt: null,
+    draftHash: null,
     createdAt: '2026-12-06T10:00:00.000Z',
     sentAt: '2026-12-06T10:00:00.000Z',
   }

@@ -1,3 +1,4 @@
+import { SingleTenantProvider } from '../src/tenancy/single-tenant.ts'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { eq } from 'drizzle-orm'
 import { createTransport } from 'nodemailer'
@@ -17,7 +18,7 @@ beforeEach(() => {
 afterEach(async () => {
   await receiver?.close()
   receiver = undefined
-  cleanupTestApps()
+  await cleanupTestApps()
   vi.restoreAllMocks()
 })
 
@@ -59,12 +60,12 @@ describe('the sensitive-content scan (ADR-0019, D1)', () => {
 
 describe('flagging inbound mail', () => {
   it('flags a reply and an imported .eml, hiding nothing', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
-    const user = operatorAuth(testApp, createPerson(testApp))
-    configureEmail(testApp, { replyDomain: REPLY_DOMAIN })
+    const user = await operatorAuth(testApp, await createPerson(testApp))
+    await configureEmail(testApp, { replyDomain: REPLY_DOMAIN })
     receiver = await startReceiver({
-      db: testApp.db,
+      tenants: new SingleTenantProvider(testApp.tenant),
       host: '127.0.0.1',
       port: 0,
       quota: { leadBytes: 1024 * 1024, totalBytes: 2 * 1024 * 1024 },
@@ -77,7 +78,7 @@ describe('flagging inbound mail', () => {
       text: 'SSN 123-45-6789, DOB 1990-04-12',
       attachments: [{ filename: 'license.pdf', content: 'pdf' }],
     })
-    const [queued] = testApp.db.select().from(leadMessages).where(eq(leadMessages.status, 'unmatched')).all()
+    const [queued] = await testApp.db.select().from(leadMessages).where(eq(leadMessages.status, 'unmatched'))
     expect(JSON.parse(queued!.flags)).toEqual(['sensitive', 'id_number', 'birth_date', 'document'])
     expect(queued!.bodyText).toContain('123-45-6789')
 

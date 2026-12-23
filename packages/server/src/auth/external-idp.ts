@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { and, eq, isNull, lt, or } from 'drizzle-orm'
 import { createRemoteJWKSet, errors, jwtVerify, type JWTPayload, type JWTVerifyGetKey } from 'jose'
 import type { ExternalIdpConfig } from '../config.ts'
-import type { Db } from '../db/index.ts'
+import { transaction, type Executor } from '../db/transaction.ts'
+import { readResponseText } from '../response-body.ts'
+import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
 import { users } from '../db/schema.ts'
 import { normalizeEmail } from './credentials.ts'
 import { hashPassword } from './password.ts'
@@ -15,6 +17,7 @@ import {
 } from './access.ts'
 import type { RoleScopes } from '../config.ts'
 import type { Role, SessionUser } from './session.ts'
+import { trimTrailingSlashes } from '../trim-slashes.ts'
 
 /**
  * An OIDC provider that replaces the built-in IdP — ADR-0006. Philo becomes a
@@ -54,7 +57,7 @@ function endpointOf(value: unknown): string | undefined {
 export function createExternalIdp(config: ExternalIdpConfig): ExternalIdp {
   let discovered: Promise<Discovery> | undefined
   const discover = async (): Promise<Discovery> => {
-    const res = await fetch(`${config.issuer.replace(/\/+$/, '')}/.well-known/openid-configuration`)
+    const res = await fetch(`${trimTrailingSlashes(config.issuer)}/.well-known/openid-configuration`)
     if (!res.ok) throw new Error(`OIDC discovery for ${config.issuer} answered ${res.status}`)
     const document = (await res.json()) as { jwks_uri?: unknown; userinfo_endpoint?: unknown }
     if (typeof document.jwks_uri !== 'string') throw new Error(`OIDC discovery for ${config.issuer} names no jwks_uri`)
@@ -147,7 +150,7 @@ function admitsClient(idp: ExternalIdp, clientId: string): boolean {
  * would tell a client to discard a token that may be perfectly good.
  */
 export async function verifyExternalToken(
-  db: Db,
+  ctx: PhiloTenantContext,
   idp: ExternalIdp,
   token: string,
 ): Promise<ExternalPrincipal | ExternalRefusal | undefined> {
@@ -183,11 +186,11 @@ export async function verifyExternalToken(
   const userinfo = () => fetchUserinfo(idp, token, sub)
 
   if (idp.roles === undefined) {
-    const user = await findOrProvisionOnlyAccount(db, subject, claims, userinfo)
+    const user = await findOrProvisionOnlyAccount(ctx, subject, claims, userinfo)
     if (user === undefined) return undefined
     // Nothing reads the confirmation in this mode. Kept fresh so that turning
     // the role scopes on later does not find the account's keys long lapsed.
-    keepConfirmed(db, user.id)
+    await keepConfirmed(ctx.db, user.id)
     return { user, clientId }
   }
 
@@ -198,21 +201,21 @@ export async function verifyExternalToken(
   const role = roleOf(scopesOf(claims), idp.roles)
   if (role === undefined) return { refused: 'insufficient_scope' }
 
-  const account = await findOrProvisionAccount(db, subject, claims, userinfo, role)
+  const account = await findOrProvisionAccount(ctx, subject, claims, userinfo, role)
   if (account === undefined) return undefined
   // Philo's one override of the IdP: no scope gets a deactivated account in.
   if (account.disabledAt !== null) return { refused: 'account_disabled' }
-  confirmRole(db, account, role, clientId === idp.clientId)
+  await confirmRole(ctx.db, account, role, clientId === idp.clientId)
   return { user: { id: account.id, email: account.email, name: account.name, role }, clientId }
 }
 
 /** Refreshes `role_confirmed_at` once it is an interval old, and otherwise writes nothing. */
-function keepConfirmed(db: Db, userId: number, now = new Date()): void {
+async function keepConfirmed(db: Executor, userId: number, now = new Date()): Promise<void> {
   const due = new Date(now.getTime() - ROLE_CONFIRMATION_INTERVAL_MS)
-  db.update(users)
+  await db
+    .update(users)
     .set({ roleConfirmedAt: now })
     .where(and(eq(users.id, userId), or(isNull(users.roleConfirmedAt), lt(users.roleConfirmedAt, due))))
-    .run()
 }
 
 /**
@@ -223,12 +226,18 @@ function keepConfirmed(db: Db, userId: number, now = new Date()): void {
  * answer, while an agent's names only what that agent asked for. No token
  * sets the role to null.
  */
-function confirmRole(db: Db, account: AccountRow, tokenRole: Role, fromPwa: boolean, now = new Date()): void {
+async function confirmRole(
+  db: Executor,
+  account: AccountRow,
+  tokenRole: Role,
+  fromPwa: boolean,
+  now = new Date(),
+): Promise<void> {
   const role: Role = tokenRole === 'admin' || fromPwa ? tokenRole : (account.role ?? tokenRole)
   const stale =
     account.roleConfirmedAt === null || now.getTime() - account.roleConfirmedAt.getTime() >= ROLE_CONFIRMATION_INTERVAL_MS
   if (role === account.role && !stale) return
-  db.update(users).set({ role, roleConfirmedAt: now }).where(eq(users.id, account.id)).run()
+  await db.update(users).set({ role, roleConfirmedAt: now }).where(eq(users.id, account.id))
 }
 
 /** A slow provider costs one request this long, not a hung one. */
@@ -260,7 +269,7 @@ async function fetchUserinfo(idp: ExternalIdp, token: string, sub: string): Prom
     await res.body?.cancel()
     return undefined
   }
-  const body = await readCapped(res, MAX_USERINFO_BYTES)
+  const body = await readResponseText(res, MAX_USERINFO_BYTES)
   if (body === undefined) return undefined
   let profile: unknown
   try {
@@ -274,36 +283,6 @@ async function fetchUserinfo(idp: ExternalIdp, token: string, sub: string): Prom
   // could be a profile substituted for someone else's.
   const claims = profile as JWTPayload
   return claims.sub === sub ? claims : undefined
-}
-
-/** The body as text, or undefined once it passes `limit` bytes. */
-async function readCapped(res: Response, limit: number): Promise<string | undefined> {
-  const declared = Number(res.headers.get('content-length'))
-  if (Number.isFinite(declared) && declared > limit) {
-    await res.body?.cancel()
-    return undefined
-  }
-  if (res.body === null) return ''
-  const reader = res.body.getReader()
-  let buf = Buffer.alloc(0)
-  let size = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    const next = size + value.byteLength
-    if (next > limit) {
-      await reader.cancel()
-      return undefined
-    }
-    if (buf.byteLength < next) {
-      const grown = Buffer.allocUnsafe(Math.min(limit, Math.max(next, buf.byteLength * 2 || next)))
-      if (size > 0) buf.copy(grown, 0, 0, size)
-      buf = grown
-    }
-    buf.set(value, size)
-    size = next
-  }
-  return buf.subarray(0, size).toString('utf8')
 }
 
 /** Without the role scopes, the stored role decides, as with the built-in IdP. */
@@ -341,15 +320,16 @@ const unusablePassword = () => hashPassword(`external-idp:${randomUUID()}`)
  * A deactivated account never bound comes back without being bound.
  */
 async function findOrProvisionAccount(
-  db: Db,
+  ctx: PhiloTenantContext,
   subject: string,
   claims: JWTPayload,
   userinfo: () => Promise<JWTPayload | undefined>,
   role: Role,
 ): Promise<AccountRow | undefined> {
-  const boundTo = (q: Pick<Db, 'select'>): AccountRow | undefined =>
-    q.select(ACCOUNT_COLUMNS).from(users).where(eq(users.externalSubject, subject)).all()[0]
-  const bound = boundTo(db)
+  const { db } = ctx
+  const boundTo = async (q: Executor): Promise<AccountRow | undefined> =>
+    (await q.select(ACCOUNT_COLUMNS).from(users).where(eq(users.externalSubject, subject)))[0]
+  const bound = await boundTo(db)
   if (bound !== undefined) return bound
 
   // Userinfo is asked once per new subject, and only when the token itself
@@ -359,38 +339,35 @@ async function findOrProvisionAccount(
   const email = verifiedEmail(profile)
   if (email === undefined) return undefined
 
-  const holder = db
+  const [holder] = await db
     .select({ ...ACCOUNT_COLUMNS, subject: users.externalSubject })
     .from(users)
     .where(eq(users.email, email))
-    .all()[0]
   if (holder !== undefined) {
     if (holder.subject !== null) return boundTo(db)
     // Deactivated: handed back unbound, so the caller's refusal changes nothing.
     if (holder.disabledAt !== null) return holder
-    const [claimed] = db
+    const [claimed] = await db
       .update(users)
       .set({ externalSubject: subject })
       .where(and(eq(users.email, email), isNull(users.externalSubject)))
       .returning(ACCOUNT_COLUMNS)
-      .all()
     // Lost a race to a parallel request: it bound the address, to this
     // subject (shared) or another (refused).
     return claimed ?? boundTo(db)
   }
 
   const passwordHash = await unusablePassword()
-  return db.transaction((tx) => {
+  return transaction(ctx, async (tx) => {
     // The hash above yielded, so anything may have happened since: another
     // token of this subject provisioned it, or someone took the address.
-    const raced = boundTo(tx)
+    const raced = await boundTo(tx)
     if (raced !== undefined) return raced
-    if (tx.select({ id: users.id }).from(users).where(eq(users.email, email)).all().length > 0) return undefined
-    const [created] = tx
+    if ((await tx.select({ id: users.id }).from(users).where(eq(users.email, email))).length > 0) return undefined
+    const [created] = await tx
       .insert(users)
       .values({ email, passwordHash, name: nameOf(profile), externalSubject: subject, role, roleConfirmedAt: new Date() })
       .returning(ACCOUNT_COLUMNS)
-      .all()
     return created
   })
 }
@@ -417,22 +394,23 @@ async function findOrProvisionAccount(
  * costs one request per account, once.
  */
 async function findOrProvisionOnlyAccount(
-  db: Db,
+  ctx: PhiloTenantContext,
   subject: string,
   claims: JWTPayload,
   userinfo: () => Promise<JWTPayload | undefined>,
 ): Promise<SessionUser | undefined> {
   // Every path below hands back an account row, and every row goes through
   // the has-access rule before it acts for anyone — ADR-0012.
-  const boundTo = (q: Pick<Db, 'select'>): AccountRow | undefined =>
-    q.select(USER_COLUMNS).from(users).where(eq(users.externalSubject, subject)).all()[0]
-  const bound = boundTo(db)
+  const { db } = ctx
+  const boundTo = async (q: Executor): Promise<AccountRow | undefined> =>
+    (await q.select(USER_COLUMNS).from(users).where(eq(users.externalSubject, subject)))[0]
+  const bound = await boundTo(db)
   if (bound !== undefined) return access(bound)
 
   // Nothing left to bind: refuse before asking the provider anything, so a
   // second person's every request is not also a userinfo call.
-  const empty = db.select({ id: users.id }).from(users).limit(1).all().length === 0
-  if (!empty && db.select({ id: users.id }).from(users).where(isNull(users.externalSubject)).limit(1).all().length === 0) {
+  const empty = (await db.select({ id: users.id }).from(users).limit(1)).length === 0
+  if (!empty && (await db.select({ id: users.id }).from(users).where(isNull(users.externalSubject)).limit(1)).length === 0) {
     return undefined
   }
 
@@ -444,33 +422,31 @@ async function findOrProvisionOnlyAccount(
   if (email === undefined) return undefined
 
   if (!empty) {
-    const [unbound] = db
+    const [unbound] = await db
       .update(users)
       .set({ externalSubject: subject })
       .where(and(eq(users.email, email), isNull(users.externalSubject)))
       .returning(USER_COLUMNS)
-      .all()
     // Lost a race to a parallel request carrying this same subject (another
     // tab, an agent): that request bound the account, so this one shares it.
     // A different subject still finds nothing and is refused.
-    return access(unbound ?? boundTo(db))
+    return access(unbound ?? (await boundTo(db)))
   }
 
   // If the built-in sign-in is ever switched back on, the operator resets
   // rather than inherits.
   const passwordHash = await unusablePassword()
   const name = nameOf(profile)
-  return db.transaction((tx) => {
+  return transaction(ctx, async (tx) => {
     // Lost a race with another first token: whoever won is the operator. If
     // the winner carried this same subject, this request is that operator too.
-    if (tx.select({ id: users.id }).from(users).limit(1).all().length > 0) return access(boundTo(tx))
-    const [created] = tx
+    if ((await tx.select({ id: users.id }).from(users).limit(1)).length > 0) return access(await boundTo(tx))
+    const [created] = await tx
       .insert(users)
       // Without the role scopes there is one account, and it runs the
       // instance — ADR-0012.
       .values({ email, passwordHash, name, externalSubject: subject, role: 'admin', roleConfirmedAt: new Date() })
       .returning(USER_COLUMNS)
-      .all()
     return access(created)
   })
 }

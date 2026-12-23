@@ -1,3 +1,8 @@
+import type { ChannelDriver, ModelProvider } from '@philo/contracts'
+import { registerBackupTarget } from './backups/service.ts'
+import type { BackupTarget } from './backups/target.ts'
+import { channelsOf } from './channels/registry.ts'
+import { createChannelInboundRoutes } from './channels/routes.ts'
 import { createMessageQueueRoutes } from './inbound/routes.ts'
 import { Hono, type Context } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
@@ -9,13 +14,22 @@ import { bearerMiddleware, createRequireAdmin, createRequireAuth, type AuthDeps,
 import { ConcurrencyGate } from './auth/rate-limit.ts'
 import { createAuthGuards, createAuthRoutes, type AuthTuning } from './auth/routes.ts'
 import type { WebHostConfig } from './config.ts'
-import type { Db } from './db/index.ts'
+import type { PhiloTenantContext } from './tenancy/single-tenant.ts'
 import type { RetryTuning } from './email/retry.ts'
 import type { EmailSenderFactory } from './email/transport.ts'
-import { ChangeFeed } from './events/feed.ts'
 import { createEventRoutes } from './events/routes.ts'
 import type { ConversionTuning } from './conversions/dispatch.ts'
 import { createFunnelRoutes } from './funnels/routes.ts'
+import { createFormRoutes } from './forms/routes.ts'
+import { createFormPageRoutes } from './forms/public.ts'
+import { createBookingPageRoutes } from './bookings/public.ts'
+import { calendarBusy, type CalendarTuning } from './bookings/caldav.ts'
+import { createTrackingRoutes, createTrackingScriptRoutes } from './tracking/public.ts'
+import { createChatRoutes, createChatScriptRoutes } from './chat/public.ts'
+import { createChatStaffRoutes } from './chat/routes.ts'
+import { createDeskRoutes, createSavedReplyRoutes } from './desk/routes.ts'
+import { webChatDriver } from './chat/driver.ts'
+import { createBookingRoutes, createBookingTypeRoutes } from './bookings/routes.ts'
 import { createEmailPreviewFrameRoutes, EMAIL_PREVIEW_FRAME_PATH } from './email/preview-frame.ts'
 import { createGoogleCallbackRoutes, createSuppressionRoutes } from './conversions/routes.ts'
 import { createViewRoutes } from './views/routes.ts'
@@ -30,12 +44,14 @@ import { llmsTxt } from './llms-txt.ts'
 import type { LeadCreatedHook } from './notify.ts'
 import { ensureFirstPartyClient, FIRST_PARTY_CLIENT_ID } from './oauth/first-party.ts'
 import { createOAuthRoutes, createWellKnownRoutes } from './oauth/routes.ts'
-import type { SigningKey } from './oauth/signing-key.ts'
 import { MCP_SCOPE, OPENID_SCOPE, OPERATOR_SCOPE } from './oauth/tokens.ts'
-import { LiveFeed, type LiveTuning } from './push/live.ts'
+import type { LiveTuning } from './push/live.ts'
 import { createPushRoutes } from './push/routes.ts'
 import { createSettingsRoutes } from './settings/routes.ts'
-import { StreamSlots } from './sse.ts'
+import { createAuditRoutes } from './audit/routes.ts'
+import { auditMiddleware } from './audit/service.ts'
+import { createAiRoutes } from './ai/routes.ts'
+import { SlotCeiling, StreamSlots } from './sse.ts'
 import { createStageRoutes } from './stages/routes.ts'
 import { discardUnreadBody } from './request-body.ts'
 import { VERSION } from './version.ts'
@@ -44,6 +60,8 @@ import { createWebhookRoutes } from './webhooks/routes.ts'
 import { createAccountLinkRoutes } from './oauth/account-links.ts'
 import { LINK_PATH } from './users/links.ts'
 import { createAccountRoutes, createUserRoutes } from './users/routes.ts'
+import { MAX_IMPORT_BYTES } from './csv/import.ts'
+import { createPortalPageRoutes } from './portal/public.ts'
 
 /** Mount point for the REST surface. */
 export const API_PREFIX = '/api/v1'
@@ -65,6 +83,12 @@ const ATTACHMENT_UPLOAD_PATH = new RegExp(`^${API_PREFIX}/leads/\\d+/(attachment
 
 function isAttachmentUpload(c: Context): boolean {
   return c.req.method === 'POST' && ATTACHMENT_UPLOAD_PATH.test(c.req.path)
+}
+
+const CSV_IMPORT_PATH = new RegExp(`^${API_PREFIX}/funnels/\\d+/import$`)
+
+function isCsvImport(c: Context): boolean {
+  return c.req.method === 'POST' && CSV_IMPORT_PATH.test(c.req.path)
 }
 
 /**
@@ -97,6 +121,7 @@ export const USER_API_ROUTES: readonly RouteKey[] = [
   ['POST', `${API_PREFIX}/api-keys`],
   ['DELETE', `${API_PREFIX}/api-keys/:id`],
   ['GET', `${API_PREFIX}/leads`],
+  ['GET', `${API_PREFIX}/leads/export`],
   ['POST', `${API_PREFIX}/leads`],
   ['GET', `${API_PREFIX}/leads/:id`],
   ['GET', `${API_PREFIX}/leads/:id/events`],
@@ -107,6 +132,34 @@ export const USER_API_ROUTES: readonly RouteKey[] = [
   ['GET', `${API_PREFIX}/leads/:id/messages`],
   ['POST', `${API_PREFIX}/leads/:id/messages`],
   ['POST', `${API_PREFIX}/leads/:id/messages/import`],
+  ['GET', `${API_PREFIX}/leads/:id/channels`],
+  ['GET', `${API_PREFIX}/leads/:id/sequence`],
+  ['GET', `${API_PREFIX}/leads/:id/bookings`],
+  ['GET', `${API_PREFIX}/leads/:id/portal-link`],
+  ['POST', `${API_PREFIX}/leads/:id/portal-link`],
+  ['DELETE', `${API_PREFIX}/leads/:id/portal-link`],
+  ['GET', `${API_PREFIX}/leads/:id/visits`],
+  ['GET', `${API_PREFIX}/chats`],
+  ['GET', `${API_PREFIX}/chats/:id`],
+  ['GET', `${API_PREFIX}/chats/:id/events`],
+  ['POST', `${API_PREFIX}/chats/:id/messages`],
+  ['POST', `${API_PREFIX}/chats/:id/typing`],
+  ['POST', `${API_PREFIX}/chats/:id/close`],
+  ['POST', `${API_PREFIX}/chats/:id/suggest`],
+  ['GET', `${API_PREFIX}/desk`],
+  ['GET', `${API_PREFIX}/desk/events`],
+  ['POST', `${API_PREFIX}/desk/:kind/:id/claim`],
+  ['POST', `${API_PREFIX}/desk/:kind/:id/release`],
+  ['POST', `${API_PREFIX}/desk/:kind/:id/typing`],
+  ['GET', `${API_PREFIX}/saved-replies`],
+  ['POST', `${API_PREFIX}/saved-replies/:id/render`],
+  ['GET', `${API_PREFIX}/leads/:id/booking-links`],
+  ['POST', `${API_PREFIX}/bookings/:id/cancel`],
+  ['GET', `${API_PREFIX}/booking-types`],
+  ['POST', `${API_PREFIX}/leads/:id/sequence/stop`],
+  ['GET', `${API_PREFIX}/stages/:id/sequence`],
+  ['POST', `${API_PREFIX}/leads/:id/channels/telegram/start-link`],
+  ['POST', `${API_PREFIX}/leads/:id/channels/:channel/address`],
   ['GET', `${API_PREFIX}/messages/unmatched`],
   ['POST', `${API_PREFIX}/messages/:id/assign`],
   ['GET', `${API_PREFIX}/messages/:id/attachments/:attachmentId`],
@@ -121,6 +174,16 @@ export const USER_API_ROUTES: readonly RouteKey[] = [
   ['DELETE', `${API_PREFIX}/leads/:id/attachments/:attachmentId`],
   ['GET', `${API_PREFIX}/funnels`],
   ['GET', `${API_PREFIX}/funnels/:id`],
+  ['GET', `${API_PREFIX}/funnels/:id/report`],
+  ['GET', `${API_PREFIX}/forms/:id`],
+  // The AI features: proposals only, open to anyone who can see the lead — ADR-0033.
+  ['GET', `${API_PREFIX}/ai`],
+  ['GET', `${API_PREFIX}/ai/leads/:id/brief`],
+  ['POST', `${API_PREFIX}/ai/leads/:id/brief`],
+  ['POST', `${API_PREFIX}/ai/leads/:id/reply`],
+  ['POST', `${API_PREFIX}/ai/leads/:id/fields`],
+  ['POST', `${API_PREFIX}/ai/leads/:id/next-step`],
+  ['POST', `${API_PREFIX}/ai/search`],
   ['GET', `${API_PREFIX}/funnels/:id/fields`],
   ['GET', `${API_PREFIX}/funnels/:id/checklist`],
   ['GET', `${API_PREFIX}/funnels/:id/rules`],
@@ -136,6 +199,15 @@ export const USER_API_ROUTES: readonly RouteKey[] = [
   ['GET', `${API_PREFIX}/account`],
   ['PATCH', `${API_PREFIX}/account`],
   ['POST', `${API_PREFIX}/account/password`],
+  ['GET', `${API_PREFIX}/account/second-factor`],
+  ['POST', `${API_PREFIX}/account/second-factor/totp`],
+  ['POST', `${API_PREFIX}/account/second-factor/totp/confirm`],
+  ['POST', `${API_PREFIX}/account/second-factor/recovery-codes`],
+  ['POST', `${API_PREFIX}/account/second-factor/remove`],
+  ['GET', `${API_PREFIX}/account/passkeys`],
+  ['POST', `${API_PREFIX}/account/passkeys/options`],
+  ['POST', `${API_PREFIX}/account/passkeys`],
+  ['DELETE', `${API_PREFIX}/account/passkeys/:id`],
   ['GET', `${API_PREFIX}/push/key`],
   ['GET', `${API_PREFIX}/push/live`],
   ['POST', `${API_PREFIX}/push/subscriptions`],
@@ -161,36 +233,17 @@ function routeMatcher(routes: readonly RouteKey[]): (method: string, path: strin
 const isUserRoute = routeMatcher(USER_API_ROUTES)
 
 export interface AppOptions {
-  db: Db
+  /**
+   * The tenant every request belongs to — ADR-0027: its database and blob
+   * store. Services take it whole, and it is the only way in (ADR-0028).
+   */
+  tenant: PhiloTenantContext
   trustProxy: boolean
-  /** Externally reachable origin of this server. The built-in IdP's issuer. */
-  publicBaseUrl: string
-  /** Where the PWA is served: the first-party redirect URI, and links in emails. */
-  appUrl: string
-  /** Where the MCP app is served — a resource a token may be issued for. */
-  mcpUrl: string
-  /** Signs the built-in IdP's id_tokens. */
-  signingKey: SigningKey
   /** Replaces the built-in IdP when set — ADR-0006. */
   externalIdp?: ExternalIdp | undefined
   /** Where roles are decided — ADR-0012. Unset: as `externalIdp` implies. */
   access?: AccessPolicy | undefined
-  /**
-   * The VAPID public key the settings toggle subscribes with. Auto-generated
-   * into the data dir at first boot — ADR-0004, zero operator setup.
-   */
-  vapidPublicKey: string
-  /**
-   * Where the in-app notification stream hears about new leads. Must be the
-   * feed `onLeadCreated` publishes to; unset, the stream never says anything.
-   */
-  liveFeed?: LiveFeed | undefined
   liveTuning?: LiveTuning | undefined
-  /**
-   * Where every committed change is published — ADR-0010. The change stream
-   * reads it, and boot.ts hangs webhook delivery off it. Unset, a private one.
-   */
-  changeFeed?: ChangeFeed | undefined
   /** The webhook Test button's timeout. Defaults are the production ones. */
   webhookTuning?: DeliveryTuning | undefined
   /** How a conversion connection's Test reaches its platform — ADR-0015. Tests substitute it. */
@@ -199,6 +252,11 @@ export interface AppOptions {
   authTuning?: AuthTuning
   /** Intake rate limit and dedupe window. Defaults are the production ones. */
   intakeTuning?: IntakeTuning | undefined
+  /**
+   * Open streams across every tenant's app in the process — ADR-0030. Unset:
+   * only this app's own limits apply.
+   */
+  streamCeiling?: SlotCeiling | undefined
   /** Stored attachment bytes per lead and per instance. Unset: `DEFAULT_ATTACHMENT_QUOTA`. */
   attachmentQuota?: AttachmentQuota | undefined
   /**
@@ -215,6 +273,23 @@ export interface AppOptions {
   emailRetry?: RetryTuning | undefined
   /** The operator host script — ADR-0013. Unset: none. */
   webHost?: WebHostConfig | undefined
+  /**
+   * A model in place of the one built from the AI settings — ADR-0033: the
+   * hosted edition's managed AI, and tests. Unset: the settings decide.
+   */
+  modelProvider?: ModelProvider | undefined
+  /** The `fetch` the settings-built model client uses. Unset: the global one. */
+  modelFetch?: typeof fetch | undefined
+  /** Chat drivers in place of the business's own — ADR-0034. Tests and hosted drivers. */
+  channels?: ReadonlyMap<string, ChannelDriver> | undefined
+  /** The `fetch` chat drivers built from settings use (Telegram). Unset: the global one. */
+  channelFetch?: typeof fetch | undefined
+  /** How the gateway channel reaches its URL (a resolver in tests). */
+  channelDelivery?: DeliveryTuning | undefined
+  /** How booking pages read a meeting type's calendar — ADR-0036 (a resolver in tests). */
+  calendarTuning?: CalendarTuning | undefined
+  /** Where backups go — ADR-0039. Boot sets it from `PHILO_BACKUP_*`; unset, backups are off. */
+  backupTarget?: BackupTarget | undefined
 }
 
 /**
@@ -234,7 +309,7 @@ function signInConfig(options: AppOptions) {
     }
   }
   return {
-    issuer: options.publicBaseUrl,
+    issuer: options.tenant.urls.publicBaseUrl,
     clientId: FIRST_PARTY_CLIENT_ID,
     scope: `${OPENID_SCOPE} ${OPERATOR_SCOPE}`,
     resource: [],
@@ -248,8 +323,9 @@ function signInConfig(options: AppOptions) {
  * hosted elsewhere or beside it by apps/standalone.
  */
 export function createApp(options: AppOptions): Hono<AuthEnv> {
+  if (options.backupTarget !== undefined) registerBackupTarget(options.tenant, options.backupTarget)
   const deps: AuthDeps = {
-    db: options.db,
+    tenant: options.tenant,
     trustProxy: options.trustProxy,
     externalIdp: options.externalIdp,
     access: options.access ?? accessPolicyOf(options.externalIdp),
@@ -258,16 +334,26 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
   // invite and reset links, and a person changing their own password.
   const authGuards = options.externalIdp === undefined ? createAuthGuards(options.authTuning ?? {}) : undefined
   const people = {
-    db: options.db,
+    tenant: options.tenant,
     mode: { policy: deps.access ?? accessPolicyOf(options.externalIdp), builtIn: options.externalIdp === undefined },
-    publicBaseUrl: options.publicBaseUrl,
     guards: authGuards,
   }
   const requireAuth = createRequireAuth(options.externalIdp)
   const requireAdmin = createRequireAdmin(options.externalIdp)
   const app = new Hono<AuthEnv>()
-  const changes = options.changeFeed ?? new ChangeFeed()
-  const streams = new StreamSlots()
+  const streams = new StreamSlots(undefined, undefined, options.streamCeiling)
+  // The web chat channel is always there — ADR-0038.
+  const registry = channelsOf(options.tenant)
+  if (!registry.has('webchat')) registry.set('webchat', webChatDriver(options.tenant))
+  // What several route groups share: sending through a lead's messages, asking the model, and the storage limit.
+  const messages = {
+    tenant: options.tenant,
+    createSender: options.createEmailSender,
+    retry: options.emailRetry,
+    channels: options.channels ?? registry,
+  }
+  const ai = { tenant: options.tenant, modelProvider: options.modelProvider, fetch: options.modelFetch }
+  const attachmentQuota = options.attachmentQuota ?? DEFAULT_ATTACHMENT_QUOTA
 
   app.get('/version', (c) => c.json({ name: 'philo', version: VERSION }))
 
@@ -275,7 +361,7 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
   // before it has a credential. Unhashed and rewritten by an upgrade, so it
   // must revalidate.
   app.get('/llms.txt', (c) =>
-    c.text(llmsTxt(options.publicBaseUrl, options.mcpUrl), 200, { 'Cache-Control': 'no-cache' }),
+    c.text(llmsTxt(options.tenant.urls.publicBaseUrl, options.tenant.urls.mcpUrl), 200, { 'Cache-Control': 'no-cache' }),
   )
 
   // The upload route holds one of these slots while it buffers a body. With
@@ -302,8 +388,15 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
     maxSize: MAX_BODY_BYTES,
     onError: (c) => c.json({ error: 'payload_too_large' }, 413),
   })
+  // A CSV import carries a file — DESIGN.md (CSV import and export).
+  const importBodyLimit = bodyLimit({
+    maxSize: MAX_IMPORT_BYTES,
+    onError: (c) => c.json({ error: 'payload_too_large' }, 413),
+  })
   // An attachment upload carries its own, larger limit on its route.
-  app.use(`${API_PREFIX}/*`, (c, next) => (isAttachmentUpload(c) ? next() : apiBodyLimit(c, next)))
+  app.use(`${API_PREFIX}/*`, (c, next) =>
+    isAttachmentUpload(c) ? next() : isCsvImport(c) ? importBodyLimit(c, next) : apiBodyLimit(c, next),
+  )
 
   // Responses here carry account data, so they must not sit in a shared cache.
   // The web config carries none, and a deploy that changes it must land on
@@ -324,7 +417,10 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
     if (isUserRoute(c.req.method, c.req.path)) return next()
     return requireAdmin(c, next)
   })
+  // Who changed the setup, after the guards so the principal is known — ADR-0039.
+  app.use(`${API_PREFIX}/*`, auditMiddleware(options.tenant, API_PREFIX, isUserRoute))
 
+  app.route(`${API_PREFIX}/audit`, createAuditRoutes({ tenant: options.tenant }))
   app.route(`${API_PREFIX}/auth`, createAuthRoutes({ signIn: signInConfig(options) }))
   const webConfig = {
     hostScriptUrl: options.webHost?.scriptUrl ?? null,
@@ -332,43 +428,60 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
     hostTokenResources: options.webHost?.tokenResources ?? [],
   }
   app.get(WEB_CONFIG_PATH, (c) => c.json(webConfig))
-  app.route(`${API_PREFIX}/api-keys`, createApiKeyRoutes({ db: options.db, externalIdp: options.externalIdp }))
+  app.route(`${API_PREFIX}/api-keys`, createApiKeyRoutes({ tenant: options.tenant, externalIdp: options.externalIdp }))
   app.route(
     `${API_PREFIX}/leads`,
     createLeadRoutes({
-      db: options.db,
+      tenant: options.tenant,
       onLeadCreated: options.onLeadCreated,
-      changes,
-      attachmentQuota: options.attachmentQuota ?? DEFAULT_ATTACHMENT_QUOTA,
+      attachmentQuota,
       attachmentUploads,
-      appUrl: options.appUrl,
-      messages: { db: options.db, createSender: options.createEmailSender, retry: options.emailRetry, changes },
+      messages,
     }),
   )
-  app.route(`${API_PREFIX}/stages`, createStageRoutes({ db: options.db, changes }))
+  app.route(`${API_PREFIX}/stages`, createStageRoutes({ tenant: options.tenant }))
   app.route(
     `${API_PREFIX}/funnels`,
     createFunnelRoutes({
-      db: options.db,
-      publicBaseUrl: options.publicBaseUrl,
-      changes,
+      tenant: options.tenant,
       conversionTuning: options.conversionTuning,
     }),
   )
-  app.route(`${API_PREFIX}/conversions/suppressions`, createSuppressionRoutes({ db: options.db }))
-  app.route(`${API_PREFIX}/views`, createViewRoutes({ db: options.db }))
-  app.route(`${API_PREFIX}/events`, createEventRoutes({ changes, streams, liveTuning: options.liveTuning }))
+  app.route(`${API_PREFIX}/forms`, createFormRoutes({ tenant: options.tenant }))
+  app.route(
+    `${API_PREFIX}/ai`,
+    createAiRoutes(ai),
+  )
+  app.route(`${API_PREFIX}/conversions/suppressions`, createSuppressionRoutes({ tenant: options.tenant }))
+  app.route(`${API_PREFIX}/views`, createViewRoutes({ tenant: options.tenant }))
+  app.route(`${API_PREFIX}/booking-types`, createBookingTypeRoutes({ tenant: options.tenant }))
+  app.route(
+    `${API_PREFIX}/bookings`,
+    createBookingRoutes({ tenant: options.tenant, createSender: options.createEmailSender }),
+  )
+  app.route(`${API_PREFIX}/desk`, createDeskRoutes({ tenant: options.tenant, streams, liveTuning: options.liveTuning }))
+  app.route(`${API_PREFIX}/saved-replies`, createSavedReplyRoutes({ tenant: options.tenant }))
+  app.route(
+    `${API_PREFIX}/chats`,
+    createChatStaffRoutes({
+      tenant: options.tenant,
+      streams,
+      liveTuning: options.liveTuning,
+      messages,
+      ai,
+    }),
+  )
+  app.route(`${API_PREFIX}/events`, createEventRoutes({ tenant: options.tenant, streams, liveTuning: options.liveTuning }))
   app.route(
     `${API_PREFIX}/webhooks`,
-    createWebhookRoutes({ db: options.db, deliveryTuning: options.webhookTuning }),
+    createWebhookRoutes({ tenant: options.tenant, deliveryTuning: options.webhookTuning }),
   )
   app.route(
     `${API_PREFIX}/messages`,
     createMessageQueueRoutes({
-      db: options.db,
-      changes,
-      messages: { db: options.db, createSender: options.createEmailSender, retry: options.emailRetry, changes },
-      attachmentQuota: options.attachmentQuota ?? DEFAULT_ATTACHMENT_QUOTA,
+      tenant: options.tenant,
+      messages,
+      attachmentQuota,
     }),
   )
   app.route(`${API_PREFIX}/users`, createUserRoutes(people))
@@ -376,9 +489,8 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
   app.route(
     `${API_PREFIX}/push`,
     createPushRoutes({
-      db: options.db,
-      vapidPublicKey: options.vapidPublicKey,
-      liveFeed: options.liveFeed ?? new LiveFeed(),
+      tenant: options.tenant,
+      vapidPublicKey: options.tenant.keys.vapid.keys.publicKey,
       streams,
       liveTuning: options.liveTuning,
     }),
@@ -386,22 +498,33 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
   app.route(
     `${API_PREFIX}/settings`,
     createSettingsRoutes({
-      db: options.db,
-      appUrl: options.appUrl,
+      tenant: options.tenant,
       createEmailSender: options.createEmailSender,
+      ai,
+      channels: {
+        quota: attachmentQuota,
+        fetch: options.channelFetch,
+        gateway: options.channelDelivery,
+      },
     }),
   )
 
   // The built-in IdP, switched off entirely when an external one issues the
   // tokens: two sources of identity would be one too many.
   if (authGuards !== undefined) {
-    ensureFirstPartyClient(options.db, options.appUrl)
+    // Written as the app starts; the IdP's own routes wait for it, since every
+    // grant they issue references the client's row. A failure is logged here
+    // and answers 500 on those routes rather than taking the app down.
+    const firstParty = ensureFirstPartyClient(options.tenant, options.tenant.urls.appUrl)
+    firstParty.catch((error: unknown) => console.error('could not write the first-party OAuth client', error))
+    app.use('/oauth/*', async (_c, next) => {
+      await firstParty
+      await next()
+    })
     app.route(
       LINK_PATH,
       createAccountLinkRoutes({
-        db: options.db,
-        publicBaseUrl: options.publicBaseUrl,
-        appUrl: options.appUrl,
+        tenant: options.tenant,
         trustProxy: options.trustProxy,
         guards: authGuards,
       }),
@@ -409,27 +532,69 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
     app.route(
       '/oauth',
       createOAuthRoutes({
-        db: options.db,
-        publicBaseUrl: options.publicBaseUrl,
-        mcpUrl: options.mcpUrl,
+        tenant: options.tenant,
         trustProxy: options.trustProxy,
         guards: authGuards,
-        signingKey: options.signingKey,
+        signingKey: options.tenant.keys.signing,
       }),
     )
-    app.route('/.well-known', createWellKnownRoutes({ publicBaseUrl: options.publicBaseUrl }))
+    app.route('/.well-known', createWellKnownRoutes({ tenant: options.tenant }))
   }
 
+  // The pages Philo serves for forms — ADR-0032. Public, like intake.
+  app.route('/f', createFormPageRoutes({ tenant: options.tenant }))
+  // Booking pages — ADR-0036. Public, like a form page.
+  app.route(
+    '/b',
+    createBookingPageRoutes({
+      tenant: options.tenant,
+      createSender: options.createEmailSender,
+      trustProxy: options.trustProxy,
+      external: calendarBusy(options.calendarTuning),
+    }),
+  )
+  // The lead portal — ADR-0041. Public: the link is the credential.
+  app.route(
+    '/p',
+    createPortalPageRoutes({
+      tenant: options.tenant,
+      trustProxy: options.trustProxy,
+      quota: attachmentQuota,
+    }),
+  )
+  // Website activity — ADR-0037. The script is public; page views only from listed sites.
+  app.route('/t.js', createTrackingScriptRoutes())
+  app.route('/api/t', createTrackingRoutes({ tenant: options.tenant, trustProxy: options.trustProxy }))
+  app.route('/chat.js', createChatScriptRoutes({ tenant: options.tenant }))
+  app.route(
+    '/api/chat',
+    createChatRoutes({
+      tenant: options.tenant,
+      trustProxy: options.trustProxy,
+      onLeadCreated: options.onLeadCreated,
+      quota: attachmentQuota,
+      live: options.liveTuning,
+      responder: {
+        ai,
+        messages,
+      },
+    }),
+  )
+  // The gateway channel's inbound URL — ADR-0034. Signed, not signed in.
+  app.route(
+    '/api/channels',
+    createChannelInboundRoutes({ tenant: options.tenant, quota: attachmentQuota }),
+  )
   // Deliberately unauthenticated, cross-origin, and form-encoding-friendly: the
   // caller is a visitor's browser on the business's own website.
   app.route(
     INTAKE_PREFIX,
     createIntakeRoutes(
       {
-        db: options.db,
+        tenant: options.tenant,
         onLeadCreated: options.onLeadCreated,
-        changes,
         trustProxy: options.trustProxy,
+        attachmentQuota,
       },
       options.intakeTuning ?? {},
     ),
@@ -440,16 +605,14 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
   app.route(
     '/conversions/google',
     createGoogleCallbackRoutes({
-      db: options.db,
-      publicBaseUrl: options.publicBaseUrl,
-      appUrl: options.appUrl,
+      tenant: options.tenant,
       conversionTuning: options.conversionTuning,
     }),
   )
 
   // The one page the PWA frames: the email template preview, which needs a
   // policy of its own (email/preview-frame.ts).
-  app.route(EMAIL_PREVIEW_FRAME_PATH, createEmailPreviewFrameRoutes({ appUrl: options.appUrl }))
+  app.route(EMAIL_PREVIEW_FRAME_PATH, createEmailPreviewFrameRoutes({ appUrl: options.tenant.urls.appUrl }))
 
   // Headless: nothing here is a page, so a miss is JSON for any client.
   app.notFound((c) => c.json({ error: 'not_found' }, 404))

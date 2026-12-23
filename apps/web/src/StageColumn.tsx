@@ -1,3 +1,4 @@
+import { translate } from './i18n/index.ts'
 import { useState, type DragEvent, type FormEvent } from 'react'
 import {
   MAX_CONTACT_FIELD_LENGTH,
@@ -6,11 +7,13 @@ import {
   type BoardColumn,
   type FieldDefinition,
   type LeadRecord,
+  type PortalRequests,
   type StageRecord,
 } from './api.ts'
 import { formatDateTime, leadContact, leadTitle } from './format.ts'
 import { GripIcon, MoreIcon, PlusIcon } from './icons.tsx'
 import { Menu } from './Menu.tsx'
+import { PortalRequestsEditor } from './PortalRequestsEditor.tsx'
 import { Link } from './router.tsx'
 import { STAGE_ATTRIBUTE, useTouchDrag } from './touchDrag.ts'
 
@@ -43,7 +46,17 @@ export interface StageColumnProps {
   onTouchOver: (stageId: number | undefined) => void
   onMoveLead: (leadId: number, stageId: number) => void
   onCreateLead: (stageId: number, lead: QuickLead) => Promise<boolean>
-  onEditStage: (id: number, patch: { name: string; isTerminal: boolean; askFieldId: number | null }) => Promise<boolean>
+  onEditStage: (
+    id: number,
+    patch: {
+      name: string
+      isTerminal: boolean
+      askFieldId: number | null
+      portalLabel: string
+      portalMessage: string
+      portalRequests: PortalRequests
+    },
+  ) => Promise<boolean>
   /**
    * The funnel's typed fields, which a stage may ask for when a lead moves in
    * — ADR-0024. Undefined until loaded, or for someone who cannot edit stages.
@@ -82,6 +95,9 @@ export function StageColumn({
   const [name, setName] = useState(stage.name)
   const [isTerminal, setIsTerminal] = useState(stage.isTerminal)
   const [askFieldId, setAskFieldId] = useState<number | null>(stage.askFieldId)
+  const [portalLabel, setPortalLabel] = useState(stage.portalLabel ?? '')
+  const [portalMessage, setPortalMessage] = useState(stage.portalMessage ?? '')
+  const [portalRequests, setPortalRequests] = useState<PortalRequests>(stage.portalRequests)
   const [over, setOver] = useState(false)
 
   // The whole column follows the finger, though only the grip starts the drag.
@@ -104,6 +120,9 @@ export function StageColumn({
     setName(stage.name)
     setIsTerminal(stage.isTerminal)
     setAskFieldId(stage.askFieldId)
+    setPortalLabel(stage.portalLabel ?? '')
+    setPortalMessage(stage.portalMessage ?? '')
+    setPortalRequests(stage.portalRequests)
     setEditing(true)
   }
 
@@ -113,7 +132,9 @@ export function StageColumn({
     // Enter in the name box submits too, and the Save button being disabled does
     // not stop it — so the in-flight check belongs here, not only on the button.
     if (busy || trimmed === '') return
-    if (await onEditStage(stage.id, { name: trimmed, isTerminal, askFieldId })) setEditing(false)
+    if (await onEditStage(stage.id, { name: trimmed, isTerminal, askFieldId, portalLabel, portalMessage, portalRequests })) {
+      setEditing(false)
+    }
   }
 
   /**
@@ -198,7 +219,7 @@ export function StageColumn({
         {editing ? (
           <form className="stage-form" onSubmit={(event) => void handleSubmit(event)}>
             <label className="field">
-              <span className="field-label">Stage name</span>
+              <span className="field-label">{translate('board', 'stageName')}</span>
               <input
                 value={name}
                 autoFocus
@@ -212,12 +233,12 @@ export function StageColumn({
                 checked={isTerminal}
                 onChange={(event) => setIsTerminal(event.target.checked)}
               />
-              <span>Terminal stage</span>
+              <span>{translate('board', 'terminalStage')}</span>
             </label>
             {fields !== undefined && fields.length > 0 && (
               <div className="field">
                 <label className="field-label" htmlFor={`stage-ask-${stage.id}`}>
-                  Ask for when a lead moves in
+                  {translate('board', 'askFor')}
                 </label>
                 <select
                   id={`stage-ask-${stage.id}`}
@@ -225,7 +246,7 @@ export function StageColumn({
                   aria-describedby={`stage-ask-hint-${stage.id}`}
                   onChange={(event) => setAskFieldId(event.target.value === '' ? null : Number(event.target.value))}
                 >
-                  <option value="">Nothing</option>
+                  <option value="">{translate('board', 'nothing')}</option>
                   {fields.map((field) => (
                     <option key={field.id} value={String(field.id)}>
                       {field.label}
@@ -233,17 +254,53 @@ export function StageColumn({
                   ))}
                 </select>
                 <span className="hint" id={`stage-ask-hint-${stage.id}`}>
-                  {isTerminal ? 'On a terminal stage this is the close reason. ' : ''}A person can skip it. Rules and the
-                  API are never asked.
+                  {isTerminal ? `${translate('board', 'closeReason')} ` : ''}
+                  {translate('board', 'skipHint')}
                 </span>
               </div>
             )}
+            <details className="stage-portal" open={
+                portalLabel !== '' ||
+                portalMessage !== '' ||
+                portalRequests.fields.length > 0 ||
+                portalRequests.files.length > 0 ||
+                portalRequests.meetings.length > 0
+              }>
+              <summary>{translate('portal', 'stageSection')}</summary>
+              <label className="field">
+                <span className="field-label">{translate('portal', 'stageLabel')}</span>
+                <input
+                  value={portalLabel}
+                  maxLength={120}
+                  aria-describedby={`stage-portal-hint-${stage.id}`}
+                  onChange={(event) => setPortalLabel(event.target.value)}
+                />
+                <span className="hint" id={`stage-portal-hint-${stage.id}`}>
+                  {translate('portal', 'stageLabelHint')}
+                </span>
+              </label>
+              <label className="field">
+                <span className="field-label">{translate('portal', 'stageMessage')}</span>
+                <textarea
+                  rows={3}
+                  value={portalMessage}
+                  maxLength={2000}
+                  onChange={(event) => setPortalMessage(event.target.value)}
+                />
+              </label>
+              <PortalRequestsEditor
+                stageId={stage.id}
+                fields={fields}
+                value={portalRequests}
+                onChange={setPortalRequests}
+              />
+            </details>
             <div className="stage-form-actions">
               <button type="submit" disabled={busy || name.trim() === ''}>
-                Save
+                {translate('board', 'save')}
               </button>
               <button type="button" disabled={busy} onClick={() => setEditing(false)}>
-                Cancel
+                {translate('board', 'cancel')}
               </button>
             </div>
           </form>
@@ -252,7 +309,7 @@ export function StageColumn({
             {canEditStage && (
               <span
                 className="column-grip"
-                title="Drag to reorder"
+                title={translate('board', 'drag')}
                 aria-hidden="true"
                 draggable={!busy}
                 onDragStart={(event) => {
@@ -275,7 +332,7 @@ export function StageColumn({
               <button
                 type="button"
                 className="icon-button"
-                aria-label={`Add a lead to ${stage.name}`}
+                aria-label={translate('board', 'addLeadTo', { name: stage.name })}
                 aria-expanded={adding}
                 disabled={busy}
                 onClick={() => setAdding((value) => !value)}
@@ -284,7 +341,7 @@ export function StageColumn({
               </button>
               {canEditStage && (
                 <Menu
-                  ariaLabel={`${stage.name} options`}
+                  ariaLabel={translate('common', 'optionsFor', { name: stage.name })}
                   triggerClassName="icon-button"
                   label={<MoreIcon />}
                   disabled={busy}
@@ -299,52 +356,52 @@ export function StageColumn({
                           startEditing()
                         }}
                       >
-                        <span className="menu-item-text">Rename or change type</span>
+                        <span className="menu-item-text">{translate('board', 'rename')}</span>
                       </button>
                       <button
                         type="button"
                         className="menu-item"
-                        aria-label={`Move ${stage.name} earlier`}
+                        aria-label={translate('board', 'moveEarlier', { name: stage.name })}
                         disabled={index === 0}
                         onClick={() => {
                           close()
                           onReorderStage(stage.id, -1)
                         }}
                       >
-                        <span className="menu-item-text">Move left</span>
+                        <span className="menu-item-text">{translate('board', 'moveLeft')}</span>
                       </button>
                       <button
                         type="button"
                         className="menu-item"
-                        aria-label={`Move ${stage.name} later`}
+                        aria-label={translate('board', 'moveLater', { name: stage.name })}
                         disabled={index === columnCount - 1}
                         onClick={() => {
                           close()
                           onReorderStage(stage.id, 1)
                         }}
                       >
-                        <span className="menu-item-text">Move right</span>
+                        <span className="menu-item-text">{translate('board', 'moveRight')}</span>
                       </button>
                       <hr className="menu-rule" />
                       <button
                         type="button"
                         className="menu-item menu-item-danger"
-                        aria-label={`Delete ${stage.name}`}
+                        aria-label={translate('board', 'deleteNamed', { name: stage.name })}
                         disabled={!deletable}
                         onClick={() => {
                           close()
                           onDeleteStage(stage.id)
                         }}
                       >
-                        <span className="menu-item-text">Delete stage</span>
+                        <span className="menu-item-text">{translate('board', 'deleteStage')}</span>
                       </button>
                       {/* Why Delete is off. A disabled button shows no tooltip,
                           so the reason is written out under it instead. */}
                       {!deletable && (
                         <p className="menu-note">
                           {columnCount <= 1
-                            ? 'A funnel keeps its last stage.'
-                            : 'Only an empty stage can be deleted.'}
+                            ? translate('board', 'lastStage')
+                            : translate('board', 'onlyEmpty')}
                         </p>
                       )}
                     </>
@@ -352,7 +409,7 @@ export function StageColumn({
                 </Menu>
               )}
             </div>
-            {stage.isTerminal && <span className="tag tag-terminal">Terminal</span>}
+            {stage.isTerminal && <span className="tag tag-terminal">{translate('board', 'terminal')}</span>}
           </>
         )}
       </header>
@@ -378,13 +435,13 @@ export function StageColumn({
       {!deletable && column.total === 0 && !editing && (
         <p className="board-note muted">
           {columnCount <= 1
-            ? 'A funnel keeps its last stage.'
-            : `Holds ${stage.leadCount} quarantined ${stage.leadCount === 1 ? 'lead' : 'leads'}.`}
+            ? translate('board', 'lastStage')
+            : translate('board', 'quarantined', { count: stage.leadCount })}
         </p>
       )}
 
       {column.leads.length === 0 ? (
-        !adding && <p className="board-empty muted">No leads here.</p>
+        !adding && <p className="board-empty muted">{translate('board', 'empty')}</p>
       ) : (
         <ol className="board-cards">
           {column.leads.map((lead) => (
@@ -405,7 +462,7 @@ export function StageColumn({
 
       {column.total > column.leads.length && (
         <p className="board-more muted numeric">
-          Showing {column.leads.length} of {column.total}
+          {translate('board', 'showing', { shown: column.leads.length, total: column.total })}
         </p>
       )}
     </section>
@@ -443,15 +500,15 @@ function QuickAddForm({ stageName, busy, onCancel, onSubmit }: QuickAddFormProps
   return (
     <form
       className="quick-add"
-      aria-label={`New lead in ${stageName}`}
+      aria-label={translate('board', 'newLeadIn', { name: stageName })}
       onSubmit={(event) => void handleSubmit(event)}
       onKeyDown={(event) => {
         if (event.key === 'Escape') onCancel()
       }}
     >
       <input
-        aria-label="Name"
-        placeholder="Name"
+        aria-label={translate('board', 'name')}
+        placeholder={translate('board', 'name')}
         value={name}
         autoFocus
         autoComplete="off"
@@ -459,18 +516,18 @@ function QuickAddForm({ stageName, busy, onCancel, onSubmit }: QuickAddFormProps
         onChange={(event) => setName(event.target.value)}
       />
       <input
-        aria-label="Email"
+        aria-label={translate('board', 'email')}
         type="email"
-        placeholder="Email"
+        placeholder={translate('board', 'email')}
         value={email}
         autoComplete="off"
         maxLength={MAX_EMAIL_LENGTH}
         onChange={(event) => setEmail(event.target.value)}
       />
       <input
-        aria-label="Phone"
+        aria-label={translate('board', 'phone')}
         type="tel"
-        placeholder="Phone"
+        placeholder={translate('board', 'phone')}
         value={phone}
         autoComplete="off"
         maxLength={MAX_CONTACT_FIELD_LENGTH}
@@ -478,18 +535,18 @@ function QuickAddForm({ stageName, busy, onCancel, onSubmit }: QuickAddFormProps
       />
       {missingContact && (
         <p className="quick-add-error" role="alert">
-          Add an email or a phone number.
+          {translate('board', 'needContact')}
         </p>
       )}
       <div className="stage-form-actions">
         <button type="submit" disabled={busy}>
-          Add lead
+          {translate('board', 'addLead')}
         </button>
         <button type="button" disabled={busy} onClick={onCancel}>
-          Cancel
+          {translate('board', 'cancel')}
         </button>
       </div>
-      <p className="hint">No email is sent to them or to you.</p>
+      <p className="hint">{translate('board', 'noEmail')}</p>
     </form>
   )
 }
@@ -557,12 +614,12 @@ function BoardCard({ lead, stage, stages, busy, dragging, onDragLead, onTouchOve
         */}
         <select
           className="board-card-move"
-          aria-label={`Move ${leadTitle(lead)} to another stage`}
+          aria-label={translate('board', 'moveLead', { name: leadTitle(lead) })}
           value=""
           disabled={busy}
           onChange={(event) => onMoveLead(lead.id, Number(event.target.value))}
         >
-          <option value="">Move to…</option>
+          <option value="">{translate('board', 'moveTo')}</option>
           {stages
             .filter((option) => option.id !== stage.id)
             .map((option) => (

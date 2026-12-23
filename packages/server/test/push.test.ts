@@ -21,8 +21,8 @@ import {
   type TestApp,
 } from './support/app.ts'
 
-afterEach(() => {
-  cleanupTestApps()
+afterEach(async () => {
+  await cleanupTestApps()
   vi.restoreAllMocks()
 })
 
@@ -49,18 +49,16 @@ function recordingPush(failWith?: (endpoint: string) => unknown) {
 /** The production wiring, with the push service swapped for a recorder. */
 function deps(testApp: TestApp, send: SendPush) {
   return {
-    db: testApp.db,
-    appUrl: TEST_APP_URL,
+    tenant: testApp.tenant,
     vapidKeys: { publicKey: testApp.vapidPublicKey, privateKey: 'private' },
     send,
   }
 }
 
-function storeSubscription(testApp: TestApp, userId: number, endpoint: string): void {
-  testApp.db
+async function storeSubscription(testApp: TestApp, userId: number, endpoint: string): Promise<void> {
+  await testApp.db
     .insert(pushSubscriptions)
     .values({ userId, endpoint, p256dh: 'BNc-public-key', auth: 'auth-secret' })
-    .run()
 }
 
 /**
@@ -70,19 +68,18 @@ function storeSubscription(testApp: TestApp, userId: number, endpoint: string): 
 async function submitLead(testApp: TestApp, body: Record<string, unknown>): Promise<number> {
   const res = await testApp.app.request(`/api/intake/${defaultFormKey(testApp)}`, jsonPost(body))
   if (res.status !== 201) throw new Error(`intake failed: ${res.status} ${await res.text()}`)
-  const [row] = testApp.db
+  const [row] = await testApp.db
     .select({ id: leads.id })
     .from(leads)
     .orderBy(desc(leads.id))
     .limit(1)
-    .all()
   if (row === undefined) throw new Error('intake created no lead')
   return row.id
 }
 
 describe('GET /api/v1/push/key', () => {
   it('hands back the generated VAPID public key', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const authorization = await setupAdmin(testApp)
 
     const res = await testApp.app.request(PUSH_BASE + '/key', { headers: { authorization } })
@@ -92,7 +89,7 @@ describe('GET /api/v1/push/key', () => {
   })
 
   it('is behind the session like everything else under the API prefix', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
 
     const res = await testApp.app.request(PUSH_BASE + '/key')
@@ -103,13 +100,13 @@ describe('GET /api/v1/push/key', () => {
 
 describe('POST /api/v1/push/subscriptions', () => {
   it('stores the subscription against the signed-in user', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const authorization = await setupAdmin(testApp)
 
     const res = await testApp.app.request(PUSH_BASE + '/subscriptions', authed(authorization, SUBSCRIPTION))
 
     expect(res.status).toBe(201)
-    expect(listSubscriptions(testApp.db)).toEqual([
+    expect(await listSubscriptions(testApp.db)).toEqual([
       { id: expect.any(Number), endpoint: ENDPOINT, p256dh: 'BNc-public-key', auth: 'auth-secret' },
     ])
   })
@@ -117,7 +114,7 @@ describe('POST /api/v1/push/subscriptions', () => {
   // A browser hands back the same endpoint when permission is re-granted, with
   // rotated keys. A second row would push the same lead to one device twice.
   it('replaces the keys on a re-subscribe rather than storing a second row', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const authorization = await setupAdmin(testApp)
     await testApp.app.request(PUSH_BASE + '/subscriptions', authed(authorization, SUBSCRIPTION))
 
@@ -125,13 +122,13 @@ describe('POST /api/v1/push/subscriptions', () => {
     const res = await testApp.app.request(PUSH_BASE + '/subscriptions', authed(authorization, rotated))
 
     expect(res.status).toBe(201)
-    expect(listSubscriptions(testApp.db)).toEqual([
+    expect(await listSubscriptions(testApp.db)).toEqual([
       { id: expect.any(Number), endpoint: ENDPOINT, p256dh: 'BNc-rotated', auth: 'auth-rotated' },
     ])
   })
 
   it('refuses a subscription it could never send to', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const authorization = await setupAdmin(testApp)
 
     const res = await testApp.app.request(
@@ -141,23 +138,23 @@ describe('POST /api/v1/push/subscriptions', () => {
 
     expect(res.status).toBe(400)
     expect(await res.json()).toEqual({ error: 'invalid_subscription' })
-    expect(listSubscriptions(testApp.db)).toEqual([])
+    expect(await listSubscriptions(testApp.db)).toEqual([])
   })
 
   it('needs a session', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
 
     const res = await testApp.app.request(PUSH_BASE + '/subscriptions', jsonPost(SUBSCRIPTION))
 
     expect(res.status).toBe(401)
-    expect(listSubscriptions(testApp.db)).toEqual([])
+    expect(await listSubscriptions(testApp.db)).toEqual([])
   })
 })
 
 describe('DELETE /api/v1/push/subscriptions', () => {
   it('forgets the endpoint', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const authorization = await setupAdmin(testApp)
     await testApp.app.request(PUSH_BASE + '/subscriptions', authed(authorization, SUBSCRIPTION))
 
@@ -167,13 +164,13 @@ describe('DELETE /api/v1/push/subscriptions', () => {
     )
 
     expect(res.status).toBe(200)
-    expect(listSubscriptions(testApp.db)).toEqual([])
+    expect(await listSubscriptions(testApp.db)).toEqual([])
   })
 
   // A browser that dropped its subscription while the app was closed is
   // reporting the truth, not making a mistake.
   it('is idempotent for an endpoint that was never stored', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const authorization = await setupAdmin(testApp)
 
     const res = await testApp.app.request(
@@ -185,7 +182,7 @@ describe('DELETE /api/v1/push/subscriptions', () => {
   })
 
   it('refuses a body with no endpoint in it', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     const authorization = await setupAdmin(testApp)
 
     const res = await testApp.app.request(PUSH_BASE + '/subscriptions', authed(authorization, {}, 'DELETE'))
@@ -197,7 +194,7 @@ describe('DELETE /api/v1/push/subscriptions', () => {
 
 describe('sendNewLeadPush', () => {
   async function seeded(): Promise<{ testApp: TestApp; leadId: number }> {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const leadId = await submitLead(testApp, { name: 'Dana Rivers', email: 'dana@example.com' })
     return { testApp, leadId }
@@ -205,8 +202,8 @@ describe('sendNewLeadPush', () => {
 
   it('sends the declarative payload to every subscribed browser', async () => {
     const { testApp, leadId } = await seeded()
-    storeSubscription(testApp, 1, ENDPOINT)
-    storeSubscription(testApp, 1, 'https://push.example.com/subscription/second')
+    await storeSubscription(testApp, 1, ENDPOINT)
+    await storeSubscription(testApp, 1, 'https://push.example.com/subscription/second')
     const push = recordingPush()
 
     await sendNewLeadPush(deps(testApp, push.send), leadId)
@@ -226,13 +223,13 @@ describe('sendNewLeadPush', () => {
 
   it('reaches only the devices of accounts that have access — ADR-0012', async () => {
     const { testApp, leadId } = await seeded()
-    const worker = createPerson(testApp, { email: 'worker@example.com', role: 'user' })
-    const gone = createPerson(testApp, { email: 'gone@example.com', role: 'user' })
-    testApp.db.update(users).set({ disabledAt: new Date() }).where(eq(users.id, gone)).run()
-    const none = createPerson(testApp, { email: 'none@example.com', role: null })
-    storeSubscription(testApp, worker, 'https://push.example.com/subscription/worker')
-    storeSubscription(testApp, gone, 'https://push.example.com/subscription/gone')
-    storeSubscription(testApp, none, 'https://push.example.com/subscription/none')
+    const worker = await createPerson(testApp, { email: 'worker@example.com', role: 'user' })
+    const gone = await createPerson(testApp, { email: 'gone@example.com', role: 'user' })
+    await testApp.db.update(users).set({ disabledAt: new Date() }).where(eq(users.id, gone))
+    const none = await createPerson(testApp, { email: 'none@example.com', role: null })
+    await storeSubscription(testApp, worker, 'https://push.example.com/subscription/worker')
+    await storeSubscription(testApp, gone, 'https://push.example.com/subscription/gone')
+    await storeSubscription(testApp, none, 'https://push.example.com/subscription/none')
     const push = recordingPush()
 
     await sendNewLeadPush(deps(testApp, push.send), leadId)
@@ -242,36 +239,36 @@ describe('sendNewLeadPush', () => {
 
   it('deletes the devices of an externally-managed account whose confirmation lapsed — ADR-0012', async () => {
     const { testApp, leadId } = await seeded()
-    const lapsed = createPerson(testApp, { email: 'lapsed@example.com', role: 'user' })
+    const lapsed = await createPerson(testApp, { email: 'lapsed@example.com', role: 'user' })
     const day = 24 * 60 * 60 * 1000
-    testApp.db.update(users).set({ roleConfirmedAt: new Date() }).where(eq(users.id, 1)).run()
-    testApp.db.update(users).set({ roleConfirmedAt: new Date(Date.now() - 31 * day) }).where(eq(users.id, lapsed)).run()
-    const disabled = createPerson(testApp, { email: 'disabled@example.com', role: 'user' })
-    testApp.db.update(users).set({ roleConfirmedAt: new Date(), disabledAt: new Date() }).where(eq(users.id, disabled)).run()
-    storeSubscription(testApp, 1, ENDPOINT)
-    storeSubscription(testApp, lapsed, 'https://push.example.com/subscription/lapsed')
-    storeSubscription(testApp, disabled, 'https://push.example.com/subscription/disabled')
+    await testApp.db.update(users).set({ roleConfirmedAt: new Date() }).where(eq(users.id, 1))
+    await testApp.db.update(users).set({ roleConfirmedAt: new Date(Date.now() - 31 * day) }).where(eq(users.id, lapsed))
+    const disabled = await createPerson(testApp, { email: 'disabled@example.com', role: 'user' })
+    await testApp.db.update(users).set({ roleConfirmedAt: new Date(), disabledAt: new Date() }).where(eq(users.id, disabled))
+    await storeSubscription(testApp, 1, ENDPOINT)
+    await storeSubscription(testApp, lapsed, 'https://push.example.com/subscription/lapsed')
+    await storeSubscription(testApp, disabled, 'https://push.example.com/subscription/disabled')
     const push = recordingPush()
 
     await sendNewLeadPush({ ...deps(testApp, push.send), access: { rolesFromIdp: true } }, leadId)
 
     expect(push.sent.map((entry) => entry.endpoint)).toEqual([ENDPOINT])
     // Only the lapse sweeps: deactivation deletes its own devices, at deactivation.
-    expect(listSubscriptions(testApp.db).map((row) => row.endpoint).toSorted()).toEqual(
+    expect((await listSubscriptions(testApp.db)).map((row) => row.endpoint).toSorted()).toEqual(
       [ENDPOINT, 'https://push.example.com/subscription/disabled'].toSorted(),
     )
   })
 
   it('sweeps nothing when roles live on the account', async () => {
     const { testApp, leadId } = await seeded()
-    testApp.db.update(users).set({ roleConfirmedAt: new Date(0) }).where(eq(users.id, 1)).run()
-    storeSubscription(testApp, 1, ENDPOINT)
+    await testApp.db.update(users).set({ roleConfirmedAt: new Date(0) }).where(eq(users.id, 1))
+    await storeSubscription(testApp, 1, ENDPOINT)
     const push = recordingPush()
 
     await sendNewLeadPush(deps(testApp, push.send), leadId)
 
     expect(push.sent.map((entry) => entry.endpoint)).toEqual([ENDPOINT])
-    expect(listSubscriptions(testApp.db)).toHaveLength(1)
+    expect(await listSubscriptions(testApp.db)).toHaveLength(1)
   })
 
   it('does nothing when nobody has subscribed', async () => {
@@ -285,9 +282,9 @@ describe('sendNewLeadPush', () => {
 
   it.each([404, 410])('prunes a subscription the push service answers %d for', async (status) => {
     const { testApp, leadId } = await seeded()
-    storeSubscription(testApp, 1, ENDPOINT)
+    await storeSubscription(testApp, 1, ENDPOINT)
     const live = 'https://push.example.com/subscription/live'
-    storeSubscription(testApp, 1, live)
+    await storeSubscription(testApp, 1, live)
     const push = recordingPush((endpoint) =>
       endpoint === ENDPOINT ? new WebPushError('gone', status, {}, '', endpoint) : undefined,
     )
@@ -295,7 +292,7 @@ describe('sendNewLeadPush', () => {
     await sendNewLeadPush(deps(testApp, push.send), leadId)
 
     // The dead row is gone, and the healthy one still got its notification.
-    expect(listSubscriptions(testApp.db).map((row) => row.endpoint)).toEqual([live])
+    expect((await listSubscriptions(testApp.db)).map((row) => row.endpoint)).toEqual([live])
     expect(push.sent.map((entry) => entry.endpoint)).toEqual([live])
   })
 
@@ -303,27 +300,27 @@ describe('sendNewLeadPush', () => {
   // that has gone away — dropping the row would lose a working device.
   it.each([429, 500, 503])('keeps a subscription after a %d', async (status) => {
     const { testApp, leadId } = await seeded()
-    storeSubscription(testApp, 1, ENDPOINT)
+    await storeSubscription(testApp, 1, ENDPOINT)
     const push = recordingPush(() => new WebPushError('busy', status, {}, '', ENDPOINT))
 
     await sendNewLeadPush(deps(testApp, push.send), leadId)
 
-    expect(listSubscriptions(testApp.db).map((row) => row.endpoint)).toEqual([ENDPOINT])
+    expect((await listSubscriptions(testApp.db)).map((row) => row.endpoint)).toEqual([ENDPOINT])
   })
 
   it('keeps a subscription after a network failure with no status at all', async () => {
     const { testApp, leadId } = await seeded()
-    storeSubscription(testApp, 1, ENDPOINT)
+    await storeSubscription(testApp, 1, ENDPOINT)
     const push = recordingPush(() => new Error('socket hang up'))
 
     await sendNewLeadPush(deps(testApp, push.send), leadId)
 
-    expect(listSubscriptions(testApp.db).map((row) => row.endpoint)).toEqual([ENDPOINT])
+    expect((await listSubscriptions(testApp.db)).map((row) => row.endpoint)).toEqual([ENDPOINT])
   })
 
   it('never rejects, so a failing push cannot reach the caller', async () => {
     const { testApp, leadId } = await seeded()
-    storeSubscription(testApp, 1, ENDPOINT)
+    await storeSubscription(testApp, 1, ENDPOINT)
     const push = recordingPush(() => new Error('boom'))
 
     await expect(sendNewLeadPush(deps(testApp, push.send), leadId)).resolves.toBeUndefined()
@@ -331,7 +328,7 @@ describe('sendNewLeadPush', () => {
 
   it('says nothing about a lead that no longer exists', async () => {
     const { testApp } = await seeded()
-    storeSubscription(testApp, 1, ENDPOINT)
+    await storeSubscription(testApp, 1, ENDPOINT)
     const push = recordingPush()
 
     await sendNewLeadPush(deps(testApp, push.send), 9_999)
@@ -348,7 +345,7 @@ describe('the lead pipeline', () => {
     const hook = (lead: { id: number }) => {
       void sendNewLeadPush(deps(testApp, push.send), lead.id)
     }
-    testApp = createTestApp({ onLeadCreated: hook })
+    testApp = await createTestApp({ onLeadCreated: hook })
     const authorization = await setupAdmin(testApp)
     await testApp.app.request(PUSH_BASE + '/subscriptions', authed(authorization, SUBSCRIPTION))
 
@@ -368,7 +365,7 @@ describe('the lead pipeline', () => {
   it('pushes nothing for a lead filed as spam', async () => {
     const push = recordingPush()
     const seen: number[] = []
-    const testApp = createTestApp({ onLeadCreated: (lead) => seen.push(lead.id) })
+    const testApp = await createTestApp({ onLeadCreated: (lead) => seen.push(lead.id) })
     const authorization = await setupAdmin(testApp)
     await testApp.app.request(PUSH_BASE + '/subscriptions', authed(authorization, SUBSCRIPTION))
 
@@ -385,9 +382,9 @@ describe('the lead pipeline', () => {
   })
 
   it('refuses to push a lead still sitting in quarantine, whatever fires the hook', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
-    storeSubscription(testApp, 1, ENDPOINT)
+    await storeSubscription(testApp, 1, ENDPOINT)
     const leadId = await submitLead(testApp, {
       name: 'Bot',
       email: 'bot@example.com',
@@ -406,12 +403,12 @@ describe('resetSubscriptionsForNewKeys', () => {
   const KEYS = { publicKey: 'public', privateKey: 'private' }
 
   it('keeps every subscription when the stored pair was reused', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
-    storeSubscription(testApp, 1, ENDPOINT)
+    await storeSubscription(testApp, 1, ENDPOINT)
 
-    expect(resetSubscriptionsForNewKeys(testApp.db, { keys: KEYS, generated: false })).toBe(0)
-    expect(listSubscriptions(testApp.db)).toHaveLength(1)
+    expect(await resetSubscriptionsForNewKeys(testApp.tenant, { keys: KEYS, generated: false })).toBe(0)
+    expect(await listSubscriptions(testApp.db)).toHaveLength(1)
   })
 
   /**
@@ -420,25 +417,25 @@ describe('resetSubscriptionsForNewKeys', () => {
    * leaving it would mean pushing at a dead endpoint on every lead, forever.
    */
   it('drops every subscription when the pair was regenerated', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
-    storeSubscription(testApp, 1, ENDPOINT)
-    storeSubscription(testApp, 1, 'https://push.example.com/subscription/second')
+    await storeSubscription(testApp, 1, ENDPOINT)
+    await storeSubscription(testApp, 1, 'https://push.example.com/subscription/second')
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
 
-    expect(resetSubscriptionsForNewKeys(testApp.db, { keys: KEYS, generated: true })).toBe(2)
+    expect(await resetSubscriptionsForNewKeys(testApp.tenant, { keys: KEYS, generated: true })).toBe(2)
 
-    expect(listSubscriptions(testApp.db)).toEqual([])
+    expect(await listSubscriptions(testApp.db)).toEqual([])
     // Never silently: the operator has to re-subscribe, and nothing else says so.
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('2 push subscription(s) were dropped'))
   })
 
   it('says nothing on a genuine first boot, where there is nothing to drop', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
 
-    expect(resetSubscriptionsForNewKeys(testApp.db, { keys: KEYS, generated: true })).toBe(0)
+    expect(await resetSubscriptionsForNewKeys(testApp.tenant, { keys: KEYS, generated: true })).toBe(0)
 
     expect(warn).not.toHaveBeenCalled()
   })
@@ -446,10 +443,10 @@ describe('resetSubscriptionsForNewKeys', () => {
 
 describe('createLeadPushHook', () => {
   it('sends without the caller waiting on it', async () => {
-    const testApp = createTestApp()
+    const testApp = await createTestApp()
     await setupAdmin(testApp)
     const leadId = await submitLead(testApp, { name: 'Dana', email: 'dana@example.com' })
-    storeSubscription(testApp, 1, ENDPOINT)
+    await storeSubscription(testApp, 1, ENDPOINT)
     const push = recordingPush()
 
     const hook = createLeadPushHook(deps(testApp, push.send))

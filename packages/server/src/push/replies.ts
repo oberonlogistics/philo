@@ -6,17 +6,13 @@
  * and neither is an auto-reply.
  */
 
-import type { Db } from '../db/index.ts'
-import type { ChangeEvent, ChangeFeed } from '../events/feed.ts'
-import { getLead } from '../leads/service.ts'
-import type { LiveFeed } from './live.ts'
+import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
+import type { ChangeEvent } from '../events/feed.ts'
+import { findLead } from '../leads/service.ts'
 import { buildReplyNotification, createReplyPusher, type PushDeps } from './service.ts'
 
 export interface ReplyNotifyDeps {
-  db: Db
-  appUrl: string
-  changes: ChangeFeed
-  live?: LiveFeed | undefined
+  tenant: PhiloTenantContext
   push?: PushDeps | undefined
 }
 
@@ -37,14 +33,12 @@ export function isNotifiableReply(event: ChangeEvent): boolean {
 /** Returns the unsubscribe. A failure is logged; the reply is already stored. */
 export function startReplyNotifications(deps: ReplyNotifyDeps): () => void {
   const push = deps.push === undefined ? undefined : createReplyPusher(deps.push)
-  return deps.changes.listen((event) => {
+  return deps.tenant.feed.listen(async (event) => {
     if (!isNotifiableReply(event) || event.data.leadId === undefined) return
     const leadId = event.data.leadId
     try {
-      if (deps.live !== undefined) {
-        const lead = getLead(deps.db, leadId)
-        if (lead !== undefined && !lead.isSpam) deps.live.publish(buildReplyNotification(lead, deps.appUrl).notification)
-      }
+      const lead = await findLead(deps.tenant.db, leadId)
+      if (lead !== undefined && !lead.isSpam) deps.tenant.live.publish(buildReplyNotification(lead, deps.tenant.urls.appUrl).notification)
     } catch (error: unknown) {
       console.error(`lead ${leadId}: in-app reply notification failed`, error)
     }

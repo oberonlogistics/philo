@@ -17,7 +17,7 @@
 
 import { isIP } from 'node:net'
 import { eq } from 'drizzle-orm'
-import type { Db } from '../db/index.ts'
+import type { Executor } from '../db/transaction.ts'
 import { conversionWebsiteContexts } from '../db/schema.ts'
 import { enabledTargets } from './service.ts'
 
@@ -117,20 +117,20 @@ export function captureWebsiteContext(request: WebsiteRequest): WebsiteContext {
  * reported as a website event by some enabled connection, so the context is
  * worth keeping at all.
  */
-export function wantsWebsiteContext(db: Db, funnelId: number, stageId: number): boolean {
-  return enabledTargets(db, funnelId).some((target) => {
+export async function wantsWebsiteContext(db: Executor, funnelId: number, stageId: number): Promise<boolean> {
+  return (await enabledTargets(db, funnelId)).some((target) => {
     const name = target.provider.websiteEventName
     return name !== undefined && target.stageEvents.get(stageId) === name
   })
 }
 
-export function storeWebsiteContext(db: Pick<Db, 'insert'>, leadId: number, context: WebsiteContext): void {
-  db.insert(conversionWebsiteContexts).values({ leadId, ...context }).onConflictDoNothing().run()
+export async function storeWebsiteContext(db: Executor, leadId: number, context: WebsiteContext): Promise<void> {
+  await db.insert(conversionWebsiteContexts).values({ leadId, ...context }).onConflictDoNothing()
 }
 
 /** The lead's context, deleted as it is read: it serves the first event and nothing after. */
-export function takeWebsiteContext(db: Db, leadId: number): WebsiteContext | undefined {
-  const [row] = db
+export async function takeWebsiteContext(db: Executor, leadId: number): Promise<WebsiteContext | undefined> {
+  const [row] = await db
     .delete(conversionWebsiteContexts)
     .where(eq(conversionWebsiteContexts.leadId, leadId))
     .returning({
@@ -139,6 +139,5 @@ export function takeWebsiteContext(db: Db, leadId: number): WebsiteContext | und
       clientUserAgent: conversionWebsiteContexts.clientUserAgent,
       clientIpAddress: conversionWebsiteContexts.clientIpAddress,
     })
-    .all()
   return row
 }

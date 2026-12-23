@@ -1,9 +1,8 @@
 import type { Context, Hono } from 'hono'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import { actorOf, type AuthEnv } from '../auth/middleware.ts'
-import type { Db } from '../db/index.ts'
-import type { ChangeFeed } from '../events/feed.ts'
-import { parseFunnelParam } from '../funnels/service.ts'
+import { parseId } from '../path-id.ts'
+import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
 import { readJsonBody } from '../json-body.ts'
 import type { Result } from '../result.ts'
 import {
@@ -28,11 +27,6 @@ const CHECKLIST_STATUS: Record<ChecklistError, ContentfulStatusCode> = {
   checklist_item_in_use: 409,
 }
 
-function parseId(raw: string | undefined): number | undefined {
-  const id = parseFunnelParam(raw)
-  return id === null ? undefined : id
-}
-
 /**
  * A funnel's screening checklist — ADR-0014, under `/funnels/{id}/checklist`.
  * Reading is open to every user; the writes are configuration, so app.ts
@@ -40,7 +34,7 @@ function parseId(raw: string | undefined): number | undefined {
  * write tells the feed the funnel changed: a lead's overall result moves with
  * the items, though no lead row is written.
  */
-export function registerChecklistRoutes(routes: Hono<AuthEnv>, deps: { db: Db; changes: ChangeFeed }): void {
+export function registerChecklistRoutes(routes: Hono<AuthEnv>, deps: { tenant: PhiloTenantContext }): void {
   function respond<T>(
     c: Context<AuthEnv>,
     funnelId: number,
@@ -52,14 +46,14 @@ export function registerChecklistRoutes(routes: Hono<AuthEnv>, deps: { db: Db; c
       const body = result.rules === undefined ? { error: result.error } : { error: result.error, rules: result.rules }
       return c.json(body, CHECKLIST_STATUS[result.error])
     }
-    deps.changes.publish('funnel.changed', funnelId, actorOf(c))
+    deps.tenant.feed.publish('funnel.changed', funnelId, actorOf(c))
     return c.json(wrap(result.value), status)
   }
 
-  routes.get('/:id/checklist', (c) => {
+  routes.get('/:id/checklist', async (c) => {
     const funnelId = parseId(c.req.param('id'))
     if (funnelId === undefined) return c.json({ error: 'invalid_request' }, 400)
-    const result = listChecklistItems(deps.db, funnelId)
+    const result = await listChecklistItems(deps.tenant, funnelId)
     return result.ok ? c.json({ items: result.value }) : c.json({ error: result.error }, CHECKLIST_STATUS[result.error])
   })
 
@@ -67,7 +61,7 @@ export function registerChecklistRoutes(routes: Hono<AuthEnv>, deps: { db: Db; c
     const funnelId = parseId(c.req.param('id'))
     const body = await readJsonBody(c)
     if (funnelId === undefined || body === undefined) return c.json({ error: 'invalid_request' }, 400)
-    return respond(c, funnelId, createChecklistItem(deps.db, funnelId, body), (item) => ({ item }), 201)
+    return respond(c, funnelId, await createChecklistItem(deps.tenant, funnelId, body), (item) => ({ item }), 201)
   })
 
   /** Registered before `/:itemId` routes so it is never read as an id. */
@@ -75,7 +69,7 @@ export function registerChecklistRoutes(routes: Hono<AuthEnv>, deps: { db: Db; c
     const funnelId = parseId(c.req.param('id'))
     const body = await readJsonBody(c)
     if (funnelId === undefined || body === undefined) return c.json({ error: 'invalid_request' }, 400)
-    return respond(c, funnelId, reorderChecklistItems(deps.db, funnelId, body['itemIds']), (items) => ({ items }))
+    return respond(c, funnelId, await reorderChecklistItems(deps.tenant, funnelId, body['itemIds']), (items) => ({ items }))
   })
 
   routes.patch('/:id/checklist/:itemId', async (c) => {
@@ -83,14 +77,14 @@ export function registerChecklistRoutes(routes: Hono<AuthEnv>, deps: { db: Db; c
     const itemId = parseId(c.req.param('itemId'))
     const body = await readJsonBody(c)
     if (funnelId === undefined || itemId === undefined || body === undefined) return c.json({ error: 'invalid_request' }, 400)
-    return respond(c, funnelId, updateChecklistItem(deps.db, funnelId, itemId, body), (item) => ({ item }))
+    return respond(c, funnelId, await updateChecklistItem(deps.tenant, funnelId, itemId, body), (item) => ({ item }))
   })
 
   /** Answers with the remaining items. Results already recorded on leads stay. */
-  routes.delete('/:id/checklist/:itemId', (c) => {
+  routes.delete('/:id/checklist/:itemId', async (c) => {
     const funnelId = parseId(c.req.param('id'))
     const itemId = parseId(c.req.param('itemId'))
     if (funnelId === undefined || itemId === undefined) return c.json({ error: 'invalid_request' }, 400)
-    return respond(c, funnelId, deleteChecklistItem(deps.db, funnelId, itemId), (items) => ({ items }))
+    return respond(c, funnelId, await deleteChecklistItem(deps.tenant, funnelId, itemId), (items) => ({ items }))
   })
 }

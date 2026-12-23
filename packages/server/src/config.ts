@@ -1,4 +1,5 @@
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
+import { awsS3Endpoint, customerKeyHeaders, type S3StoreConfig } from './blobs/s3-store.ts'
 import { DEFAULT_ATTACHMENT_QUOTA, type AttachmentQuota } from './leads/attachments.ts'
 
 export interface Config {
@@ -6,6 +7,24 @@ export interface Config {
   port: number
   /** Directory holding all persistent state: the SQLite file and generated secrets. */
   dataDir: string
+  /**
+   * `PHILO_DB` and `PHILO_DATABASE_URL` — ADR-0027: the SQLite file in
+   * `dataDir` (the default), or a Postgres database. Files and generated
+   * secrets stay in `dataDir` either way.
+   */
+  database: DatabaseConfig
+  /**
+   * `PHILO_STORAGE` and `PHILO_S3_*` — ADR-0027: attachment bytes under
+   * `dataDir/files` (the default), or in an S3 bucket.
+   */
+  storage: StorageConfig
+  /**
+   * `PHILO_BACKUP_TARGET` and `PHILO_BACKUP_DIR` — ADR-0039: where backups go,
+   * a directory (default `dataDir/backups`) or the file store's bucket.
+   */
+  backup: BackupConfig
+  /** `PHILO_UPDATE_CHECK` — ADR-0039: ask GitHub daily whether a newer release is out. On unless `off`. */
+  updateCheck: boolean
   /** Externally reachable origin, used to build absolute links. No trailing slash. */
   publicBaseUrl: string
   /**
@@ -649,6 +668,93 @@ export function parseSmtpReceiver(env: NodeJS.ProcessEnv): SmtpReceiverConfig | 
   }
 }
 
+export type DatabaseConfig = { kind: 'sqlite' } | { kind: 'postgres'; url: string }
+
+function parseDatabase(env: NodeJS.ProcessEnv): DatabaseConfig {
+  const kind = env['PHILO_DB'] || 'sqlite'
+  const url = env['PHILO_DATABASE_URL'] || undefined
+  if (kind === 'sqlite') {
+    // Set without PHILO_DB, the URL would be silently ignored and the data
+    // written to a SQLite file instead of the database the operator named.
+    if (url !== undefined) throw new ConfigError('PHILO_DATABASE_URL is set, so set PHILO_DB=postgres too (or unset the URL)')
+    return { kind }
+  }
+  if (kind !== 'postgres') throw new ConfigError(`PHILO_DB must be sqlite or postgres, got ${JSON.stringify(kind)}`)
+  if (url === undefined) throw new ConfigError('PHILO_DB=postgres needs PHILO_DATABASE_URL, such as postgres://philo@db.example.com/philo')
+  if (!/^postgres(ql)?:\/\//.test(url)) throw new ConfigError('PHILO_DATABASE_URL must start with postgres:// or postgresql://')
+  return { kind, url }
+}
+
+export type StorageConfig = { kind: 'fs' } | ({ kind: 's3' } & S3StoreConfig)
+
+export type BackupConfig = { kind: 'disk'; dir: string } | { kind: 's3' }
+
+function parseBackup(env: NodeJS.ProcessEnv, dataDir: string, storage: StorageConfig): BackupConfig {
+  const kind = env['PHILO_BACKUP_TARGET']?.trim() || 'disk'
+  if (kind === 'disk') return { kind, dir: resolve(env['PHILO_BACKUP_DIR']?.trim() || join(dataDir, 'backups')) }
+  if (kind !== 's3') throw new ConfigError(`PHILO_BACKUP_TARGET must be disk or s3, got ${JSON.stringify(kind)}`)
+  if (env['PHILO_BACKUP_DIR']) throw new ConfigError('PHILO_BACKUP_DIR only applies with PHILO_BACKUP_TARGET=disk')
+  if (storage.kind !== 's3') throw new ConfigError('PHILO_BACKUP_TARGET=s3 keeps backups in the file bucket, so it needs PHILO_STORAGE=s3')
+  return { kind }
+}
+
+function required(env: NodeJS.ProcessEnv, name: string): string {
+  const value = env[name]?.trim()
+  if (value === undefined || value === '') throw new ConfigError(`PHILO_STORAGE=s3 needs ${name}`)
+  return value
+}
+
+/** `PHILO_S3_ENCRYPTION_KEY`: an SSE-C key, checked now so a wrong one fails the boot. */
+function parseEncryptionKey(env: NodeJS.ProcessEnv): string | undefined {
+  const key = env['PHILO_S3_ENCRYPTION_KEY']?.trim() || undefined
+  if (key === undefined) return undefined
+  try {
+    customerKeyHeaders(key)
+  } catch (error: unknown) {
+    throw new ConfigError(`PHILO_S3_ENCRYPTION_KEY: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  return key
+}
+
+function parseStorage(env: NodeJS.ProcessEnv): StorageConfig {
+  const kind = env['PHILO_STORAGE'] || 'fs'
+  if (kind === 'fs') {
+    // Set without PHILO_STORAGE, the bucket would be silently ignored and
+    // files written to the data dir instead.
+    if (env['PHILO_S3_BUCKET']) throw new ConfigError('PHILO_S3_BUCKET is set, so set PHILO_STORAGE=s3 too (or unset it)')
+    // Files on disk are not encrypted with it; set alone, it would promise what is not done.
+    if (env['PHILO_S3_ENCRYPTION_KEY']) {
+      throw new ConfigError('PHILO_S3_ENCRYPTION_KEY only applies with PHILO_STORAGE=s3')
+    }
+    return { kind }
+  }
+  if (kind !== 's3') throw new ConfigError(`PHILO_STORAGE must be fs or s3, got ${JSON.stringify(kind)}`)
+  const bucket = required(env, 'PHILO_S3_BUCKET')
+  const region = env['PHILO_S3_REGION']?.trim() || 'us-east-1'
+  const rawEndpoint = env['PHILO_S3_ENDPOINT']?.trim() || undefined
+  const endpoint = rawEndpoint === undefined ? awsS3Endpoint(region) : new URL(parseUrl('PHILO_S3_ENDPOINT', rawEndpoint)).origin
+  const rawPathStyle = env['PHILO_S3_PATH_STYLE']?.trim().toLowerCase() || undefined
+  let pathStyle: boolean
+  if (rawPathStyle === undefined) pathStyle = rawEndpoint !== undefined
+  else if (rawPathStyle === 'true' || rawPathStyle === '1') pathStyle = true
+  else if (rawPathStyle === 'false' || rawPathStyle === '0') pathStyle = false
+  else throw new ConfigError(`PHILO_S3_PATH_STYLE must be true or false, got ${JSON.stringify(env['PHILO_S3_PATH_STYLE'])}`)
+  const rawPrefix = env['PHILO_S3_PREFIX']?.trim() ?? ''
+  const trimmed = rawPrefix.replace(/^\/+/, '')
+  const prefix = trimmed === '' || trimmed.endsWith('/') ? trimmed : `${trimmed}/`
+  return {
+    kind,
+    bucket,
+    region,
+    endpoint,
+    pathStyle,
+    accessKeyId: required(env, 'PHILO_S3_ACCESS_KEY_ID'),
+    secretAccessKey: required(env, 'PHILO_S3_SECRET_ACCESS_KEY'),
+    prefix,
+    encryptionKey: parseEncryptionKey(env),
+  }
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const port = parsePort(env['PHILO_PORT'])
   // An empty value counts as unset — `-e PHILO_DATA_DIR=` or an unexpanded
@@ -657,9 +763,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const publicBaseUrl = parsePublicBaseUrl(env['PHILO_PUBLIC_BASE_URL'], port)
   const mcpUrl = parseOptionalUrl('PHILO_MCP_URL', env['PHILO_MCP_URL'], `${publicBaseUrl}/mcp`)
   const externalIdp = parseExternalIdp(env)
+  const storage = parseStorage(env)
   return {
     port,
     dataDir: resolve(dataDir),
+    database: parseDatabase(env),
+    storage,
+    backup: parseBackup(env, resolve(dataDir), storage),
+    updateCheck: (env['PHILO_UPDATE_CHECK'] ?? '').trim().toLowerCase() !== 'off',
     publicBaseUrl,
     trustProxy: parseTrustProxy(env['PHILO_TRUSTED_PROXY']),
     appUrl: parseOptionalUrl('PHILO_APP_URL', env['PHILO_APP_URL'], publicBaseUrl),
@@ -677,6 +788,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
  * Settings that load but are probably not what the operator meant, for boot
  * to print. Each is legal on purpose, so it warns rather than refusing.
  */
+/** The operator's web addresses: the single tenant's, on a self-hosted instance — ADR-0029. */
+export function tenantUrlsOf(config: Pick<Config, 'publicBaseUrl' | 'appUrl' | 'mcpUrl'>): {
+  publicBaseUrl: string
+  appUrl: string
+  mcpUrl: string
+} {
+  return { publicBaseUrl: config.publicBaseUrl, appUrl: config.appUrl, mcpUrl: config.mcpUrl }
+}
+
 export function configWarnings(config: Pick<Config, 'externalIdp'>): string[] {
   const warnings: string[] = []
   const idp = config.externalIdp
