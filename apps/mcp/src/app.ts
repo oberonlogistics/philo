@@ -17,10 +17,12 @@ import {
 } from '@philo/sdk'
 import { Hono, type Context, type MiddlewareHandler } from 'hono'
 import { cors } from 'hono/cors'
+import { createServerCardRoutes } from './server-card.ts'
 import { shippedSkills, skillsFailed } from './skills.ts'
 import { EventStreams, streamed } from './streams.ts'
 import { createMcpServer, type Serving } from './tools.ts'
 
+export { AI_CATALOG_PATH } from './server-card.ts'
 export { shippedSkills } from './skills.ts'
 
 /**
@@ -222,6 +224,8 @@ export function createMcpApp(options: McpAppOptions): Hono<McpEnv> {
     })
   })
 
+  app.route('/', createServerCardRoutes(options.publicUrl, MCP_PATH))
+
   // Tool results carry lead data, so they must not sit in a shared cache — and
   // the 401 must not either, or a rotated key's refusal outlives the rotation.
   app.use(MCP_PATH, async (c, next) => {
@@ -275,7 +279,8 @@ export function createMcpApp(options: McpAppOptions): Hono<McpEnv> {
     const role = auth?.extra?.['role'] as Role | undefined
     if (auth === undefined || role === undefined) throw new Error('an MCP server needs an authenticated caller')
     const onCredentialEnded = auth.extra?.['endStream'] as (() => void) | undefined
-    return createMcpServer(client(auth.token), role, await skills, { revision, onCredentialEnded })
+    const appUrl = auth.extra?.['appUrl'] as string | undefined
+    return createMcpServer(client(auth.token), role, await skills, { revision, onCredentialEnded, appUrl })
   }
 
   // 2026-07-28 traffic. Every answer is one JSON body but an event stream's.
@@ -322,7 +327,7 @@ export function createMcpApp(options: McpAppOptions): Hono<McpEnv> {
         token: bearerToken(c.req.header('authorization')) ?? '',
         clientId: '',
         scopes: [],
-        extra: { role: c.get('principal').role },
+        extra: { role: c.get('principal').role, appUrl: c.get('principal').appUrl },
       }
       // Parsed once here for both the routing and the leg that answers. A body
       // that is not JSON is 2025-era by the SDK's own routing, and that leg
