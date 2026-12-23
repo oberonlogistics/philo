@@ -18,6 +18,8 @@ import type { PhiloTenantContext } from './tenancy/single-tenant.ts'
 import type { RetryTuning } from './email/retry.ts'
 import type { EmailSenderFactory } from './email/transport.ts'
 import { createEventRoutes } from './events/routes.ts'
+import { createAgentEventRoutes } from './agent-events/routes.ts'
+import type { AgentEventTuning } from './agent-events/subscriptions.ts'
 import type { ConversionTuning } from './conversions/dispatch.ts'
 import { createFunnelRoutes } from './funnels/routes.ts'
 import { createFormRoutes } from './forms/routes.ts'
@@ -123,6 +125,8 @@ export const USER_API_ROUTES: readonly RouteKey[] = [
   ['GET', `${API_PREFIX}/leads`],
   ['GET', `${API_PREFIX}/leads/export`],
   ['POST', `${API_PREFIX}/leads`],
+  ['POST', `${API_PREFIX}/leads/bulk/preview`],
+  ['POST', `${API_PREFIX}/leads/bulk`],
   ['GET', `${API_PREFIX}/leads/:id`],
   ['GET', `${API_PREFIX}/leads/:id/events`],
   ['PATCH', `${API_PREFIX}/leads/:id`],
@@ -195,6 +199,12 @@ export const USER_API_ROUTES: readonly RouteKey[] = [
   ['PATCH', `${API_PREFIX}/views/:id`],
   ['DELETE', `${API_PREFIX}/views/:id`],
   ['GET', `${API_PREFIX}/events`],
+  // Ids only, to an agent that can already read the leads — ADR-0043.
+  ['GET', `${API_PREFIX}/agent-events`],
+  ['GET', `${API_PREFIX}/agent-events/subscriptions`],
+  ['POST', `${API_PREFIX}/agent-events/subscriptions`],
+  ['POST', `${API_PREFIX}/agent-events/subscriptions/end`],
+  ['DELETE', `${API_PREFIX}/agent-events/subscriptions/:id`],
   ['GET', `${API_PREFIX}/users`],
   ['GET', `${API_PREFIX}/account`],
   ['PATCH', `${API_PREFIX}/account`],
@@ -246,6 +256,8 @@ export interface AppOptions {
   liveTuning?: LiveTuning | undefined
   /** The webhook Test button's timeout. Defaults are the production ones. */
   webhookTuning?: DeliveryTuning | undefined
+  /** How agent event subscriptions reach their callback — ADR-0043. Tests substitute it. */
+  agentEventTuning?: AgentEventTuning | undefined
   /** How a conversion connection's Test reaches its platform — ADR-0015. Tests substitute it. */
   conversionTuning?: ConversionTuning | undefined
   /** Login throttle and hash-concurrency limits. Defaults are the production ones. */
@@ -423,7 +435,7 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
   app.use(`${API_PREFIX}/*`, auditMiddleware(options.tenant, API_PREFIX, isUserRoute))
 
   app.route(`${API_PREFIX}/audit`, createAuditRoutes({ tenant: options.tenant }))
-  app.route(`${API_PREFIX}/auth`, createAuthRoutes({ signIn: signInConfig(options) }))
+  app.route(`${API_PREFIX}/auth`, createAuthRoutes({ signIn: signInConfig(options), appUrl: options.tenant.urls.appUrl }))
   const webConfig = {
     hostScriptUrl: options.webHost?.scriptUrl ?? null,
     hostConfig: options.webHost?.config ?? {},
@@ -474,6 +486,15 @@ export function createApp(options: AppOptions): Hono<AuthEnv> {
     }),
   )
   app.route(`${API_PREFIX}/events`, createEventRoutes({ tenant: options.tenant, streams, liveTuning: options.liveTuning }))
+  app.route(
+    `${API_PREFIX}/agent-events`,
+    createAgentEventRoutes({
+      tenant: options.tenant,
+      access: deps.access,
+      externalIdp: options.externalIdp !== undefined,
+      tuning: options.agentEventTuning,
+    }),
+  )
   app.route(
     `${API_PREFIX}/webhooks`,
     createWebhookRoutes({ tenant: options.tenant, deliveryTuning: options.webhookTuning }),

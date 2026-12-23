@@ -1,5 +1,8 @@
 import { ApiError, Transport, type TransportOptions } from './http.ts'
 import type {
+  BulkAction,
+  BulkPreview,
+  BulkResult,
   PortalRequests,
   Account,
   AccountPatch,
@@ -14,6 +17,12 @@ import type {
   Person,
   ResetLink,
   Role,
+  AgentEventPage,
+  AgentEventQuery,
+  AgentSubscriptionGrant,
+  AgentSubscriptionRecord,
+  AgentSubscriptionTarget,
+  NewAgentSubscription,
   ApiKeyRecord,
   AuthConfig,
   ChangeEvent,
@@ -255,6 +264,22 @@ export class PhiloClient {
      */
     move: (id: number, stageId: number, options: { sendEmail?: boolean; emailHash?: string } = {}): Promise<StageMove> =>
       this.#http.request('POST', `${API}/leads/${id}/stage`, { stageId, ...options }),
+
+    /**
+     * What `action` would do to each of up to MAX_BULK_LEADS leads — ADR-0042.
+     * Changes and sends nothing.
+     */
+    previewBulk: async (leadIds: readonly number[], action: BulkAction): Promise<BulkPreview> => {
+      const body = await this.#http.request<{ preview: BulkPreview }>('POST', `${API}/leads/bulk/preview`, { leadIds, action })
+      return body.preview
+    },
+
+    /**
+     * Does what a preview of the same `action` showed, for the leads and
+     * hashes passed. A lead that changed since is left alone and says so.
+     */
+    applyBulk: (items: readonly { leadId: number; hash: string }[], action: BulkAction): Promise<BulkResult> =>
+      this.#http.request('POST', `${API}/leads/bulk`, { items, action }),
 
     /** The lead's thread, newest first — ADR-0019. */
     messages: (
@@ -1561,6 +1586,37 @@ export class PhiloClient {
     test: async (id: number): Promise<WebhookDelivery> => {
       const body = await this.#http.request<{ delivery: WebhookDelivery }>('POST', `${API}/webhooks/${id}/test`)
       return body.delivery
+    },
+  }
+
+  /** What an agent subscribes to over MCP — ADR-0043. */
+  readonly agentEvents = {
+    /** Events after a cursor, oldest first. */
+    read: (query: AgentEventQuery, signal?: AbortSignal): Promise<AgentEventPage> => {
+      const params = new URLSearchParams({ name: query.name })
+      if (query.arguments !== undefined) params.set('arguments', JSON.stringify(query.arguments))
+      if (query.after !== undefined) params.set('after', String(query.after))
+      if (query.limit !== undefined) params.set('limit', String(query.limit))
+      return this.#http.request('GET', `${API}/agent-events?${params.toString()}`, undefined, signal)
+    },
+
+    /** Has events posted to a URL, or renews that. A new URL is sent a challenge first. */
+    subscribe: (subscription: NewAgentSubscription): Promise<AgentSubscriptionGrant> =>
+      this.#http.request('POST', `${API}/agent-events/subscriptions`, subscription),
+
+    /** Safe to repeat: one that is not there has ended already. */
+    unsubscribe: async (target: AgentSubscriptionTarget): Promise<void> => {
+      await this.#http.request('POST', `${API}/agent-events/subscriptions/end`, target)
+    },
+
+    /** An admin's answer covers everyone, a user's only their own. */
+    subscriptions: async (signal?: AbortSignal): Promise<AgentSubscriptionRecord[]> => {
+      const path = `${API}/agent-events/subscriptions`
+      return (await this.#http.request<{ subscriptions: AgentSubscriptionRecord[] }>('GET', path, undefined, signal)).subscriptions
+    },
+
+    endSubscription: async (id: string): Promise<void> => {
+      await this.#http.request('DELETE', `${API}/agent-events/subscriptions/${encodeURIComponent(id)}`)
     },
   }
 

@@ -22,6 +22,7 @@ import { isInAppNotificationsOn, onInAppNotificationsChange, runInAppNotificatio
 import { Link, usePath } from './router.tsx'
 import { AdminOnly, SETTINGS_SECTIONS, Settings, type SettingsSection } from './Settings.tsx'
 import { TopbarSearchSlotProvider } from './TopbarSearchSlot.tsx'
+import { thisPage, useUpdateReady } from './update.ts'
 
 export interface AppShellProps {
   user: User
@@ -275,6 +276,7 @@ export function AppShell({
 
   const tab = tabFor(path)
   const overdue = useOverdueCount(path)
+  const updateReady = useUpdateReady()
   const t = useT('shell')
   const [searchSlot, setSearchSlot] = useState<HTMLDivElement | null>(null)
 
@@ -328,8 +330,20 @@ export function AppShell({
           </div>
         </header>
         <main>
+          {/* Always there, so a screen reader hears the notice arrive. It never
+              reloads by itself: someone may be halfway through a note. */}
+          <div role="status">
+            {updateReady && (
+              <p className="notice notice-warn shell-banner">
+                <span>{t('updateReady')}</span>
+                <button type="button" onClick={() => thisPage.reload()}>
+                  {t('updateReload')}
+                </button>
+              </p>
+            )}
+          </div>
           {offerInstall && path !== '/install' && (
-            <p className="notice notice-warn install-banner">
+            <p className="notice notice-warn shell-banner">
               <span>{t('installBanner')}</span>
               <Link to="/install">{t('installHow')}</Link>
               <button type="button" onClick={handleDismissInstall}>

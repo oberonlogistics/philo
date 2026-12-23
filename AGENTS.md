@@ -109,7 +109,10 @@ platform-issued ids and SHA-256 hashes of email and phone, never names,
 details or field values. The one exception is a website lead's first Meta
 event, which carries the page, user agent and IP address the browser gave
 ([ADR-0026](docs/adr/0026-meta-website-lead-event.md)); Meta never gets a
-phone hash. A conversion adapter never widens what the core
+phone hash. An MCP event
+([ADR-0043](docs/adr/0043-mcp-events.md)) goes where a person's agent asked for
+it, so it carries ids, times and flags, never anything about or from the lead.
+A conversion adapter never widens what the core
 sends; anything past these bounds needs a new ADR. Consent for ad
 measurement is the operator's job; Philo builds no consent record-keeping.
 

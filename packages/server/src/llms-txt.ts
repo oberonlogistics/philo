@@ -87,7 +87,7 @@ the API unchanged, so what one refuses the other refuses too.
 
 Every person on the instance is a **user** or an **admin**, and a credential
 acts with its person's role. A user works leads: everything under /leads, reading
-/funnels (fields and checklists included) and /stages, their own /api-keys and push devices, and /auth. Everything
+/funnels (fields and checklists included) and /stages, their own /api-keys and push devices, /agent-events, and /auth. Everything
 else needs an admin — funnel and stage changes, all of /settings (email
 settings and templates, reads included) and all of /webhooks. A call that needs
 an admin answers 403 \`{"error":"admin_required"}\`; GET /auth/principal says
@@ -106,6 +106,7 @@ header naming the protected-resource metadata. From there it is the ordinary
 discovery chain:
 
 - ${mcp.replace(/\/mcp$/, '')}/.well-known/oauth-protected-resource/mcp (RFC 9728)
+- ${mcp}/server-card, also found through /.well-known/ai-catalog.json (MCP server card)
 - ${base}/.well-known/openid-configuration (OIDC Discovery; RFC 8414 at
   /.well-known/oauth-authorization-server)
 - ${base}/oauth/register — dynamic client registration (RFC 7591), open
@@ -121,7 +122,13 @@ unattended client cannot complete the flow.
 
 Workflow guides that span these tools ship as MCP skills (\`skills/list\`,
 or read \`skill://philo/<name>/SKILL.md\`): find-leads, follow-up, screen-lead,
-email-leads and set-up-funnel. The server instructions name each one.
+email-leads, watch-leads and set-up-funnel. The server instructions name each one.
+
+The server also speaks MCP events (\`events/list\`): lead.created,
+lead.stage_changed, lead.message_received, lead.booked, lead.follow_up_due and
+lead.went_quiet, by poll, stream or webhook. They carry ids, not lead details.
+In a client with MCP Apps, \`show_lead\`, \`draft_message\`, \`update_draft\` and
+\`preview_stage_rule\` show their answer to the person as a card.
 
 Call \`tools/list\` for the schemas. In outline (the funnel and stage changes,
 email and webhook tools are for admins):
@@ -134,7 +141,8 @@ email and webhook tools are for admins):
   whole timeline), \`create_lead\`, \`update_lead\` (contact, \`details\`,
   \`fieldValues\` and \`checklist\`),
   \`move_lead_stage\` (\`send_email\` sends the stage's email; never by
-  default), \`preview_stage_email\`, \`get_lead_thread\`, \`send_message\`
+  default), \`preview_stage_email\`, \`preview_bulk_action\` and
+  \`apply_bulk_action\` (move, close or email up to 200 leads), \`get_lead_thread\`, \`send_message\`
   (plain-text email to the lead), \`add_lead_note\`, \`delete_lead\`
   (permanent, no undo)
 - Review queue (inbound email that named no lead): \`list_unmatched_messages\`,
@@ -315,6 +323,17 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   \`no_template\`, \`no_email\`, \`not_configured\`, \`spam\`). Pass the preview's
   \`"emailHash"\` too and the move is refused (409 \`stage_email_changed\`)
   unless that exact email would still go.
+- POST /leads/bulk/preview — \`{"leadIds": [1, 2], "action"}\`, up to 200
+  leads. \`action\` is \`{"type": "move", "stageId", "sendEmail", "answer"}\`
+  (a terminal stage closes them; \`answer\` is one value for the field the
+  stage asks for) or \`{"type": "message", "subject", "body", "draft"}\`, whose
+  text takes the template placeholders. Answers \`{"preview": {"items",
+  "ready", "skipped", "stage"}}\`: each item is \`skipped\` with a reason or
+  has a \`hash\` and the \`email\` it would get. Changes nothing.
+- POST /leads/bulk — \`{"items": [{"leadId", "hash"}], "action"}\` with the
+  previewed action. Answers \`{"results", "done"}\`; a lead that is no longer
+  what the preview showed is \`changed\` and left alone. 409 \`bulk_running\`
+  while another one is going.
 - GET /leads/{id}/stage-email/{stageId} — what that move would offer to send:
   \`{"email": {"to", "subject", "body", "hash"}, "reason": null}\` or \`{"email": null, "reason"}\`.
 - GET /leads/{id}/messages — the lead's emails, newest first:
@@ -534,6 +553,11 @@ unauthenticated caller with 401. Bodies are JSON, except an attachment's.
   \`?funnel=\` to narrow it. Each event is named by its type and its data is the
   JSON a webhook would receive. The server ends the stream after 15 minutes;
   reconnect.
+- GET /agent-events?name=lead.created&arguments={json}&after=<cursor> — what
+  MCP events are read from, kept seven days: \`{"events": [...], "cursor": n,
+  "truncated": false, "hasMore": false}\`. Leave \`after\` out to start from now.
+  GET /agent-events/subscriptions lists webhooks agents asked for (yours, or
+  everyone's for an admin) and DELETE /agent-events/subscriptions/{id} ends one.
 - GET /webhooks, POST /webhooks, PATCH /webhooks/{id}, DELETE /webhooks/{id},
   POST /webhooks/{id}/test —
   \`{"url": "https://...", "funnelId": n, "events": ["lead.created", ...],
@@ -621,7 +645,8 @@ connector, with exactly their authority: everything they can do in the app, you
 can do here, including the mail server settings and API keys. What you do is
 recorded on each lead's timeline as your credential, not as them.
 
-- GET /auth/principal — whose credential this is, and how the timeline names it.
+- GET /auth/principal — whose credential this is, how the timeline names it, and
+  \`appUrl\`, where a person opens Philo.
 
 ## Things that will trip you up
 

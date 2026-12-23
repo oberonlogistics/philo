@@ -1,4 +1,4 @@
-import { McpServer, type CallToolResult, type RegisteredTool } from '@modelcontextprotocol/server'
+import { McpServer, type CallToolResult, type RegisteredTool, type ServerCapabilities } from '@modelcontextprotocol/server'
 import type { SkillsExtension } from '@modelcontextprotocol/server/ext/skills'
 import {
   ApiError,
@@ -42,6 +42,9 @@ import {
   MAX_SETTINGS_NAME_LENGTH,
   MAX_STAGE_NAME_LENGTH,
   MAX_TEMPLATE_BODY_LENGTH,
+  MAX_BULK_BODY_LENGTH,
+  MAX_BULK_LEADS,
+  MAX_BULK_SUBJECT_LENGTH,
   MAX_MESSAGE_BODY_LENGTH,
   MAX_MESSAGE_PAGE,
   MAX_MESSAGE_SUBJECT_LENGTH,
@@ -57,7 +60,19 @@ import {
   type Role,
 } from '@philo/sdk'
 import { z } from 'zod'
+import { CARD_TOOL, appLink, cardExtra, emailExtra, leadCard, registerCard, ruleExtra } from './cards.ts'
+import { createEvents, serveWebhookEvents } from './events.ts'
 import { VERSION } from './version.ts'
+
+/** How a server built for one request is served. */
+export interface Serving {
+  /** The protocol revision the request came on. */
+  revision?: 'legacy' | 'modern' | undefined
+  /** The API stopped accepting the caller's token while a stream was open. */
+  onCredentialEnded?: (() => void) | undefined
+  /** Where a person opens Philo, for the links on a card. */
+  appUrl?: string | undefined
+}
 
 /**
  * What the client is told this server is for. Read once, at connect time, so it
@@ -96,9 +111,13 @@ SKILL.md resource: skill://philo/find-leads/SKILL.md (which leads match a
 question, and saved views), skill://philo/follow-up/SKILL.md (the daily
 round of due next steps and contacts), skill://philo/screen-lead/SKILL.md
 (fields and checklist results), skill://philo/email-leads/SKILL.md (drafting,
-sending and filing email) and skill://philo/set-up-funnel/SKILL.md (admins:
-stages, fields, checklist, templates, stage rules). Read the one that fits
+sending and filing email), skill://philo/watch-leads/SKILL.md (reacting to
+events) and skill://philo/set-up-funnel/SKILL.md (admins: stages, fields,
+checklist, templates, stage rules). Read the one that fits
 before a task of that kind.
+A client that supports MCP events can be told when a lead arrives, writes,
+books, moves, comes due or goes quiet. An event carries ids only; read the lead
+before acting, and leave drafts for a person rather than sending.
 Tools answer with JSON. A call the CRM refuses comes back as an error result
 whose text is a JSON object with an "error" code in it. A call whose arguments
 do not match the schema is refused before it gets that far, and comes back as an
@@ -131,10 +150,18 @@ function failure(error: string, detail?: string | undefined, extra: Readonly<Rec
  * else — the API unreachable — is a protocol failure, because there is nothing
  * the model could change in its arguments to fix it.
  */
-async function call(key: string | null, request: () => Promise<unknown>): Promise<CallToolResult> {
+async function call<T>(
+  key: string | null,
+  request: () => Promise<T>,
+  /** What the answer's card needs besides it — ADR-0044. */
+  extra?: (value: T) => Record<string, unknown> | Promise<Record<string, unknown>>,
+): Promise<CallToolResult> {
   try {
     const value = await request()
-    return json(key === null ? value : { [key]: value })
+    const answer = json(key === null ? value : { [key]: value })
+    if (extra === undefined) return answer
+    // The call succeeded; a card without its extras still shows the answer.
+    return { ...answer, ...cardExtra(await Promise.resolve(extra(value)).catch(() => ({}))) }
   } catch (error) {
     if (error instanceof ApiError) return failure(error.code === '' ? `http_${error.status}` : error.code, error.detail, error.extra)
     throw error
@@ -175,6 +202,27 @@ const TRIGGER = z
 const UTM_FILTER = z.string().trim().min(1).max(MAX_UTM_LENGTH).optional()
 
 const LEAD_ID = z.number().int().positive().describe('The lead id.')
+
+/** How many emails a bulk preview shows an agent in full; the rest give recipient and subject. */
+const BULK_FULL_EMAILS = 3
+
+const BULK_ACTION = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('move'),
+    stageId: z.number().int().positive().describe('Stage to move to. A terminal stage closes the leads.'),
+    sendEmail: z.boolean().optional().describe("Send the stage's email to each lead it can go to. Default false."),
+    answer: z
+      .union([z.string(), z.number(), z.boolean(), z.array(z.string())])
+      .optional()
+      .describe('One value for the field the stage asks for (its askFieldId), such as a close reason. Overwrites what a lead has.'),
+  }),
+  z.object({
+    type: z.literal('message'),
+    subject: z.string().min(1).max(MAX_BULK_SUBJECT_LENGTH).describe('May use {{lead.name}} and the other template placeholders.'),
+    body: z.string().min(1).max(MAX_BULK_BODY_LENGTH).describe('Plain text, with the same placeholders. Each lead gets their own email.'),
+    draft: z.boolean().optional().describe('Save drafts for a person to approve instead of sending.'),
+  }),
+])
 
 const STAGE_ID = z.number().int().positive().describe('The stage id.')
 
@@ -269,14 +317,22 @@ const INTAKE_KEYS = z
  * whether a stage exists, whether a template compiles, whether a lead is left
  * contactable — is decided in exactly one place for every client.
  */
-export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsExtension): McpServer {
+export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsExtension, serving: Serving = {}): McpServer {
   const server = new McpServer(
     { name: 'philo', version: VERSION },
-    { capabilities: { tools: {} }, instructions: INSTRUCTIONS },
+    {
+      // `events` is where the draft of the extension put it, and where ChatGPT looks — ADR-0043.
+      capabilities: { tools: {}, events: {} } as ServerCapabilities,
+      instructions: INSTRUCTIONS,
+      extensions: [createEvents(philo, serving.onCredentialEnded)],
+    },
   )
+  serveWebhookEvents(server, philo, serving.revision ?? 'modern')
   // The same skills for every role (ADR-0025): they are guidance, and a skill
   // about admin work says so and names tools a user's list simply lacks.
   skills?.attach(server)
+  registerCard(server)
+  const { appUrl } = serving
   if (role !== 'admin') hideAdminTools(server)
 
   server.registerTool(
@@ -439,6 +495,26 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
       annotations: { readOnlyHint: true },
     },
     (args) => call('lead', () => philo.leads.get(args.leadId)),
+  )
+
+  server.registerTool(
+    'show_lead',
+    {
+      title: 'Show a lead to the user',
+      description:
+        'Shows your user one lead as a card in the chat: contact details, stage, next step, last contact, and a ' +
+        'link into Philo. For your user to look at; to read a lead yourself use get_lead, which has everything. ' +
+        'In a client without cards, tell them what it says.',
+      inputSchema: z.object({ leadId: LEAD_ID }),
+      annotations: { readOnlyHint: true },
+      ...CARD_TOOL,
+    },
+    ({ leadId }) =>
+      call(
+        'lead',
+        async () => leadCard(philo, await philo.leads.get(leadId)),
+        () => ({ link: appLink(appUrl, `/leads/${leadId}`) }),
+      ),
   )
 
   server.registerTool(
@@ -611,6 +687,57 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
   )
 
   server.registerTool(
+    'preview_bulk_action',
+    {
+      title: 'Preview an action on many leads',
+      description:
+        `What moving, closing or emailing up to ${MAX_BULK_LEADS} leads would do to each: ready with a hash, or skipped ` +
+        'and why (not_found, spam, unchanged, no_email, not_configured, duplicate_email, render_failed). Changes and ' +
+        `sends nothing. The first ${BULK_FULL_EMAILS} emails come in full, the rest with recipient and subject only. Show your ` +
+        'user the counts and a sample, then call apply_bulk_action with the hashes once they agree.',
+      inputSchema: z.object({
+        leadIds: z.array(z.number().int().positive()).min(1).max(MAX_BULK_LEADS).describe('Lead ids, e.g. from list_leads.'),
+        action: BULK_ACTION,
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    ({ leadIds, action }) =>
+      call('preview', async () => {
+        const preview = await philo.leads.previewBulk(leadIds, action)
+        let shown = 0
+        return {
+          ...preview,
+          items: preview.items.map((item) => {
+            if (item.email === null || ++shown <= BULK_FULL_EMAILS) return item
+            const { text: _, ...email } = item.email
+            return { ...item, email }
+          }),
+        }
+      }),
+  )
+
+  server.registerTool(
+    'apply_bulk_action',
+    {
+      title: 'Move, close or email many leads',
+      description:
+        'Does what preview_bulk_action showed, with the same action and the hashes it gave. An email cannot be taken ' +
+        'back, so call it only for an action your user agreed to after the preview. A lead that changed since the ' +
+        "preview is left alone (status changed); preview again for those. Where a funnel holds agents' email, each is " +
+        'saved as a draft (email draft) for a person to approve.',
+      inputSchema: z.object({
+        items: z
+          .array(z.object({ leadId: LEAD_ID, hash: z.string().describe('From preview_bulk_action.') }))
+          .min(1)
+          .max(MAX_BULK_LEADS),
+        action: BULK_ACTION.describe('Exactly the action that was previewed.'),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    },
+    ({ items, action }) => call(null, () => philo.leads.applyBulk(items, action)),
+  )
+
+  server.registerTool(
     'get_lead_thread',
     {
       title: "Read a lead's email thread",
@@ -700,8 +827,10 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
         body: z.string().min(1).max(MAX_MESSAGE_BODY_LENGTH).describe('Plain text; line breaks are kept.'),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      ...CARD_TOOL,
     },
-    ({ leadId, ...message }) => call('message', () => philo.leads.sendMessage(leadId, { ...message, draft: true })),
+    ({ leadId, ...message }) =>
+      call('message', () => philo.leads.sendMessage(leadId, { ...message, draft: true }), (sent) => emailExtra(sent, appUrl)),
   )
 
   server.registerTool(
@@ -715,8 +844,10 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
         body: z.string().min(1).max(MAX_MESSAGE_BODY_LENGTH).optional(),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+      ...CARD_TOOL,
     },
-    ({ messageId, ...patch }) => call('message', () => philo.messages.updateDraft(messageId, patch)),
+    ({ messageId, ...patch }) =>
+      call('message', () => philo.messages.updateDraft(messageId, patch), (draft) => emailExtra(draft, appUrl)),
   )
 
   server.registerTool(
@@ -1611,8 +1742,10 @@ export function createMcpServer(philo: PhiloClient, role: Role, skills?: SkillsE
         'before saving it.',
       inputSchema: z.object({ funnelId: FUNNEL_ID, ruleId: RULE_ID, ...partialShape() }),
       annotations: { readOnlyHint: true },
+      ...CARD_TOOL,
     },
-    ({ funnelId, ruleId, ...draft }) => call(null, () => philo.funnels.rules.preview(funnelId, ruleId, draft)),
+    ({ funnelId, ruleId, ...draft }) =>
+      call(null, () => philo.funnels.rules.preview(funnelId, ruleId, draft), () => ruleExtra(philo, funnelId, ruleId, draft, appUrl)),
   )
 
   server.registerTool(

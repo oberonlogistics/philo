@@ -7,9 +7,11 @@ import * as messages from '../src/messages/service.ts'
 import * as funnels from '../src/funnels/service.ts'
 import * as attachments from '../src/leads/attachments.ts'
 import * as leads from '../src/leads/service.ts'
+import * as bulk from '../src/leads/bulk.ts'
 import * as nextStep from '../src/leads/next-step.ts'
 import * as stages from '../src/stages/service.ts'
 import * as feed from '../src/events/feed.ts'
+import * as agentEvents from '../src/agent-events/catalog.ts'
 import * as fields from '../src/fields/service.ts'
 import * as checklist from '../src/checklist/service.ts'
 import * as rules from '../src/rules/service.ts'
@@ -37,6 +39,9 @@ describe('limits mirror the server', () => {
       MAX_DETAIL_KEY_LENGTH: sdk.MAX_DETAIL_KEY_LENGTH,
       MAX_DETAILS_BYTES: sdk.MAX_DETAILS_BYTES,
       CONTACT_KINDS: sdk.CONTACT_KINDS,
+      AGENT_EVENT_NAMES: sdk.AGENT_EVENT_NAMES,
+      QUIET_DAYS: sdk.QUIET_DAYS,
+      DEFAULT_QUIET_DAYS: sdk.DEFAULT_QUIET_DAYS,
       CONTACTED_AT_SKEW_MS: sdk.CONTACTED_AT_SKEW_MS,
       MAX_TIMER_HOURS: sdk.MAX_TIMER_HOURS,
       LEAD_EVENT_TYPES: sdk.LEAD_EVENT_TYPES,
@@ -77,6 +82,9 @@ describe('limits mirror the server', () => {
       MAX_MESSAGE_SUBJECT_LENGTH: sdk.MAX_MESSAGE_SUBJECT_LENGTH,
       MAX_MESSAGE_BODY_LENGTH: sdk.MAX_MESSAGE_BODY_LENGTH,
       MAX_MESSAGE_PAGE: sdk.MAX_MESSAGE_PAGE,
+      MAX_BULK_LEADS: sdk.MAX_BULK_LEADS,
+      MAX_BULK_SUBJECT_LENGTH: sdk.MAX_BULK_SUBJECT_LENGTH,
+      MAX_BULK_BODY_LENGTH: sdk.MAX_BULK_BODY_LENGTH,
       TEMPLATE_TRIGGERS: sdk.TEMPLATE_TRIGGERS,
       MAX_API_KEY_NAME_LENGTH: sdk.MAX_API_KEY_NAME_LENGTH,
       MIN_PASSWORD_LENGTH: sdk.MIN_PASSWORD_LENGTH,
@@ -95,6 +103,9 @@ describe('limits mirror the server', () => {
       CHANGE_TYPES: sdk.CHANGE_TYPES,
       HONEYPOT_FIELD: sdk.HONEYPOT_FIELD,
     }).toEqual({
+      AGENT_EVENT_NAMES: agentEvents.AGENT_EVENT_NAMES,
+      QUIET_DAYS: agentEvents.QUIET_DAYS,
+      DEFAULT_QUIET_DAYS: agentEvents.DEFAULT_QUIET_DAYS,
       DEFAULT_PAGE_SIZE: leads.DEFAULT_PAGE_SIZE,
       MAX_PAGE_SIZE: leads.MAX_PAGE_SIZE,
       MAX_SEARCH_LENGTH: leads.MAX_SEARCH_LENGTH,
@@ -144,6 +155,9 @@ describe('limits mirror the server', () => {
       MAX_MESSAGE_SUBJECT_LENGTH: messages.MAX_MESSAGE_SUBJECT_LENGTH,
       MAX_MESSAGE_BODY_LENGTH: messages.MAX_MESSAGE_BODY_LENGTH,
       MAX_MESSAGE_PAGE: messages.MAX_MESSAGE_PAGE,
+      MAX_BULK_LEADS: bulk.MAX_BULK_LEADS,
+      MAX_BULK_SUBJECT_LENGTH: bulk.MAX_BULK_SUBJECT_LENGTH,
+      MAX_BULK_BODY_LENGTH: bulk.MAX_BULK_BODY_LENGTH,
       TEMPLATE_TRIGGERS: templates.TEMPLATE_TRIGGERS,
       MAX_API_KEY_NAME_LENGTH: apiKeys.MAX_API_KEY_NAME_LENGTH,
       MIN_PASSWORD_LENGTH: password.MIN_PASSWORD_LENGTH,
