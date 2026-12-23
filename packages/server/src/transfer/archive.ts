@@ -25,7 +25,9 @@ import type { PhiloTenantContext } from '../tenancy/single-tenant.ts'
  * per row, tables in foreign-key order. Dates and bytes, which JSON lacks,
  * are written as `{"$date": iso}` and `{"$bytes": base64}`. `tenant_id`
  * (Postgres only) is left out: an import belongs to the business it is
- * imported into.
+ * imported into. `conversion_sends.id` is Postgres only too: SQLite keeps the
+ * send-once key as the primary key, and Postgres cannot because `lead_id` may
+ * be null, so the row id never travels.
  */
 
 export const ARCHIVE_FORMAT = 'philo-export'
@@ -50,6 +52,13 @@ export type ArchiveLine =
 /** Columns that exist on one backend only and never travel. */
 const LOCAL_COLUMNS = new Set(['tenantId'])
 
+/** Whether this column is part of the portable row, on either backend. */
+function travels(table: string, column: string): boolean {
+  if (LOCAL_COLUMNS.has(column)) return false
+  // The surrogate primary key Postgres uses so lead_id can be null.
+  return !(table === 'conversion_sends' && column === 'id')
+}
+
 interface TableInfo {
   name: string
   table: Table
@@ -70,7 +79,7 @@ export function tablesInOrder(): TableInfo[] {
         ? getPgTableConfig(value as PgTable).foreignKeys
         : getSqliteTableConfig(value as SQLiteTable).foreignKeys
     const references = foreignKeys.map((key) => getTableName(key.reference().foreignTable)).filter((to) => to !== name)
-    const columns = Object.keys(getTableColumns(value)).filter((column) => !LOCAL_COLUMNS.has(column))
+    const columns = Object.keys(getTableColumns(value)).filter((column) => travels(name, column))
     found.set(name, { name, table: value, columns, references })
   }
   const ordered: TableInfo[] = []

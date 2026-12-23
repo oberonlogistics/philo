@@ -138,7 +138,17 @@ async function settle(predicate: () => boolean) {
 
 const pause = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms))
 
-const contexts = (h: Harness) => h.testApp.db.select().from(conversionWebsiteContexts)
+const contexts = (h: Harness) =>
+  h.testApp.db
+    .select({
+      leadId: conversionWebsiteContexts.leadId,
+      eventId: conversionWebsiteContexts.eventId,
+      eventSourceUrl: conversionWebsiteContexts.eventSourceUrl,
+      clientUserAgent: conversionWebsiteContexts.clientUserAgent,
+      clientIpAddress: conversionWebsiteContexts.clientIpAddress,
+      createdAt: conversionWebsiteContexts.createdAt,
+    })
+    .from(conversionWebsiteContexts)
 
 const WEBSITE_LEAD = { email: ' Jo@Example.com ', phone: '+1 650 555 1212', web_lead: 'true' }
 

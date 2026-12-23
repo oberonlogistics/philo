@@ -192,6 +192,12 @@ describe('export and import', () => {
     expect(await verifyArchive(from(lines))).toMatchObject({ rows: Object.values(rowsOf(lines)).flat().length })
   })
 
+  it('leaves out columns that exist on only one backend', () => {
+    const sends = tablesInOrder().find((table) => table.name === 'conversion_sends')
+    expect(sends?.columns).not.toContain('id')
+    expect(sends?.columns).not.toContain('tenantId')
+  })
+
   it('orders tables so every foreign key points at rows already imported', () => {
     const seen = new Set<string>()
     for (const table of tablesInOrder()) {
